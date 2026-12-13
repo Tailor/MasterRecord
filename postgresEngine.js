@@ -618,70 +618,19 @@ class postgresEngine {
      * Build AND clause with placeholder detection
      */
     buildAnd(query, mainQuery) {
+        // Each .and(...) is one condition list, written exactly as a WHERE
+        // list is (IN lists, IS [NOT] NULL, `||` groups in parentheses).
         const andEntity = query.and;
-        const $that = this;
-
-        if (andEntity) {
-            const entity = this.getEntity(query.parentName, query.entityMap);
-            const andList = [];
-
-            for (const entityPart in andEntity) {
-                const itemEntity = andEntity[entityPart];
-                for (const table in itemEntity[query.parentName]) {
-                    const item = itemEntity[query.parentName][table];
-                    const expressions = [];
-                    for (const exp in item.expressions) {
-                        // Use the field name verbatim for SQL emission so it
-                        // matches the actual column case. The capitalized form
-                        // is only useful for the navigational-relationship
-                        // lookup (relationships are stored with PascalCase keys
-                        // like `User`, `Profile` on the entity).
-                        const originalField = item.expressions[exp].field;
-                        const capitalized = tools.capitalizeFirstLetter(originalField);
-                        let field = originalField;
-                        let entityRef = entity;
-
-                        if (mainQuery[capitalized] && mainQuery[capitalized].isNavigational) {
-                            entityRef = $that.getEntity(capitalized, query.entityMap);
-                            field = item.fields[1];
-                        }
-
-                        let func = item.expressions[exp].func;
-                        const arg = item.expressions[exp].arg;
-
-                        // Handle NULL
-                        if (arg === "null") {
-                            if (func === "=") func = "IS";
-                            if (func === "!=") func = "IS NOT";
-                        }
-
-                        if (arg === "null") {
-                            tools.assertSafeOperator(func);
-                            expressions.push(`${entityRef}.${$that._q(field)} ${func} ${arg}`);
-                        } else {
-                            // Check if arg is a parameterized placeholder
-                            const isPlaceholder = (arg === '?' || /^\$\d+$/.test(arg));
-                            if (isPlaceholder || func === "IN") {
-                                expressions.push(`${entityRef}.${$that._q(field)} ${func} ${arg}`);
-                            } else {
-                                tools.assertSafeOperator(func);
-                                // Escape the single quote so a literal can't break out.
-                                expressions.push(`${entityRef}.${$that._q(field)} ${func} '${tools.escapeSqlLiteral(arg)}'`);
-                            }
-                        }
-                    }
-                    if (expressions.length > 0) {
-                        andList.push(expressions.join(" AND "));
-                    }
-                }
-            }
-
-            if (andList.length > 0) {
-                return `AND ${andList.join(" AND ")}`;
+        if (!andEntity) return "";
+        const andList = [];
+        for (const entityPart in andEntity) {
+            const itemEntity = andEntity[entityPart];
+            for (const table in itemEntity[query.parentName]) {
+                const sql = this._conditionsSql(itemEntity[query.parentName][table], query, mainQuery);
+                if (sql) andList.push(sql);
             }
         }
-
-        return "";
+        return andList.length > 0 ? `AND ${andList.join(" AND ")}` : "";
     }
 
     /**
@@ -689,58 +638,78 @@ class postgresEngine {
      */
     buildWhere(query, mainQuery) {
         const whereEntity = query.where;
+        if (!whereEntity) return "";
+        const sql = this._conditionsSql(whereEntity[query.parentName].query, query, mainQuery);
+        return sql ? `WHERE ${sql}` : "";
+    }
+
+    /**
+     * One parsed condition list (a where() or an and()) as SQL joined by AND,
+     * with each `||` group in parentheses joined by OR; "" when it has none.
+     * Before 1.32.5 this engine ignored the groups and joined every condition
+     * with AND, so `a == 1 || a == 2` matched nothing.
+     */
+    _conditionsSql(item, query, mainQuery) {
         const $that = this;
+        const entity = this.getEntity(query.parentName, query.entityMap);
+        const exprs = (item && item.expressions) || [];
 
-        if (whereEntity) {
-            const entity = this.getEntity(query.parentName, query.entityMap);
-            const item = whereEntity[query.parentName].query;
-            const conditions = [];
-
-            for (const exp in item.expressions) {
-                // Use the field name verbatim for SQL emission. See buildAnd for full rationale.
-                const originalField = item.expressions[exp].field;
-                const capitalized = tools.capitalizeFirstLetter(originalField);
-                let field = originalField;
-                let entityRef = entity;
-
-                if (mainQuery[capitalized] && mainQuery[capitalized].isNavigational) {
-                    entityRef = $that.getEntity(capitalized, query.entityMap);
-                    field = item.fields[1];
-                }
-
-                let func = item.expressions[exp].func;
-                const arg = item.expressions[exp].arg;
-
-                // Handle NULL
-                if (arg === "null") {
-                    if (func === "=") func = "IS";
-                    if (func === "!=") func = "IS NOT";
-                }
-
-                if (arg === "null") {
-                    tools.assertSafeOperator(func);
-                    conditions.push(`${entityRef}.${$that._q(field)} ${func} ${arg}`);
-                } else if (func === "IN") {
-                    conditions.push(`${entityRef}.${$that._q(field)} ${func} ${arg}`);
-                } else {
-                    tools.assertSafeOperator(func);
-                    // Check if arg is a parameterized placeholder ($1, $2, etc.)
-                    const isPlaceholder = (arg === '?' || /^\$\d+$/.test(arg));
-                    if (isPlaceholder) {
-                        conditions.push(`${entityRef}.${$that._q(field)} ${func} ${arg}`);
-                    } else {
-                        // Escape the single quote so a literal can't break out.
-                        conditions.push(`${entityRef}.${$that._q(field)} ${func} '${tools.escapeSqlLiteral(arg)}'`);
-                    }
-                }
+        const exprToSql = (expr) => {
+            // Use the field name verbatim for SQL emission so it matches the
+            // actual column case. The capitalized form is only used for the
+            // navigational-relationship lookup (PascalCase keys like `User`).
+            const originalField = expr.field;
+            const capitalized = tools.capitalizeFirstLetter(originalField);
+            let field = originalField;
+            let entityRef = entity;
+            if (mainQuery[capitalized] && mainQuery[capitalized].isNavigational) {
+                entityRef = $that.getEntity(capitalized, query.entityMap);
+                if (item.fields && item.fields[1]) field = item.fields[1];
             }
+            let func = expr.func;
+            const arg = expr.arg;
+            if (!func && typeof arg === 'undefined') return null;
+            // Bare field or !field: IS [NOT] NULL
+            if (func === 'exists' && typeof arg === 'undefined') {
+                return `${entityRef}.${$that._q(field)} IS ${expr.negate === true ? '' : 'NOT '}NULL`;
+            }
+            if (arg === "null") {
+                if (func === "=") func = "IS";
+                if (func === "!=") func = "IS NOT";
+                tools.assertSafeOperator(func);
+                return `${entityRef}.${$that._q(field)} ${func} ${arg}`;
+            }
+            if (func === "IN") {
+                return `${entityRef}.${$that._q(field)} ${func} ${arg}`;
+            }
+            tools.assertSafeOperator(func);
+            // A parameterized placeholder ($1, $2, …) stays bare.
+            if (arg === '?' || /^\$\d+$/.test(arg)) {
+                return `${entityRef}.${$that._q(field)} ${func} ${arg}`;
+            }
+            // Escape the single quote so a literal can't break out.
+            return `${entityRef}.${$that._q(field)} ${func} '${tools.escapeSqlLiteral(arg)}'`;
+        };
 
-            if (conditions.length > 0) {
-                return `WHERE ${conditions.join(" AND ")}`;
+        const pieces = [];
+        for (let i = 0; i < exprs.length; i++) {
+            const e = exprs[i];
+            if (e.group) {
+                const gid = e.group;
+                const orParts = [];
+                while (i < exprs.length && exprs[i].group === gid) {
+                    const sql = exprToSql(exprs[i]);
+                    if (sql) orParts.push(sql);
+                    i++;
+                }
+                i--; // the for-loop steps forward again
+                if (orParts.length > 0) pieces.push(`(${orParts.join(" OR ")})`);
+            } else {
+                const sql = exprToSql(e);
+                if (sql) pieces.push(sql);
             }
         }
-
-        return "";
+        return pieces.join(" AND ");
     }
 
     buildLimit(query) {
