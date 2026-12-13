@@ -543,6 +543,12 @@ class SQLLiteEngine {
         return sql ? `WHERE ${sql}` : "";
     }
 
+    /** An IN list as written, with any subquery token (`__mrsub0__`) replaced by its SELECT. */
+    _withSubqueries(arg, query){
+        const subs = (query && query.subqueries) || {};
+        return String(arg).replace(/__mrsub\d+__/g, (token) => (subs[token] !== undefined ? subs[token] : token));
+    }
+
     /**
      * One parsed condition list (a where() or an and()) as SQL joined by
      * "and", with `||` groups in parentheses; "" when it has none.
@@ -585,8 +591,8 @@ class SQLLiteEngine {
                 tools.assertSafeOperator(func);
                 return `${ent}.${field}  ${func} ${arg}`;
             }
-            if(func === "IN"){
-                return `${ent}.${field}  ${func} ${arg}`;
+            if(func === "IN" || func === "NOT IN"){
+                return `${ent}.${field}  ${func} ${$that._withSubqueries(arg, query)}`;
             }
             tools.assertSafeOperator(func);
             // Check if arg is a parameterized placeholder (? for MySQL/SQLite, $1/$2/etc for Postgres)

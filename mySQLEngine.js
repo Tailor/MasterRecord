@@ -655,6 +655,12 @@ class MySQLEngine {
         return sql ? `WHERE ${sql}` : "";
     }
 
+    /** An IN list as written, with any subquery token (`__mrsub0__`) replaced by its SELECT. */
+    _withSubqueries(arg, query){
+        const subs = (query && query.subqueries) || {};
+        return String(arg).replace(/__mrsub\d+__/g, (token) => (subs[token] !== undefined ? subs[token] : token));
+    }
+
     /**
      * One parsed condition list (a where() or an and()) as SQL joined by AND,
      * with `||` groups in parentheses; "" when it has none. navKey(field) is
@@ -695,8 +701,8 @@ class MySQLEngine {
                 tools.assertSafeOperator(func);
                 return `${ent}.${$that._qi(field)} ${func} ${arg}`;
             }
-            if (func === "IN") {
-                return `${ent}.${$that._qi(field)} ${func} ${arg}`;
+            if (func === "IN" || func === "NOT IN") {
+                return `${ent}.${$that._qi(field)} ${func} ${$that._withSubqueries(arg, query)}`;
             }
             tools.assertSafeOperator(func);
             const isPlaceholder = (arg === '?');
