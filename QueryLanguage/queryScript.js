@@ -34,6 +34,9 @@ class queryScript{
         // or MATCH AGAINST and adds a __rank column.
         search : false,
         parentName : "",
+        // Subqueries used as .any() values: { __mrsub0__: 'SELECT ...' }.
+        // The engines put each in place of its token in an IN list.
+        subqueries : {},
         parameters: null  // Will hold QueryParameters instance
     };
 
@@ -54,6 +57,7 @@ class queryScript{
             orderByDesc : false,
             search : false,
             parentName : "",
+            subqueries : {},
             parameters: this.parameters
         };
     }
@@ -309,8 +313,15 @@ class queryScript{
 
     findExpression(fieldName, expression){
         // loop through and find expression
+        // The first condition on this column that no function (.any, .like)
+        // has claimed yet: functions are applied in the order they appear, so
+        // `c.board_id.any($$) && !c.board_id.any($$)` gives each its own.
         for (const key in expression) {
-
+           if(expression[key].field === fieldName && !expression[key].isFunction){
+            return expression[key]
+           }
+        }
+        for (const key in expression) {
            if(expression[key].field === fieldName){
             return expression[key]
            }
@@ -381,7 +392,10 @@ class queryScript{
                     if(part.name === "any"){
                         // var members = data.memberContext.Member.where(r => r.first_name.any($$), "Rich, james, Oliver" ).toList();
                         var expre = this.findExpression(part.parentFeild, cachedExpr.query.expressions)
-                        expre.func = "IN";
+                        // `!r.status.any($$)` is NOT IN (the parser marks the
+                        // negated bare field with negate before .any() is applied).
+                        expre.func = expre.negate === true ? "NOT IN" : "IN";
+                        delete expre.negate;
                         expre.arg = `(${part.query})`;
                         expre.isFunction = true;
                     }

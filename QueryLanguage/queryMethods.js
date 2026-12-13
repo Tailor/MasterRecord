@@ -3,6 +3,7 @@
 import entityTrackerModel from '../Entity/entityTrackerModel.js';
 import tools from '../Tools.js';
 import queryScript from './queryScript.js';
+import JoinQuery from './joinQuery.js';
 import FieldTransformer from '../Entity/fieldTransformer.js';
 
 /**
@@ -404,8 +405,17 @@ class queryMethods{
     // These operators are not implemented yet. They used to be empty bodies
     // returning undefined, so chaining off them threw a bare TypeError far
     // from the call site. Fail loudly and explain the alternative instead.
-    join(){
-        throw new Error('masterrecord: join() is not supported yet. Use include() for eager-loaded relationships, or ctx.query()/ctx.execute() for a hand-written JOIN.');
+    /**
+     * INNER JOIN another dbset or query on a pair of columns, then pick columns
+     * from any table (plain rows, not tracked). See QueryLanguage/joinQuery.js.
+     *
+     *   await ctx.Card.where('c => c.id == $$', id)
+     *       .join(ctx.Board, 'c => c.board_id', 'b => b.id')
+     *       .pick('c => c.title', { room: 'b => b.room_id' })
+     *       .toList();
+     */
+    join(other, leftKey, rightKey){
+        return new JoinQuery(this).join(other, leftKey, rightKey);
     }
 
     /**
@@ -493,8 +503,9 @@ class queryMethods{
         return { field, column };
     }
 
-    leftJoin(){
-        throw new Error('masterrecord: leftJoin() is not supported yet. Use include() (compiles to a LEFT JOIN) or ctx.query() for a hand-written JOIN.');
+    /** LEFT JOIN: like join(), keeping rows with no match (the joined columns are null). */
+    leftJoin(other, leftKey, rightKey){
+        return new JoinQuery(this).leftJoin(other, leftKey, rightKey);
     }
 
     ______orderByCount(query,  ...args){
@@ -851,6 +862,48 @@ class queryMethods{
         return { query: transformedStr, args: args };
     }
 
+    /** True for a masterrecord query (a dbset chain such as ctx.Board.where(...)). */
+    __isQueryBuilder(item){
+        return !!(item && typeof item === 'object' && item.__queryObject && item.__entity && item.__context
+            && typeof item.__validateAndCollectParameters === 'function');
+    }
+
+    /**
+     * The SELECT of a query used as an IN subquery, its parameters moved into
+     * this query's list in order (renumbered on PostgreSQL). It must select
+     * exactly one column, and run on the same database. Its global query
+     * filters apply; it is consumed (reset) like a query that ran.
+     */
+    __subquerySql(sub, methodName, dbType){
+        if(sub === this){
+            throw new Error(`Query argument error in ${methodName}: a query cannot be its own subquery.`);
+        }
+        sub.__applyQueryFilters();
+        const script = sub.__queryObject.script;
+        if(script.entityMap.length === 0){
+            sub.__queryObject.skipClause(sub.__entity.__name);
+        }
+        const fields = script.select && script.select.selectFields;
+        if(!fields || fields.length !== 1){
+            throw new Error(`Query argument error in ${methodName}: a subquery must select exactly one column, e.g. ctx.${sub.__entity.__name}.where(...).select('x => x.id').`);
+        }
+        const subDb = sub.__context.isSQLite ? 'sqlite' : sub.__context.isMySQL ? 'mysql' : sub.__context.isPostgres ? 'postgres' : 'unknown';
+        if(subDb !== dbType){
+            throw new Error(`Query argument error in ${methodName}: the subquery's context is ${subDb}, this query's is ${dbType}; both must be on the same database.`);
+        }
+        const built = sub.__context._SQLEngine.buildQuery(script, sub.__entity, sub.__context);
+        let sql = String(built.query).replace(/\s+/g, ' ').trim();
+        const innerParams = script.parameters ? [...script.parameters.getParams()] : [];
+        if(dbType === 'postgres'){
+            const placeholders = innerParams.map(v => this.__queryObject.parameters.addParam(v, dbType));
+            sql = sql.replace(/\$(\d+)\b/g, (m, n) => (placeholders[Number(n) - 1] !== undefined ? placeholders[Number(n) - 1] : m));
+        } else {
+            for(const v of innerParams){ this.__queryObject.parameters.addParam(v, dbType); }
+        }
+        sub.__reset();
+        return sql;
+    }
+
     __validateAndCollectParameters(str, args, methodName){
         // Normalize `<ident>.$$` (e.g. `ctx.$$`, `this.$$`) to bare `$$` so
         // TypeScript/ESLint-clean lambdas like `(u) => u.id == ctx.$$` work
@@ -909,6 +962,26 @@ class queryMethods{
                 // IN ('Acme', 'Inc.').
                 const nextAt = str.includes('$$') ? str.indexOf('$$') : str.search(/\$(?!\d)/);
                 const inAny = nextAt >= 0 && /\.any\(\s*$/.test(str.slice(0, nextAt));
+
+                // A masterrecord query as the value of .any($$) is a subquery:
+                // `r.board_id.any($$)` with ctx.Board.where(...).select('b => b.id')
+                // becomes `board_id IN (SELECT b.id FROM Board AS b WHERE ...)`.
+                if(this.__isQueryBuilder(item)){
+                    if(!inAny){
+                        const msg = `Query argument error in ${methodName}: a query can only be the value of .any($$) (an IN subquery), e.g. r.board_id.any($$) with ctx.Board.where(...).select('b => b.id').`;
+                        console.error(msg);
+                        throw new Error(msg);
+                    }
+                    const subqueries = this.__queryObject.script.subqueries || (this.__queryObject.script.subqueries = {});
+                    const token = `__mrsub${Object.keys(subqueries).length}__`;
+                    subqueries[token] = this.__subquerySql(item, methodName, dbType);
+                    if(str.includes('$$')){
+                        str = str.replace(/\$\$/, token);
+                    } else {
+                        str = str.replace(/\$(?!\d)/, token);
+                    }
+                    continue;
+                }
 
                 // Check if this is an array (for IN clauses / .includes() / .any())
                 let itemArray = null;

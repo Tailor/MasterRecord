@@ -155,6 +155,12 @@ class postgresEngine {
     }
 
     /** Scalar aggregate over the query's rows (EF Sum/Average/Min/Max): fn in SUM|AVG|MIN|MAX. */
+    /** Run a SELECT and return its rows as plain objects (joins, see QueryLanguage/joinQuery.js). */
+    async selectRows(sql, params = []){
+        const result = await this._runWithParams(sql, params);
+        return result && result.rows ? result.rows : [];
+    }
+
     /** EF GroupBy + aggregates (see SQLite engine for the contract). Positional params continue after the WHERE's. */
     async getGrouped(queryObject, entity, groups, aggs, having, orderBy){
         const q = queryObject.script;
@@ -643,6 +649,12 @@ class postgresEngine {
         return sql ? `WHERE ${sql}` : "";
     }
 
+    /** An IN list as written, with any subquery token (`__mrsub0__`) replaced by its SELECT. */
+    _withSubqueries(arg, query){
+        const subs = (query && query.subqueries) || {};
+        return String(arg).replace(/__mrsub\d+__/g, (token) => (subs[token] !== undefined ? subs[token] : token));
+    }
+
     /**
      * One parsed condition list (a where() or an and()) as SQL joined by AND,
      * with each `||` group in parentheses joined by OR; "" when it has none.
@@ -679,8 +691,8 @@ class postgresEngine {
                 tools.assertSafeOperator(func);
                 return `${entityRef}.${$that._q(field)} ${func} ${arg}`;
             }
-            if (func === "IN") {
-                return `${entityRef}.${$that._q(field)} ${func} ${arg}`;
+            if (func === "IN" || func === "NOT IN") {
+                return `${entityRef}.${$that._q(field)} ${func} ${$that._withSubqueries(arg, query)}`;
             }
             tools.assertSafeOperator(func);
             // A parameterized placeholder ($1, $2, …) stays bare.
