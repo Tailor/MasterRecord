@@ -1,5 +1,17 @@
 # MasterRecord Changelog
 
+## v1.32.5 — a value with a comma is one value
+
+**Fix: any `$$` string containing a comma was split into an IN-list, even with `==`.**
+`where('c => c.name == $$', 'Acme, Inc.')` became `name = ?, ?` and failed with "Too many parameter
+values", or matched other rows. Apps worked around it with raw SQL for anything a person typed.
+
+- A comma-separated string is read as a list only where it is the argument of `.any(…)` (and so of
+  `.includes(…)`, which becomes `.any`). Everywhere else (`==`, `!=`, `.like`, …) the comma is part of
+  the value. Arrays work as before.
+- New `test/comma-value-not-split.test.js`: `==`, `!=`, `and()`, `count()`, a comma value beside other
+  parameters in order, and `.any()` with a string and with an array. Six of its seven tests fail on 1.32.4.
+
 ## v1.32.4 — a context is freed as soon as nothing uses it
 
 **Fix: every context stayed in memory until the current job ended.** Each context registered

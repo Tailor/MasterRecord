@@ -902,13 +902,21 @@ class queryMethods{
                     throw new Error(msg);
                 }
 
+                // The placeholder this value fills, and whether it is the
+                // argument of .any( — the only place a comma-separated string
+                // means a list. Anywhere else (==, !=, .like, …) a comma is part
+                // of the value: "Acme, Inc." must match "Acme, Inc.", not become
+                // IN ('Acme', 'Inc.').
+                const nextAt = str.includes('$$') ? str.indexOf('$$') : str.search(/\$(?!\d)/);
+                const inAny = nextAt >= 0 && /\.any\(\s*$/.test(str.slice(0, nextAt));
+
                 // Check if this is an array (for IN clauses / .includes() / .any())
                 let itemArray = null;
                 if(Array.isArray(item)){
                     itemArray = item;
                 }
                 // Also handle comma-separated strings for .any() method
-                else if(typeof item === 'string' && item.includes(',')){
+                else if(typeof item === 'string' && inAny && item.includes(',')){
                     // Split comma-separated string into array
                     itemArray = item.split(',').map(v => v.trim());
                 }
