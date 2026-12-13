@@ -182,6 +182,9 @@ class queryMethods{
 
     /** EF Sum(): 0 for no rows. */
     async sum(field){ return this.__aggregate('SUM', field, 0); }
+
+    /** How many different non-null values a column has among the filtered rows (COUNT(DISTINCT col)). */
+    async countDistinct(field){ const n = await this.__aggregate('COUNT_DISTINCT', field, 0); return Number(n) || 0; }
     /** EF Average(): null for no rows. */
     async avg(field){ return this.__aggregate('AVG', field, null); }
     /** EF Min(): null for no rows. */
@@ -213,6 +216,30 @@ class queryMethods{
     /** EF Distinct(): SELECT DISTINCT over the projected columns. */
     distinct(){
         this.__queryObject.script.distinct = true;
+        return this;
+    }
+
+    /**
+     * Lock the rows this query reads until the transaction ends
+     * (SELECT … FOR UPDATE), so two workers cannot take the same row.
+     * Use it inside ctx.transaction(...) / beginTransaction(); outside one the
+     * lock ends with the statement.
+     *
+     *   await db.transaction(async () => {
+     *       const job = await db.Job.where('j => j.state == $$', 'ready')
+     *           .orderBy('j => j.id').forUpdate({ skipLocked: true }).single();
+     *       if (job) { job.state = 'running'; await db.saveChanges(); }
+     *   });
+     *
+     * PostgreSQL and MySQL 8: FOR UPDATE [SKIP LOCKED | NOWAIT]; on PostgreSQL
+     * only the main table is locked (FOR UPDATE OF). SQLite has no row locks:
+     * a SQLite write transaction already holds the whole database, so this is
+     * accepted and does nothing there.
+     * @param {{ skipLocked?: boolean, noWait?: boolean }} [opts]
+     */
+    forUpdate(opts = {}){
+        if (opts.skipLocked && opts.noWait) throw new Error('masterrecord: forUpdate() takes skipLocked or noWait, not both.');
+        this.__queryObject.script.lock = { skipLocked: !!opts.skipLocked, noWait: !!opts.noWait };
         return this;
     }
 
@@ -556,7 +583,7 @@ class queryMethods{
     async aggregate(spec, opts = {}){
         if (!this.__groupBy || !this.__groupBy.length) throw new Error('masterrecord: aggregate() must follow groupBy().');
         if (!spec || typeof spec !== 'object' || !Object.keys(spec).length) throw new Error('masterrecord: aggregate({ alias: "count" | [fn, column] }) requires at least one aggregate.');
-        const FN = { count: 'COUNT', sum: 'SUM', avg: 'AVG', min: 'MIN', max: 'MAX' };
+        const FN = { count: 'COUNT', countdistinct: 'COUNT', sum: 'SUM', avg: 'AVG', min: 'MIN', max: 'MAX' };
         const ident = /^[A-Za-z_][A-Za-z0-9_]*$/;
         const aggs = [];
         for (const [alias, def] of Object.entries(spec)) {
@@ -567,9 +594,10 @@ class queryMethods{
             else if (Array.isArray(def)) { [fn, column] = def; }
             else throw new Error(`masterrecord: aggregate '${alias}' must be 'count' or [fn, column].`);
             fn = String(fn).toLowerCase();
-            if (!FN[fn]) throw new Error(`masterrecord: unknown aggregate '${fn}' for '${alias}' (count, sum, avg, min, max).`);
+            if (!FN[fn]) throw new Error(`masterrecord: unknown aggregate '${fn}' for '${alias}' (count, countDistinct, sum, avg, min, max).`);
+            if (fn === 'countdistinct' && !column) throw new Error(`masterrecord: aggregate '${alias}' — countDistinct needs a column: ['countDistinct', 'x => x.user_id'].`);
             if (fn !== 'count' || column) column = this.__columnNameFrom(column, 'aggregate').column;
-            aggs.push({ alias, fn: FN[fn], column });
+            aggs.push({ alias, fn: FN[fn], column, distinct: fn === 'countdistinct' });
         }
         const having = [];
         for (const [alias, cond] of Object.entries(opts.having || {})) {

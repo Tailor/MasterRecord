@@ -167,12 +167,12 @@ class postgresEngine {
             ...groups.map(g => `${alias}.${qi(g.column)} AS ${qi(g.column)}`),
             // COUNT is bigint on Postgres; cast it to int so the driver returns a number
             // (EF/Npgsql does the same). SUM/AVG must NOT be cast — they can be fractional.
-            ...aggs.map(a => `${a.fn}(${a.column ? `${alias}.${qi(a.column)}` : '*'})${a.fn === 'COUNT' ? '::int' : ''} AS ${qi(a.alias)}`),
+            ...aggs.map(a => `${a.fn}(${a.distinct ? 'DISTINCT ' : ''}${a.column ? `${alias}.${qi(a.column)}` : '*'})${a.fn === 'COUNT' ? '::int' : ''} AS ${qi(a.alias)}`),
         ].join(', ');
         const params = q.parameters ? [...q.parameters.getParams()] : [];
         let sql = `SELECT ${sel} ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)} GROUP BY ${groups.map(g => `${alias}.${qi(g.column)}`).join(', ')}`;
         if (having && having.length) {
-            sql += ' HAVING ' + having.map(h => { params.push(h.value); return `${h.agg.fn}(${h.agg.column ? `${alias}.${qi(h.agg.column)}` : '*'}) ${h.op} $${params.length}`; }).join(' AND ');
+            sql += ' HAVING ' + having.map(h => { params.push(h.value); return `${h.agg.fn}(${h.agg.distinct ? 'DISTINCT ' : ''}${h.agg.column ? `${alias}.${qi(h.agg.column)}` : '*'}) ${h.op} $${params.length}`; }).join(' AND ');
         }
         sql += (orderBy && orderBy.length) ? ` ORDER BY ${orderBy.map(o => `${qi(o.name)}${o.desc ? ' DESC' : ' ASC'}`).join(', ')}` : ` ORDER BY ${groups.map(g => qi(g.column)).join(', ')}`;
         sql += ` ${this.buildLimit(q)} ${this.buildSkip(q)}`;
@@ -183,7 +183,7 @@ class postgresEngine {
     async getAggregate(queryObject, entity, fn, column){
         const q = queryObject.script;
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
-        const sql = `SELECT ${fn}(${alias}.${this._q(column)}) AS value ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)}`;
+        const sql = `SELECT ${fn === 'COUNT_DISTINCT' ? 'COUNT(DISTINCT ' : fn + '('}${alias}.${this._q(column)}) AS value ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)}`;
         const params = q.parameters ? q.parameters.getParams() : [];
         const result = await this._runWithParams(sql, params);
         const row = result && result.rows ? result.rows[0] : null;
@@ -508,7 +508,7 @@ class postgresEngine {
             }
         }
 
-        const sql = `SELECT ${query.distinct ? 'DISTINCT ' : ''}${selectClause} ${this.buildFrom(query, entity)} ${whereClause} ${this.buildAnd(query, entity)} ${orderByClause} ${this.buildLimit(query)} ${this.buildSkip(query)}`;
+        const sql = `SELECT ${query.distinct ? 'DISTINCT ' : ''}${selectClause} ${this.buildFrom(query, entity)} ${whereClause} ${this.buildAnd(query, entity)} ${orderByClause} ${this.buildLimit(query)} ${this.buildSkip(query)}${this.buildLock(query, entity)}`;
 
         return {
             query: sql,
@@ -719,6 +719,13 @@ class postgresEngine {
             }
         }
         return pieces.join(" AND ");
+    }
+
+    /** FOR UPDATE [SKIP LOCKED | NOWAIT] for forUpdate(); only the main table, so an include()'s outer join is allowed. */
+    buildLock(query, entity) {
+        if (!query.lock) return '';
+        const alias = this.getEntity(entity.__name, query.entityMap) || entity.__name;
+        return ` FOR UPDATE OF ${alias}${query.lock.skipLocked ? ' SKIP LOCKED' : query.lock.noWait ? ' NOWAIT' : ''}`;
     }
 
     buildLimit(query) {
