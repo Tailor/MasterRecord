@@ -1,4 +1,5 @@
 // Version 0.0.23
+import { setClause } from './QueryLanguage/setterOps.js';
 import tools from './Tools.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
 import { logCommand } from './logging.js';
@@ -74,12 +75,9 @@ class SQLLiteEngine {
         const alias = this.getEntity(entity.__name, query.entityMap) || entity.__name;
         const whereSql = `${this.buildWhere(query, entity)} ${this.buildAnd(query, entity)}`.trim();
         const whereParams = query.parameters ? query.parameters.getParams() : [];
-        const setParts = [], setParams = [];
-        for (const s of setters) {
-            if (s.raw !== undefined) { setParts.push(`[${s.column}] = ${s.raw}`); }
-            else { setParts.push(`[${s.column}] = ?`); setParams.push(s.value); }
-        }
-        const sql = `UPDATE [${entity.__name}] AS ${alias} SET ${setParts.join(', ')} ${whereSql}`;
+        const setParams = [];
+        const setSql = setClause(setters, (c) => `[${c}]`, (v) => { setParams.push(v); return '?'; });
+        const sql = `UPDATE [${entity.__name}] AS ${alias} SET ${setSql} ${whereSql}`;
         return this.affectedRows(this._runWithParams(sql, [...setParams, ...whereParams]));
     }
 
@@ -106,12 +104,12 @@ class SQLLiteEngine {
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
         const sel = [
             ...groups.map(g => `${alias}.[${g.column}] AS [${g.column}]`),
-            ...aggs.map(a => `${a.fn}(${a.column ? `${alias}.[${a.column}]` : '*'}) AS [${a.alias}]`),
+            ...aggs.map(a => `${a.fn}(${a.distinct ? 'DISTINCT ' : ''}${a.column ? `${alias}.[${a.column}]` : '*'}) AS [${a.alias}]`),
         ].join(', ');
         const params = q.parameters ? [...q.parameters.getParams()] : [];
         let sql = `SELECT ${sel} ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)} GROUP BY ${groups.map(g => `${alias}.[${g.column}]`).join(', ')}`;
         if (having && having.length) {
-            sql += ' HAVING ' + having.map(h => { params.push(h.value); return `${h.agg.fn}(${h.agg.column ? `${alias}.[${h.agg.column}]` : '*'}) ${h.op} ?`; }).join(' AND ');
+            sql += ' HAVING ' + having.map(h => { params.push(h.value); return `${h.agg.fn}(${h.agg.distinct ? 'DISTINCT ' : ''}${h.agg.column ? `${alias}.[${h.agg.column}]` : '*'}) ${h.op} ?`; }).join(' AND ');
         }
         sql += (orderBy && orderBy.length) ? ` ORDER BY ${orderBy.map(o => `[${o.name}]${o.desc ? ' DESC' : ' ASC'}`).join(', ')}` : ` ORDER BY ${groups.map(g => `[${g.column}]`).join(', ')}`;
         sql += ` ${this.buildTake(q)} ${this.buildSkip(q)}`;
@@ -122,7 +120,7 @@ class SQLLiteEngine {
     async getAggregate(queryObject, entity, fn, column){
         const q = queryObject.script;
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
-        const sql = `SELECT ${fn}(${alias}.[${column}]) AS value ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)}`;
+        const sql = `SELECT ${fn === 'COUNT_DISTINCT' ? 'COUNT(DISTINCT ' : fn + '('}${alias}.[${column}]) AS value ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)}`;
         const params = q.parameters ? q.parameters.getParams() : [];
         const row = this._observed(sql, params, () => this.db.prepare(sql).get(...this._bind(params)));
         return row ? row.value : null;

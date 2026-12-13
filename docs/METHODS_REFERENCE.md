@@ -75,6 +75,10 @@ context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 | `.where('c => c.board_id.any($$)', ctx.Board.where(...).select('b => b.id'))` | `Where(c => ids.Contains(c.BoardId))` over a query | `IN (SELECT …)` subquery; the subquery selects one column, same database (1.33.0) |
 | `.where('c => !c.status.any($$)', list or query)` | `!list.Contains(x)` | `NOT IN (…)` (1.33.0). Note SQL: NOT IN with a NULL in the list matches nothing |
 | `.join(ctx.Board, 'c => c.board_id', 'b => b.id')` / `.leftJoin(...)` | `Join` / `GroupJoin…DefaultIfEmpty` | INNER / LEFT JOIN; then `.where/.and` (any table, WHERE), `.pick('c => c.title', { room: 'r => r.name' })`, `.orderBy/.thenBy[Descending]`, `.take/.skip`, `.toList/.single/.count`. A joined query's own `where()` goes in its ON clause. Plain rows, typed numbers and booleans (1.33.0) |
+| `.upsert(rows, { on: [...], update })` | `ExecuteUpsert` / `ON CONFLICT` | Insert or update by a unique key; `update` takes fields, `{ col: 'increment'\|'max'\|'min'\|'ifNull'\|'set' }`, `{ col: { set: v } }` or `false` (1.34.0) |
+| `.executeUpdate({ n: { increment: 1 }, peak: { max: v } })` | `SetProperty(x => x.N, x => x.N + 1)` | Update operations, parameterized: increment, decrement, max, min, ifNull (1.34.0) |
+| `.forUpdate({ skipLocked, noWait })` | `FOR UPDATE` hint | Row locks until the transaction ends (PostgreSQL, MySQL 8); accepted, no effect on SQLite (1.34.0) |
+| `.countDistinct('col')`, `aggregate({ n: ['countDistinct', 'x => x.col'] })` | `Select(x => x.Col).Distinct().Count()` | `COUNT(DISTINCT col)` (1.34.0) |
 | `.toObjectList([options])` | projection | Plain-object results (not tracked) |
 | `.pluck(field)` | — | One column, as a SQL projection |
 | `.asNoTracking()` / `.asTracking()` | `AsNoTracking/AsTracking` | Per-query tracking control |

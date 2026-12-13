@@ -37,6 +37,7 @@ class queryScript{
         // Subqueries used as .any() values: { __mrsub0__: 'SELECT ...' }.
         // The engines put each in place of its token in an IN list.
         subqueries : {},
+        lock : null,
         parameters: null  // Will hold QueryParameters instance
     };
 
@@ -58,6 +59,7 @@ class queryScript{
             search : false,
             parentName : "",
             subqueries : {},
+        lock : null,
             parameters: this.parameters
         };
     }

@@ -1,4 +1,5 @@
 // Version 1.0.0 - Complete MySQL implementation with mysql2/promise
+import { setClause } from './QueryLanguage/setterOps.js';
 import tools from './Tools.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
 import { logCommand } from './logging.js';
@@ -104,12 +105,9 @@ class MySQLEngine {
         const alias = this.getEntity(entity.__name, query.entityMap) || entity.__name;
         const whereSql = `${this.buildWhere(query, entity)} ${this.buildAnd(query, entity)}`.trim();
         const whereParams = query.parameters ? query.parameters.getParams() : [];
-        const setParts = [], setParams = [];
-        for (const s of setters) {
-            if (s.raw !== undefined) { setParts.push(`\`${s.column}\` = ${s.raw}`); }
-            else { setParts.push(`\`${s.column}\` = ?`); setParams.push(s.value); }
-        }
-        const sql = `UPDATE \`${entity.__name}\` AS ${alias} SET ${setParts.join(', ')} ${whereSql}`;
+        const setParams = [];
+        const setSql = setClause(setters, (c) => `\`${c}\``, (v) => { setParams.push(v); return '?'; });
+        const sql = `UPDATE \`${entity.__name}\` AS ${alias} SET ${setSql} ${whereSql}`;
         return this.affectedRows(await this._runWithParams(sql, [...setParams, ...whereParams]));
     }
 
@@ -137,12 +135,12 @@ class MySQLEngine {
         const qi = (n) => this._qi(n);
         const sel = [
             ...groups.map(g => `${alias}.${qi(g.column)} AS ${qi(g.column)}`),
-            ...aggs.map(a => `${a.fn}(${a.column ? `${alias}.${qi(a.column)}` : '*'}) AS ${qi(a.alias)}`),
+            ...aggs.map(a => `${a.fn}(${a.distinct ? 'DISTINCT ' : ''}${a.column ? `${alias}.${qi(a.column)}` : '*'}) AS ${qi(a.alias)}`),
         ].join(', ');
         const params = q.parameters ? [...q.parameters.getParams()] : [];
         let sql = `SELECT ${sel} ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)} GROUP BY ${groups.map(g => `${alias}.${qi(g.column)}`).join(', ')}`;
         if (having && having.length) {
-            sql += ' HAVING ' + having.map(h => { params.push(h.value); return `${h.agg.fn}(${h.agg.column ? `${alias}.${qi(h.agg.column)}` : '*'}) ${h.op} ?`; }).join(' AND ');
+            sql += ' HAVING ' + having.map(h => { params.push(h.value); return `${h.agg.fn}(${h.agg.distinct ? 'DISTINCT ' : ''}${h.agg.column ? `${alias}.${qi(h.agg.column)}` : '*'}) ${h.op} ?`; }).join(' AND ');
         }
         sql += (orderBy && orderBy.length) ? ` ORDER BY ${orderBy.map(o => `${qi(o.name)}${o.desc ? ' DESC' : ' ASC'}`).join(', ')}` : ` ORDER BY ${groups.map(g => qi(g.column)).join(', ')}`;
         const lim = typeof this.buildLimit === 'function' ? this.buildLimit(q) : (typeof this.buildTake === 'function' ? this.buildTake(q) : '');
@@ -155,7 +153,7 @@ class MySQLEngine {
     async getAggregate(queryObject, entity, fn, column){
         const q = queryObject.script;
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
-        const sql = `SELECT ${fn}(${alias}.\`${column}\`) AS value ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)}`;
+        const sql = `SELECT ${fn === 'COUNT_DISTINCT' ? 'COUNT(DISTINCT ' : fn + '('}${alias}.\`${column}\`) AS value ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)}`;
         const params = q.parameters ? q.parameters.getParams() : [];
         const rows = await this._runWithParams(sql, params);
         return rows && rows[0] ? rows[0].value : null;
@@ -451,7 +449,7 @@ class MySQLEngine {
             }
         }
 
-        const queryString = `${queryObject.select} ${queryObject.from} ${queryObject.include} ${queryObject.where} ${queryObject.and} ${queryObject.orderBy} ${queryObject.take} ${queryObject.skip}`;
+        const queryString = `${queryObject.select} ${queryObject.from} ${queryObject.include} ${queryObject.where} ${queryObject.and} ${queryObject.orderBy} ${queryObject.take} ${queryObject.skip}${query.lock ? ` FOR UPDATE${query.lock.skipLocked ? ' SKIP LOCKED' : query.lock.noWait ? ' NOWAIT' : ''}` : ''}`;
         return {
             query: queryString,
             entity: this.getEntity(entity.__name, query.entityMap)

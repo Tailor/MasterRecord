@@ -1,5 +1,45 @@
 # MasterRecord Changelog
 
+## v1.34.0 — upsert, update operations, row locks, COUNT DISTINCT
+
+**New: `upsert(rows, { on, update })`.** INSERT a row, or update the one already there when a unique key matches.
+It is one statement per batch, with no tracker. It compiles to `ON CONFLICT … DO UPDATE` / `DO NOTHING` on SQLite and
+PostgreSQL, and to `ON DUPLICATE KEY UPDATE` on MySQL.
+
+```js
+await db.Usage.upsert(rows, {
+    on: ['project_id', 'window_start', 'metric'],           // a unique index or primary key
+    update: { value: 'increment', peak: 'max', first_seen: 'min', note: 'ifNull' },
+});
+```
+
+- `update` takes several forms:
+  - omitted: every inserted column except those in `on` takes the new value;
+  - `['a', 'b']`: only those columns do;
+  - `{ a: 'increment' | 'decrement' | 'max' | 'min' | 'ifNull' | 'set' }`: the new value is combined with the stored one;
+  - `{ a: { set: 0 } }`: the column gets a fixed value;
+  - `` sql`…` ``: a raw expression;
+  - `false`: the existing row is kept, so the insert happens only if the row is missing.
+- One row or many. Large batches are split under each engine's parameter limit.
+- `max` and `min` treat a stored NULL as "take the new value", and behave the same on every engine.
+
+**New: update operations in `executeUpdate()`.** For example:
+`{ views: { increment: 1 }, peak: { max: n }, first_seen: { min: t }, note: { ifNull: 'x' } }`.
+Values are parameters. `increment` treats NULL as 0.
+
+**New: `forUpdate({ skipLocked?, noWait? })`.** This is `SELECT … FOR UPDATE [SKIP LOCKED | NOWAIT]`, and holds the rows
+until the transaction ends, so two workers can't take the same job. On PostgreSQL only the main table is locked, so
+`include()` still works. On SQLite it is accepted and does nothing, because a write transaction already holds the
+whole database.
+
+**New: COUNT DISTINCT.** You can write `.countDistinct('user_ref')`, or use `['countDistinct', 'x => x.user_ref']` in
+`groupBy().aggregate()`, including in `having`.
+
+- New `test/integration/upsert.test.js` and `locks-distinct.test.js` cover these. They run on SQLite always and on
+  MySQL/PostgreSQL with the environment variables. On PostgreSQL a second connection really holds a lock:
+  `skipLocked` skips the row and `noWait` is refused. All pass on SQLite and PostgreSQL 16; MySQL was not run for
+  this release.
+
 ## v1.33.0 — joins, IN/NOT IN subqueries
 
 **New: `join()` and `leftJoin()`.** Join another dbset or query on a pair of columns, filter any table, and
