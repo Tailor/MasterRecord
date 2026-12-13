@@ -1,4 +1,5 @@
 // Version 0.0.23
+import { setClause } from './QueryLanguage/setterOps.js';
 import tools from './Tools.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
 import { logCommand } from './logging.js';
@@ -74,12 +75,9 @@ class SQLLiteEngine {
         const alias = this.getEntity(entity.__name, query.entityMap) || entity.__name;
         const whereSql = `${this.buildWhere(query, entity)} ${this.buildAnd(query, entity)}`.trim();
         const whereParams = query.parameters ? query.parameters.getParams() : [];
-        const setParts = [], setParams = [];
-        for (const s of setters) {
-            if (s.raw !== undefined) { setParts.push(`[${s.column}] = ${s.raw}`); }
-            else { setParts.push(`[${s.column}] = ?`); setParams.push(s.value); }
-        }
-        const sql = `UPDATE [${entity.__name}] AS ${alias} SET ${setParts.join(', ')} ${whereSql}`;
+        const setParams = [];
+        const setSql = setClause(setters, (c) => `[${c}]`, (v) => { setParams.push(v); return '?'; });
+        const sql = `UPDATE [${entity.__name}] AS ${alias} SET ${setSql} ${whereSql}`;
         return this.affectedRows(this._runWithParams(sql, [...setParams, ...whereParams]));
     }
 

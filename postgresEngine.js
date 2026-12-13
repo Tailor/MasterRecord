@@ -1,4 +1,5 @@
 // Version 0.1.0 - Complete PostgreSQL implementation with pg 8.16.3
+import { setClause } from './QueryLanguage/setterOps.js';
 import tools from './Tools.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
 import { logCommand } from './logging.js';
@@ -137,12 +138,8 @@ class postgresEngine {
         const whereSql = `${this.buildWhere(query, entity)} ${this.buildAnd(query, entity)}`.trim();
         const whereParams = query.parameters ? query.parameters.getParams() : [];
         const params = [...whereParams];
-        const setParts = [];
-        for (const s of setters) {
-            if (s.raw !== undefined) { setParts.push(`${this._q(s.column)} = ${s.raw}`); }
-            else { params.push(s.value); setParts.push(`${this._q(s.column)} = $${params.length}`); }
-        }
-        const sql = `UPDATE ${this._q(entity.__name)} AS ${alias} SET ${setParts.join(', ')} ${whereSql}`;
+        const setSql = setClause(setters, (c) => this._q(c), (v) => { params.push(v); return `$${params.length}`; });
+        const sql = `UPDATE ${this._q(entity.__name)} AS ${alias} SET ${setSql} ${whereSql}`;
         return this.affectedRows(await this._runWithParams(sql, params));
     }
 

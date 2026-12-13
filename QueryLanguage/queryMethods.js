@@ -4,6 +4,7 @@ import entityTrackerModel from '../Entity/entityTrackerModel.js';
 import tools from '../Tools.js';
 import queryScript from './queryScript.js';
 import JoinQuery from './joinQuery.js';
+import { operationOf, upsertSql, SET_OPS } from './setterOps.js';
 import FieldTransformer from '../Entity/fieldTransformer.js';
 
 /**
@@ -264,25 +265,137 @@ class queryMethods{
             throw new TypeError('masterrecord: executeUpdate(setters) expects a non-empty object of { column: value | sql`...` }.');
         }
         this.__guardExecuteQuery('executeUpdate');
-        const def = this.__entity;
         const list = [];
         for (const [col, val] of Object.entries(setters)) {
-            const f = def[col];
-            if (!f || typeof f !== 'object' || f.type === 'hasOne' || f.type === 'hasMany' || f.type === 'hasManyThrough') {
-                throw new Error(`masterrecord: executeUpdate — '${col}' is not a column of ${def.__name}.`);
-            }
+            const { f, column } = this.__writableColumn(col, 'executeUpdate');
             if (f.primary) throw new Error(`masterrecord: executeUpdate — cannot update the primary key '${col}'.`);
-            const column = (f.relationshipType === 'belongsTo' && f.foreignKey) ? f.foreignKey : (f.name || col);
+            const op = operationOf(val);
             if (val && typeof val === 'object' && typeof val.__rawSql === 'string') {
                 list.push({ column, raw: val.__rawSql });
+            } else if (op) {
+                this.__checkNumericOp(op.op, f, col, 'executeUpdate');
+                list.push({ column, op: op.op, value: this.__toDbValue(f, col, op.value) });
             } else {
-                let v = val;
-                if (FieldTransformer.hasTransformer(f)) v = FieldTransformer.toDatabase(v, f, def.__name, col);
-                if (typeof v === 'boolean' && !this.__context.isPostgres) v = v ? 1 : 0;
-                list.push({ column, value: v });
+                list.push({ column, value: this.__toDbValue(f, col, val) });
             }
         }
         return this.__runExecute(eng => eng.executeUpdate(this.__queryObject.script, this.__entity, list));
+    }
+
+    /** { f, column } for a field name that is a real column of this entity, else a named error. */
+    __writableColumn(col, method){
+        const def = this.__entity;
+        const f = def[col];
+        if (!f || typeof f !== 'object' || f.type === 'hasOne' || f.type === 'hasMany' || f.type === 'hasManyThrough' || f.lifecycle === true) {
+            throw new Error(`masterrecord: ${method} — '${col}' is not a column of ${def.__name}.`);
+        }
+        const column = (f.relationshipType === 'belongsTo' && f.foreignKey) ? f.foreignKey : (f.name || col);
+        return { f, column };
+    }
+
+    /** A value as the database stores it: field transformers, and 1/0 for booleans off PostgreSQL. */
+    __toDbValue(f, col, value){
+        let v = value;
+        if (FieldTransformer.hasTransformer(f)) v = FieldTransformer.toDatabase(v, f, this.__entity.__name, col);
+        if (typeof v === 'boolean' && !this.__context.isPostgres) v = v ? 1 : 0;
+        return v;
+    }
+
+    __checkNumericOp(op, f, col, method){
+        if ((op === 'increment' || op === 'decrement') && !['integer', 'bigint', 'float', 'decimal'].includes(f.type)) {
+            throw new Error(`masterrecord: ${method} — '${op}' needs a number column; '${col}' is ${f.type}.`);
+        }
+    }
+
+    /**
+     * INSERT rows, or UPDATE the row already there when a unique key matches
+     * (EF's ExecuteUpsert / Prisma upsert / SQL ON CONFLICT). One statement per
+     * batch, no tracker.
+     *
+     *   await db.Usage.upsert(
+     *       { project_id: 1, window_start: hour, metric: 'tokens', value: 120 },
+     *       { on: ['project_id', 'window_start', 'metric'], update: { value: 'increment' } });
+     *
+     * @param {object|object[]} rows   one row or many; every row has the same fields
+     * @param {object} opts
+     * @param {string[]} opts.on       the columns of a unique index or primary key that decide "already there"
+     *                                 (MySQL uses whichever unique key matches; it is still checked here)
+     * @param {string[]|object|false} [opts.update]  what an existing row gets:
+     *   omitted          every inserted column but `on` takes the new value
+     *   ['a', 'b']       only these take the new value
+     *   { a: 'increment', b: 'max', c: 'set', d: 'ifNull' }   combine the new value with the stored one
+     *   { a: { set: 0 }, b: { increment: 1 } }                  a fixed value instead of the new one
+     *   false or []      keep the existing row as it is (insert only if missing)
+     * @returns {Promise<number>} rows written as the database counts them (MySQL counts an updated row as 2)
+     */
+    async upsert(rows, opts = {}){
+        const list = Array.isArray(rows) ? rows : [rows];
+        if (!list.length) return 0;
+        if (list.some(r => !r || typeof r !== 'object' || Array.isArray(r))) throw new TypeError('masterrecord: upsert(rows) expects an object or an array of objects.');
+        const script = this.__queryObject.script;
+        if (script.where || (script.and && script.and.length) || script.raw) {
+            throw new Error('masterrecord: upsert() goes on the dbset itself (ctx.X.upsert(...)), not after where().');
+        }
+        const fields = Object.keys(list[0]);
+        if (!fields.length) throw new TypeError('masterrecord: upsert() needs at least one field in each row.');
+        for (const r of list) {
+            const keys = Object.keys(r);
+            if (keys.length !== fields.length || keys.some(k => !fields.includes(k))) {
+                throw new Error(`masterrecord: upsert() — every row needs the same fields (${fields.join(', ')}).`);
+            }
+        }
+        const cols = fields.map(k => ({ field: k, ...this.__writableColumn(k, 'upsert') }));
+        const on = Array.isArray(opts.on) ? opts.on : (typeof opts.on === 'string' ? [opts.on] : null);
+        if (!on || !on.length) throw new Error("masterrecord: upsert() needs { on: ['column', ...] } — the unique columns that decide whether a row is already there.");
+        const conflict = on.map(k => {
+            const c = cols.find(x => x.field === k);
+            if (!c) throw new Error(`masterrecord: upsert() — '${k}' in on: must be one of the row's fields.`);
+            return c.column;
+        });
+        const updates = [];
+        const addUpdate = (field, spec) => {
+            const c = cols.find(x => x.field === field) || { field, ...this.__writableColumn(field, 'upsert') };
+            if (on.includes(field)) throw new Error(`masterrecord: upsert() — '${field}' is in on:, so it cannot also be updated.`);
+            if (spec && typeof spec === 'object' && typeof spec.__rawSql === 'string') { updates.push({ column: c.column, source: 'raw', raw: spec.__rawSql }); return; }
+            const fixed = operationOf(spec);
+            if (fixed) {
+                this.__checkNumericOp(fixed.op, c.f, field, 'upsert');
+                updates.push({ column: c.column, op: fixed.op, source: 'constant', value: this.__toDbValue(c.f, field, fixed.value) });
+                return;
+            }
+            const op = spec === true ? 'set' : spec;
+            if (typeof op !== 'string' || !SET_OPS.includes(op)) {
+                throw new Error(`masterrecord: upsert() — update.${field} must be one of ${SET_OPS.map(o => `'${o}'`).join(', ')}, { set: value } or sql\`...\`.`);
+            }
+            if (!cols.some(x => x.field === field)) throw new Error(`masterrecord: upsert() — update.${field}: '${op}' uses the new row's value, but the rows have no '${field}'. Use { ${op}: value }.`);
+            this.__checkNumericOp(op, c.f, field, 'upsert');
+            updates.push({ column: c.column, op, source: 'incoming' });
+        };
+        if (opts.update === undefined) {
+            for (const c of cols) if (!on.includes(c.field) && !c.f.primary) addUpdate(c.field, 'set');
+        } else if (opts.update === false) {
+            // keep the existing row
+        } else if (Array.isArray(opts.update)) {
+            for (const k of opts.update) addUpdate(k, 'set');
+        } else if (opts.update && typeof opts.update === 'object') {
+            for (const [k, spec] of Object.entries(opts.update)) addUpdate(k, spec);
+        } else {
+            throw new TypeError('masterrecord: upsert() — update: must be a list of fields, an object, or false.');
+        }
+        const values = list.map(r => cols.map(c => this.__toDbValue(c.f, c.field, r[c.field] === undefined ? null : r[c.field])));
+        const ctx = this.__context;
+        const db = ctx.isSQLite ? 'sqlite' : ctx.isMySQL ? 'mysql' : ctx.isPostgres ? 'postgres' : null;
+        if (!db) throw new Error('masterrecord: upsert() supports SQLite, MySQL and PostgreSQL.');
+        // Stay well under each engine's parameter limit (SQLite 32766, PostgreSQL 65535).
+        const perBatch = Math.max(1, Math.floor(30000 / cols.length));
+        return this.__runExecute(async eng => {
+            let written = 0;
+            for (let i = 0; i < values.length; i += perBatch) {
+                const { sql, params } = upsertSql(db, this.__entity.__name, cols.map(c => c.column), values.slice(i, i + perBatch), conflict, updates);
+                written += eng.affectedRows(await eng._runWithParams(sql, params));
+            }
+            return written;
+        });
     }
 
     /**
