@@ -72,6 +72,9 @@ context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 | `.thenBy(field)` / `.thenByDescending(field)` | `ThenBy` | Secondary sort keys after `orderBy` |
 | `.distinct()` | `Distinct` | `SELECT DISTINCT` |
 | `.groupBy('o => o.status').aggregate({ n: 'count', total: ['sum','amount'] }, { having, orderBy })` | `GroupBy` + `Select(g => new {…})` | `GROUP BY` / `HAVING` SQL; returns plain rows |
+| `.where('c => c.board_id.any($$)', ctx.Board.where(...).select('b => b.id'))` | `Where(c => ids.Contains(c.BoardId))` over a query | `IN (SELECT …)` subquery; the subquery selects one column, same database (1.33.0) |
+| `.where('c => !c.status.any($$)', list or query)` | `!list.Contains(x)` | `NOT IN (…)` (1.33.0). Note SQL: NOT IN with a NULL in the list matches nothing |
+| `.join(ctx.Board, 'c => c.board_id', 'b => b.id')` / `.leftJoin(...)` | `Join` / `GroupJoin…DefaultIfEmpty` | INNER / LEFT JOIN; then `.where/.and` (any table, WHERE), `.pick('c => c.title', { room: 'r => r.name' })`, `.orderBy/.thenBy[Descending]`, `.take/.skip`, `.toList/.single/.count`. A joined query's own `where()` goes in its ON clause. Plain rows, typed numbers and booleans (1.33.0) |
 | `.toObjectList([options])` | projection | Plain-object results (not tracked) |
 | `.pluck(field)` | — | One column, as a SQL projection |
 | `.asNoTracking()` / `.asTracking()` | `AsNoTracking/AsTracking` | Per-query tracking control |
@@ -99,7 +102,7 @@ context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 | `ctx.dbset(Cat, { extends: Animal, discriminator?, value? })` | TPH (`HasDiscriminator().HasValue()`) | One table + discriminator; `ctx.Cat` filtered by type; `ctx.Animal` materializes derived types |
 | `(await post.tags).add(tag)` / `.remove(tag)`; `entry(e).collection(nav).add/remove/load`; `entry(e).reference(nav).load` | `Collection(n).Add/Remove/Load`, `Reference(n).Load` | Tracked; persisted by `saveChanges()` |
 
-Not yet supported (throw a clear error): `join()`, `leftJoin()`, `groupBy()`, `thenInclude` (nested include).
+Not yet supported: `groupBy()` over a join, joins on more than one column pair, `a || (b && c)` (`&&` binds first when parsing; write two queries).
 
 ### Lambda Expression Functions
 

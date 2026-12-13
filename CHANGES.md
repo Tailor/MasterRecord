@@ -1,5 +1,46 @@
 # MasterRecord Changelog
 
+## v1.33.0 — joins, IN/NOT IN subqueries
+
+**New: `join()` and `leftJoin()`.** Join another dbset or query on a pair of columns, filter any table, and
+pick columns from any table. Rows are plain objects (not tracked), with integer, bigint, float and decimal
+columns as numbers and booleans as true/false on every engine.
+
+```js
+const rows = await ctx.Card.where('c => c.id == $$', id)
+    .join(ctx.Board, 'c => c.board_id', 'b => b.id')
+    .leftJoin(ctx.Room.where('r => r.archived == $$', false), 'b => b.room_id', 'r => r.id')
+    .where('b => b.name != $$', 'Old')
+    .pick('c => c.id', 'c => c.title', { room: 'r => r.name' })
+    .orderBy('b => b.name').take(20)
+    .toList();
+```
+
+- Each table is named by its lambda's parameter. A query passed to `join()`/`leftJoin()` keeps its own
+  `where()`, which goes in that join's ON clause, so a LEFT JOIN still keeps rows with no match.
+  `.where()`/`.and()` on the join filter the result (`.where('r => r.id == null')` finds rows with no match).
+- `.pick(...)`, `.orderBy/.orderByDescending/.thenBy/.thenByDescending`, `.take/.skip`, `.toList()`,
+  `.single()`/`.first()` and `.count()`. Global query filters apply to every table.
+- Mistakes are named: an unknown table letter, a column that is not on that table, two picked columns
+  with the same name, a joined query whose conditions use another letter.
+- Not yet: `groupBy()` over a join, joins on more than one column pair.
+
+**New: IN / NOT IN subqueries.** A query is accepted as the value of `.any($$)`:
+`ctx.Card.where('c => c.board_id.any($$)', ctx.Board.where('b => b.room_id == $$', 1).select('b => b.id'))`
+is `board_id IN (SELECT b.id FROM Board AS b WHERE b.room_id = ?)`. Its parameters join the outer query's in
+order (renumbered on PostgreSQL), and its global query filters apply. It must select one column and run on
+the same database.
+
+**New: NOT IN.** `!c.status.any($$)` with a list or a query is `status NOT IN (…)`.
+
+**Fix: the same column twice with `.any()`/`.like()`** (`c.board_id.any($$) && !c.board_id.any($$)`) gave both
+values to the first condition ("Too many parameter values"); each call now takes its own.
+
+- New `test/integration/joins.test.js` (11 cases) and `test/integration/subqueries.test.js` (8 cases), run on
+  SQLite always and on MySQL/PostgreSQL with `MR_TEST_MYSQL_URL`/`MR_TEST_PG_URL`. All pass on SQLite and
+  PostgreSQL 16; MySQL was not run for this release.
+- `docs/METHODS_REFERENCE.md` lists them, and no longer says `groupBy()` and `thenInclude()` are unsupported.
+
 ## v1.32.5 — `||` works on PostgreSQL; a comma value is one value; `.and()` matches `.where()`
 
 **Fix: on PostgreSQL every `||` was an AND, so an OR query returned the wrong rows with no error.**

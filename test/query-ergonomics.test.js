@@ -127,7 +127,7 @@ test('context.add / remove / addRange / removeRange (EF DbContext.Add/Remove) re
 
 test('join() / groupBy() fail loudly instead of returning undefined', () => {
     const ctx = makeCtx();
-    assert.throws(() => ctx.Item.join(), /not supported yet/);
+    assert.throws(() => ctx.Item.join(), /takes a dbset or query/);             // join() is real since 1.33.0
     assert.throws(() => ctx.Item.groupBy(), /requires at least one column/);   // groupBy() is real since 1.21.0 (groupBy().aggregate())
-    assert.throws(() => ctx.Item.leftJoin(), /not supported yet/);
+    assert.throws(() => ctx.Item.leftJoin(), /takes a dbset or query/);
 });

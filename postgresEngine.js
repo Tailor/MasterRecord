@@ -155,6 +155,12 @@ class postgresEngine {
     }
 
     /** Scalar aggregate over the query's rows (EF Sum/Average/Min/Max): fn in SUM|AVG|MIN|MAX. */
+    /** Run a SELECT and return its rows as plain objects (joins, see QueryLanguage/joinQuery.js). */
+    async selectRows(sql, params = []){
+        const result = await this._runWithParams(sql, params);
+        return result && result.rows ? result.rows : [];
+    }
+
     /** EF GroupBy + aggregates (see SQLite engine for the contract). Positional params continue after the WHERE's. */
     async getGrouped(queryObject, entity, groups, aggs, having, orderBy){
         const q = queryObject.script;

@@ -124,6 +124,12 @@ class MySQLEngine {
     }
 
     /** Scalar aggregate over the query's rows (EF Sum/Average/Min/Max): fn in SUM|AVG|MIN|MAX. */
+    /** Run a SELECT and return its rows as plain objects (joins, see QueryLanguage/joinQuery.js). */
+    async selectRows(sql, params = []){
+        const rows = await this._runWithParams(sql, params);
+        return Array.isArray(rows) ? rows : [];
+    }
+
     /** EF GroupBy + aggregates (see SQLite engine for the contract). */
     async getGrouped(queryObject, entity, groups, aggs, having, orderBy){
         const q = queryObject.script;

@@ -3,6 +3,7 @@
 import entityTrackerModel from '../Entity/entityTrackerModel.js';
 import tools from '../Tools.js';
 import queryScript from './queryScript.js';
+import JoinQuery from './joinQuery.js';
 import FieldTransformer from '../Entity/fieldTransformer.js';
 
 /**
@@ -404,8 +405,17 @@ class queryMethods{
     // These operators are not implemented yet. They used to be empty bodies
     // returning undefined, so chaining off them threw a bare TypeError far
     // from the call site. Fail loudly and explain the alternative instead.
-    join(){
-        throw new Error('masterrecord: join() is not supported yet. Use include() for eager-loaded relationships, or ctx.query()/ctx.execute() for a hand-written JOIN.');
+    /**
+     * INNER JOIN another dbset or query on a pair of columns, then pick columns
+     * from any table (plain rows, not tracked). See QueryLanguage/joinQuery.js.
+     *
+     *   await ctx.Card.where('c => c.id == $$', id)
+     *       .join(ctx.Board, 'c => c.board_id', 'b => b.id')
+     *       .pick('c => c.title', { room: 'b => b.room_id' })
+     *       .toList();
+     */
+    join(other, leftKey, rightKey){
+        return new JoinQuery(this).join(other, leftKey, rightKey);
     }
 
     /**
@@ -493,8 +503,9 @@ class queryMethods{
         return { field, column };
     }
 
-    leftJoin(){
-        throw new Error('masterrecord: leftJoin() is not supported yet. Use include() (compiles to a LEFT JOIN) or ctx.query() for a hand-written JOIN.');
+    /** LEFT JOIN: like join(), keeping rows with no match (the joined columns are null). */
+    leftJoin(other, leftKey, rightKey){
+        return new JoinQuery(this).leftJoin(other, leftKey, rightKey);
     }
 
     ______orderByCount(query,  ...args){

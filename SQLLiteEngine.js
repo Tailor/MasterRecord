@@ -91,6 +91,11 @@ class SQLLiteEngine {
         return this.affectedRows(this._runWithParams(sql, whereParams));
     }
 
+    /** Run a SELECT and return its rows as plain objects (joins, see QueryLanguage/joinQuery.js). */
+    async selectRows(sql, params = []){
+        return this._observed(sql, params, () => this.db.prepare(sql).all(...this._bind(params)));
+    }
+
     /**
      * EF GroupBy + aggregates: SELECT <groups>, <aggs> ... GROUP BY [HAVING] [ORDER BY] [LIMIT/OFFSET].
      * groups: [{ column }], aggs: [{ alias, fn, column|null }], having: [{ agg, op, value }],
