@@ -1,6 +1,23 @@
 # MasterRecord Changelog
 
-## v1.32.5 — a value with a comma is one value; `.and()` matches `.where()` on SQLite
+## v1.32.5 — `||` works on PostgreSQL; a comma value is one value; `.and()` matches `.where()`
+
+**Fix: on PostgreSQL every `||` was an AND, so an OR query returned the wrong rows with no error.**
+`where('r => r.metric == $$ || r.metric == $$', 'a', 'c')` became `metric = $1 AND metric = $2` and
+matched nothing; SQLite matched both. MySQL had the same fault in `.and()`. Apps on PostgreSQL went
+around it with raw SQL (CodeBook `skillComposition.js`, OpenBook `agentConfigurationService.js`).
+
+- PostgreSQL and MySQL now write each `||` group in parentheses joined by OR, in `.where()` and `.and()`,
+  through one condition builder per engine, as SQLite does.
+- `a && (b || c)` and `(a || b) && (c || d)` failed on every engine ("Too many parameter values"): the
+  parser split `(b || c)` into `(b` and `c)`. It now strips the parentheses around an `&&` segment
+  (and the lambda head) before splitting it on `||`. Note: `&&` still binds first when splitting, so
+  write `a || (b && c)` as two queries; there is no nested grouping yet.
+- New `test/integration/query-parity.test.js` runs the same queries on SQLite always and on MySQL and
+  PostgreSQL when `MR_TEST_MYSQL_URL` / `MR_TEST_PG_URL` are set: `||` in `where()` and `and()`, with
+  `count()`, parenthesised groups, `.any()` in `and()` listed/counted/grouped, a comma value, and null
+  checks. On 1.32.4 against PostgreSQL 16, five of its tests fail; with this release all pass.
+
 
 **Fix: any `$$` string containing a comma was split into an IN-list, even with `==`.**
 `where('c => c.name == $$', 'Acme, Inc.')` became `name = ?, ?` and failed with "Too many parameter

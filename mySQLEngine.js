@@ -562,64 +562,20 @@ class MySQLEngine {
      * Produces "AND <expr> AND <expr>" that appends to the WHERE clause.
      */
     buildAnd(query, mainQuery) {
+        // Each .and(...) is one condition list, written exactly as a WHERE
+        // list is (IN lists, IS [NOT] NULL, `||` groups in parentheses).
+        // Before 1.32.5 it joined every condition with AND, ignoring `||`.
         const andEntity = query.and;
-        const $that = this;
         if (!andEntity) return "";
-
-        let entity = this.getEntity(query.parentName, query.entityMap);
         const andList = [];
-
         for (const entityPart in andEntity) {
             const itemEntity = andEntity[entityPart];
             for (const table in itemEntity[query.parentName]) {
-                const item = itemEntity[query.parentName][table];
-                const expressions = [];
-                for (const exp in item.expressions) {
-                    // Use the field name verbatim for SQL emission. With
-                    // backtick quoting, MySQL on case-sensitive filesystems
-                    // (Linux defaults) wouldn't match a column named `stage`
-                    // if we emit `\`Stage\``. Only use the capitalized form
-                    // for the navigational-relationship lookup since those
-                    // are stored as PascalCase keys on the entity.
-                    const originalField = item.expressions[exp].field;
-                    const capitalized = tools.capitalizeFirstLetter(originalField);
-                    let field = originalField;
-                    if (mainQuery[capitalized] && mainQuery[capitalized].isNavigational) {
-                        entity = $that.getEntity(capitalized, query.entityMap);
-                        field = item.fields[1];
-                    }
-
-                    let func = item.expressions[exp].func;
-                    const arg = item.expressions[exp].arg;
-
-                    if (arg === "null") {
-                        if (func === "=") func = "IS";
-                        if (func === "!=") func = "IS NOT";
-                        tools.assertSafeOperator(func);
-                        expressions.push(`${entity}.${$that._qi(field)} ${func} ${arg}`);
-                    } else {
-                        // arg may be a parameterized placeholder (?, $1, (?, ?, ?))
-                        // or a literal value quoted with single quotes.
-                        const isPlaceholder = (arg === '?' || /^\$\d+$/.test(arg) || /^\(.*\)$/.test(arg));
-                        if (isPlaceholder || func === "IN") {
-                            expressions.push(`${entity}.${$that._qi(field)} ${func} ${arg}`);
-                        } else {
-                            tools.assertSafeOperator(func);
-                            // Escape the single quote so a literal can't break out.
-                            expressions.push(`${entity}.${$that._qi(field)} ${func} '${tools.escapeSqlLiteral(arg)}'`);
-                        }
-                    }
-                }
-                if (expressions.length > 0) {
-                    andList.push(expressions.join(" AND "));
-                }
+                const sql = this._conditionsSql(itemEntity[query.parentName][table], query, mainQuery, (field) => tools.capitalizeFirstLetter(field));
+                if (sql) andList.push(sql);
             }
         }
-
-        if (andList.length > 0) {
-            return `AND ${andList.join(" AND ")}`;
-        }
-        return "";
+        return andList.length > 0 ? `AND ${andList.join(" AND ")}` : "";
     }
 
     buildSelect(query, entity) {
@@ -692,15 +648,22 @@ class MySQLEngine {
 
     buildWhere(query, mainQuery) {
         const whereEntity = query.where;
-        const $that = this;
-
         if (!whereEntity) {
             return "";
         }
+        const sql = this._conditionsSql(whereEntity[query.parentName].query, query, mainQuery, (field) => field);
+        return sql ? `WHERE ${sql}` : "";
+    }
 
+    /**
+     * One parsed condition list (a where() or an and()) as SQL joined by AND,
+     * with `||` groups in parentheses; "" when it has none. navKey(field) is
+     * the key a navigational property is looked up by.
+     */
+    _conditionsSql(item, query, mainQuery, navKey) {
+        const $that = this;
         const entityAlias = this.getEntity(query.parentName, query.entityMap);
-        const item = whereEntity[query.parentName].query;
-        const exprs = item.expressions || [];
+        const exprs = (item && item.expressions) || [];
 
         function exprToSql(expr) {
             // Preserve case for column-name emission — `.toLowerCase()` used
@@ -708,9 +671,10 @@ class MySQLEngine {
             // case-sensitive backtick-quoted column on Linux MySQL.
             let field = expr.field;
             let ent = entityAlias;
-            if (mainQuery[field]) {
-                if (mainQuery[field].isNavigational) {
-                    ent = $that.getEntity(field, query.entityMap);
+            const nav = mainQuery[navKey(field)];
+            if (nav) {
+                if (nav.isNavigational) {
+                    ent = $that.getEntity(navKey(field), query.entityMap);
                     if (item.fields && item.fields[1]) {
                         field = item.fields[1];
                     }
@@ -765,11 +729,7 @@ class MySQLEngine {
                 if (sql) { pieces.push(sql); }
             }
         }
-
-        if (pieces.length === 0) {
-            return "";
-        }
-        return `WHERE ${pieces.join(" and ")}`;
+        return pieces.join(" AND ");
     }
 
     getForeignKey(name, entity) {

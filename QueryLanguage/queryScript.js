@@ -413,11 +413,16 @@ class queryScript{
             const entity =  this.getEntity(partQuery);
             const exprPartRegExp = this.OPERATORS_REGEX(entity);
             // check if query contains an AND.
-            const normalized = partQuery.replace(/\s+/g, ' ').trim();
+            // Drop the lambda head (`r =>` or `(r) =>`) so a first segment
+            // like `(a or b)` starts with its parenthesis.
+            const normalized = partQuery.replace(/\s+/g, ' ').trim().replace(/^(?:\([^)]*\)|[\w$]+)\s*=>\s*/, '');
             const splitByAnd = normalized.split(/\sand\s/);
             let groupId = 0;
             for (const splitAnds in splitByAnd) {
-                const token = splitByAnd[splitAnds];
+                // `a && (b || c)`: the AND segment is `(b or c)`. Strip the
+                // parentheses that wrap the whole segment before splitting it
+                // on OR, else the parts are `(b` and `c)` and neither parses.
+                const token = this.stripWrappingParens(splitByAnd[splitAnds]);
                 // Split possible OR groups inside this AND segment
                 const orParts = token.split(/\sor\s/);
                 const hasOrGroup = orParts.length > 1;
@@ -471,6 +476,22 @@ class queryScript{
         }
 
         return parts;
+    }
+
+    /** `(x)` -> `x`, repeatedly, only when the first parenthesis closes at the end. */
+    stripWrappingParens(text){
+        let t = String(text).trim();
+        while(t.startsWith('(') && t.endsWith(')')){
+            let depth = 0, wrapsAll = true;
+            for(let i = 0; i < t.length; i++){
+                if(t[i] === '(') depth++;
+                else if(t[i] === ')') depth--;
+                if(depth === 0 && i < t.length - 1){ wrapsAll = false; break; }
+            }
+            if(!wrapsAll) break;
+            t = t.slice(1, -1).trim();
+        }
+        return t;
     }
 
     getEntity(str){
