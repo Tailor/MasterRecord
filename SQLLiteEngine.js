@@ -511,79 +511,47 @@ class SQLLiteEngine {
     }
 
     buildAnd(query, mainQuery){
-        // loop through the AND
-        // loop update ther where .expr
+        // Each .and(...) is one condition list, written exactly as a WHERE
+        // list is (IN lists from .any(), IS [NOT] NULL, `||` groups), so a
+        // condition means the same thing in .where() and in .and().
         const andEntity = query.and;
-        const $that = this;
-        let str = "";
-
-        if(andEntity){
-            let entity = this.getEntity(query.parentName, query.entityMap);
-            var andList = [];
-            for (const entityPart in andEntity) { // loop through list of and's
-                    const itemEntity = andEntity[entityPart]; // get the entityANd
-                for (const table in itemEntity[query.parentName]) { // find the main table
-                     const item = itemEntity[query.parentName][table];
-                    const expressions = [];
-                    for (const exp in item.expressions) {
-                        // Use the field name verbatim for SQL emission; only
-                        // use the capitalized form for the navigational
-                        // relationship lookup (those are PascalCase keys).
-                        const originalField = item.expressions[exp].field;
-                        const capitalized = tools.capitalizeFirstLetter(originalField);
-                        let field = originalField;
-                        if(mainQuery[capitalized]){
-                            if(mainQuery[capitalized].isNavigational){
-                                entity = $that.getEntity(capitalized, query.entityMap);
-                                field = item.fields[1];
-                            }
-                        }
-                        if(item.expressions[exp].arg === "null"){
-                            if(item.expressions[exp].func === "="){
-                                item.expressions[exp].func = "is"
-                            }
-                            if(item.expressions[exp].func === "!="){
-                                item.expressions[exp].func = "is not"
-                            }
-                        }
-                        if(item.expressions[exp].arg === "null"){
-                            tools.assertSafeOperator(item.expressions[exp].func);
-                            expressions.push(`${entity}.${field}  ${item.expressions[exp].func} ${item.expressions[exp].arg}`);
-                        }else{
-                            // Check if arg is a parameterized placeholder
-                            const isPlaceholder = (item.expressions[exp].arg === '?' || /^\$\d+$/.test(item.expressions[exp].arg));
-                            tools.assertSafeOperator(item.expressions[exp].func);
-                            if(isPlaceholder){
-                                expressions.push(`${entity}.${field}  ${item.expressions[exp].func} ${item.expressions[exp].arg}`);
-                            }else{
-                                expressions.push(`${entity}.${field}  ${item.expressions[exp].func} '${tools.escapeSqlLiteral(item.expressions[exp].arg)}'`);
-                            }
-                        }
-                    }
-                    if(expressions.length > 0){
-                        andList.push(expressions.join(" and "));
-                    }
+        if(!andEntity){
+            return "";
+        }
+        const andList = [];
+        for (const entityPart in andEntity) {
+            const itemEntity = andEntity[entityPart];
+            for (const table in itemEntity[query.parentName]) {
+                const item = itemEntity[query.parentName][table];
+                // .and() looks up a related table by its PascalCase name.
+                const sql = this._conditionsSql(item, query, mainQuery, (field) => tools.capitalizeFirstLetter(field));
+                if(sql){
+                    andList.push(sql);
                 }
             }
         }
-
-        if(andList.length > 0){
-            str = `and ${andList.join(" and ")}`;
-        }
-        return str
+        return andList.length > 0 ? `and ${andList.join(" and ")}` : "";
     }
 
     buildWhere(query, mainQuery){
         const whereEntity = query.where;
-
-        const $that = this;
         if(!whereEntity){
             return "";
         }
-
-        const entityAlias = this.getEntity(query.parentName, query.entityMap);
         const item = whereEntity[query.parentName].query;
-        const exprs = item.expressions || [];
+        const sql = this._conditionsSql(item, query, mainQuery, (field) => field);
+        return sql ? `WHERE ${sql}` : "";
+    }
+
+    /**
+     * One parsed condition list (a where() or an and()) as SQL joined by
+     * "and", with `||` groups in parentheses; "" when it has none.
+     * navKey(field) is the key a navigational property is looked up by.
+     */
+    _conditionsSql(item, query, mainQuery, navKey){
+        const $that = this;
+        const entityAlias = this.getEntity(query.parentName, query.entityMap);
+        const exprs = (item && item.expressions) || [];
 
         function exprToSql(expr){
             // Preserve case for column emission. SQLite identifier matching
@@ -593,13 +561,12 @@ class SQLLiteEngine {
             // produced inconsistent SQL output across engines.
             let field = expr.field;
             let ent = entityAlias;
-            if(mainQuery[field]){
-                if(mainQuery[field].isNavigational){
-                    ent = $that.getEntity(field, query.entityMap);
-                    // field alias fallback kept as original logic; if item.fields exists, use second
-                    if(item.fields && item.fields[1]){
-                        field = item.fields[1];
-                    }
+            const nav = mainQuery[navKey(field)];
+            if(nav && nav.isNavigational){
+                ent = $that.getEntity(navKey(field), query.entityMap);
+                // field alias fallback kept as original logic; if item.fields exists, use second
+                if(item.fields && item.fields[1]){
+                    field = item.fields[1];
                 }
             }
             let func = expr.func;
@@ -607,7 +574,6 @@ class SQLLiteEngine {
             if((!func && typeof arg === 'undefined')){
                 return null;
             }
-            // Removed fallback that coerced 'exists' with an argument to '='
             // Bare field or !field: interpret as IS [NOT] NULL for SQLite
             if(func === 'exists' && typeof arg === 'undefined'){
                 const isNull = expr.negate === true; // '!field' -> IS NULL
@@ -654,11 +620,7 @@ class SQLLiteEngine {
                 if(sql){ pieces.push(sql); }
             }
         }
-
-        if(pieces.length === 0){
-            return "";
-        }
-        return `WHERE ${pieces.join(" and ")}`;
+        return pieces.join(" and ");
     }
 
     buildInclude( query, entity, context){

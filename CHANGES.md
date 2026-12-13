@@ -1,6 +1,6 @@
 # MasterRecord Changelog
 
-## v1.32.5 — a value with a comma is one value
+## v1.32.5 — a value with a comma is one value; `.and()` matches `.where()` on SQLite
 
 **Fix: any `$$` string containing a comma was split into an IN-list, even with `==`.**
 `where('c => c.name == $$', 'Acme, Inc.')` became `name = ?, ?` and failed with "Too many parameter
@@ -11,6 +11,16 @@ values", or matched other rows. Apps worked around it with raw SQL for anything 
   the value. Arrays work as before.
 - New `test/comma-value-not-split.test.js`: `==`, `!=`, `and()`, `count()`, a comma value beside other
   parameters in order, and `.any()` with a string and with an array. Six of its seven tests fail on 1.32.4.
+
+**Fix: on SQLite, `.any()` inside `.and()` failed with "no such table: (?, ?)".** SQLite's `buildAnd`
+wrote the IN list in quotes (`metric IN '(?, ?)'`), which SQLite reads as a table name, in `toList()`,
+`count()` and `groupBy().aggregate()` alike. It also dropped `||` groups and bare-field null checks.
+MySQL and PostgreSQL were right, so this broke only SQLite, where the apps' tests run.
+
+- `.where()` and `.and()` on SQLite now share one condition builder, so a condition means the same in both.
+- New `test/and-matches-where.test.js`: `.any()` in `and()` with `toList`, `count`, `groupBy().aggregate()`,
+  a string list and a following parameter, plus `||` groups and `== null` / `!= null`. Seven of its eight
+  tests fail on 1.32.4.
 
 ## v1.32.4 — a context is freed as soon as nothing uses it
 
