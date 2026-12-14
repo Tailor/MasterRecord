@@ -493,6 +493,12 @@ class queryScript{
                             func = "!=";
                         }
                         arg = match[2] || match[4];
+                        // `r.used < r.limit`: the right side is another column of the same row.
+                        let argColumn = null;
+                        if (!match[2] && typeof arg === 'string') {
+                            const cm = arg.trim().match(new RegExp('^' + escapeRegExp(entity) + '\\.([A-Za-z_][A-Za-z0-9_]*)$'));
+                            if (cm) argColumn = cm[1];
+                        }
                         if (arg === "true" || arg === "false") {
                             arg = arg === "true";
                         }
@@ -509,6 +515,7 @@ class queryScript{
                         if(exprObj.func === 'exists' && typeof exprObj.arg === 'undefined' && isNegated){
                             exprObj.negate = true;
                         }
+                        if(argColumn){ exprObj.argColumn = argColumn; }
                         if(currentGroup){ exprObj.group = currentGroup; }
                         if(currentGroup && segSub){ exprObj.sub = segSub; }
                         part.expressions.push(exprObj);

@@ -600,6 +600,12 @@ class SQLLiteEngine {
                 tools.assertSafeOperator(func);
                 return `${ent}.${field}  ${func} ${arg}`;
             }
+            if(expr.argColumn){
+                // r.used < r.limit: compare two columns of the same row.
+                if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(expr.argColumn)) throw new Error(`masterrecord: '${expr.argColumn}' is not a column name.`);
+                tools.assertSafeOperator(func);
+                return `${ent}.${field}  ${func} ${ent}.[${expr.argColumn}]`;
+            }
             if(isLikeFunc(func)){
                 return likeSql(`${ent}.${field}`, func, arg, 'sqlite');
             }

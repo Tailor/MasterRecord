@@ -3,6 +3,7 @@ import { setClause } from './QueryLanguage/setterOps.js';
 import { isLikeFunc, likeSql } from './QueryLanguage/likeSql.js';
 import { aggregateSql } from './QueryLanguage/aggregateSql.js';
 import tools from './Tools.js';
+import crypto from 'node:crypto';
 import FieldTransformer from './Entity/fieldTransformer.js';
 import { logCommand } from './logging.js';
 
@@ -711,6 +712,12 @@ class MySQLEngine {
                 tools.assertSafeOperator(func);
                 return `${ent}.${$that._qi(field)} ${func} ${arg}`;
             }
+            if(expr.argColumn){
+                // r.used < r.limit: compare two columns of the same row.
+                if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(expr.argColumn)) throw new Error(`masterrecord: '${expr.argColumn}' is not a column name.`);
+                tools.assertSafeOperator(func);
+                return `${ent}.${$that._qi(field)} ${func} ${ent}.${$that._qi(expr.argColumn)}`;
+            }
             if(isLikeFunc(func)){
                 return likeSql(`${ent}.${$that._qi(field)}`, func, arg, 'mysql');
             }
@@ -1240,6 +1247,7 @@ class MySQLEngine {
         try {
             await conn.commit();
         } finally {
+            await this._releaseAdvisoryLocks(conn);
             conn.release();
         }
     }
@@ -1251,7 +1259,33 @@ class MySQLEngine {
         try {
             await conn.rollback();
         } finally {
+            await this._releaseAdvisoryLocks(conn);
             conn.release();
+        }
+    }
+
+    /**
+     * ctx.database.advisoryLock(name) on MySQL: GET_LOCK on the transaction's
+     * connection, released when the transaction commits or rolls back (MySQL
+     * named locks belong to the session, not the transaction). Waits up to
+     * `timeoutSeconds`, then throws.
+     */
+    async advisoryLock(name, timeoutSeconds = 60){
+        if(!this._txnConn){ throw new Error('masterrecord: advisoryLock() holds the lock until the transaction ends; call it inside ctx.transaction(...).'); }
+        // MySQL lock names are at most 64 characters: hash longer ones.
+        const key = name.length <= 64 ? name : 'mr:' + crypto.createHash('sha256').update(name).digest('hex').slice(0, 60);
+        const [rows] = await this._txnConn.query('SELECT GET_LOCK(?, ?) AS got', [key, timeoutSeconds]);
+        if(!rows || !rows[0] || Number(rows[0].got) !== 1){
+            throw new Error(`masterrecord: advisoryLock('${name}') timed out after ${timeoutSeconds}s.`);
+        }
+        (this._txnConn.__mrAdvisoryLocks ||= []).push(key);
+    }
+
+    async _releaseAdvisoryLocks(conn){
+        const keys = conn.__mrAdvisoryLocks || [];
+        conn.__mrAdvisoryLocks = [];
+        for(const key of keys){
+            try { await conn.query('SELECT RELEASE_LOCK(?)', [key]); } catch (_) { /* the connection is released next; MySQL frees its locks when the session ends */ }
         }
     }
 
