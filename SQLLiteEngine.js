@@ -133,6 +133,20 @@ class SQLLiteEngine {
         return row ? row.value : null;
     }
 
+    /**
+     * Size and a slice of a binary column for the first row the query selects
+     * (orderBy respected): { size, bytes } or null for no row. CAST AS BLOB so
+     * a value stored as TEXT is measured and cut in bytes too.
+     */
+    async getByteSlice(queryObject, entity, column, start, length){
+        const q = queryObject.script;
+        const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
+        const col = `CAST(${alias}.[${column}] AS BLOB)`;
+        const sql = `SELECT LENGTH(${col}) AS size, SUBSTR(${col}, ${start + 1}, ${length}) AS bytes ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)} ${this.buildOrderBy(q, entity)} LIMIT 1`;
+        const params = q.parameters ? q.parameters.getParams() : [];
+        return this._observed(sql, params, () => this.db.prepare(sql).get(...this._bind(params))) || null;
+    }
+
     async insert(queryObject){
         // Use NEW SECURE parameterized version
         const sqlObject = this._buildSQLInsertObjectParameterized(queryObject, queryObject.__entity);
@@ -848,10 +862,14 @@ class SQLLiteEngine {
         return false;
     }
 
-    async startTransaction(){
-        // Prevent nested transactions (SQLite limitation)
+    async startTransaction(options = {}){
+        // Prevent nested transactions (SQLite limitation). lock: BEGIN DEFERRED
+        // (default) | IMMEDIATE (take the write lock now) | EXCLUSIVE. A SQLite
+        // transaction is always serializable, so options.isolation needs nothing.
+        const lock = options && options.lock;
+        const begin = lock === 'immediate' ? 'BEGIN IMMEDIATE' : lock === 'exclusive' ? 'BEGIN EXCLUSIVE' : 'BEGIN';
         return Promise.resolve(
-            this.db.inTransaction ? null : this.db.prepare('BEGIN').run()
+            this.db.inTransaction ? null : this.db.prepare(begin).run()
         );
     }
 
@@ -1245,6 +1263,13 @@ class SQLLiteEngine {
                 if (value === 0 || value === '0' || value === 'false' || value === false) return false;
                 throw new Error(`Invalid boolean value: ${value}`);
 
+            case "binary":
+                // Bytes go to the driver as a Buffer (a Uint8Array view is
+                // wrapped, not copied); anything else is passed through as before.
+                return ArrayBuffer.isView(value) && !Buffer.isBuffer(value)
+                    ? Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+                    : value;
+
             case "time":
                 // Time fields should be strings or timestamps
                 if(actualType === 'string' || actualType === 'number'){
@@ -1399,7 +1424,7 @@ class SQLLiteEngine {
                     }
                 }
 
-                if((fieldColumn !== undefined && fieldColumn !== null) && typeof(fieldColumn) !== "object"){
+                if((fieldColumn !== undefined && fieldColumn !== null) && (typeof(fieldColumn) !== "object" || ArrayBuffer.isView(fieldColumn))){
                     // Validate and coerce field type before processing
                     try {
                         fieldColumn = $that._validateAndCoerceFieldType(fieldColumn, modelEntity[column], modelEntity.__name, column);

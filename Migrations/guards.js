@@ -1,0 +1,206 @@
+/**
+ * Row guards (1.42.0): declarative "refuse this write" rules on a table,
+ * compiled to each engine's trigger. No SQL text is accepted from the caller:
+ * names are checked identifiers, values are literals masterrecord quotes, and
+ * the condition is a small tree of objects.
+ *
+ *   createGuard({ tableName, name, on: ['insert', 'update'], refuseWhen, message })
+ *   dropGuard({ tableName, name })
+ *
+ * refuseWhen (the row is the new row of the insert or update, NEW in SQL):
+ *   true                                         always refuse
+ *   { column, equals: value }                    NEW.column = value
+ *   { column, notEquals: value }                 NEW.column <> value
+ *   { column, isNull: true|false }               NEW.column IS [NOT] NULL
+ *   { exists: { tableName, match: { theirColumn: 'newColumn', ... } } }
+ *                                                a row of tableName whose theirColumn = NEW.newColumn (all pairs)
+ *   { notExists: { tableName, match } }          no such row
+ *   { all: [cond, ...] }                         every condition holds
+ *   { any: [cond, ...] }                         at least one holds
+ *   { not: cond }                                the condition does not hold
+ * Comparisons follow SQL: a NULL column matches neither equals nor notEquals
+ * (use isNull). value is a string, a finite number or a boolean.
+ *
+ * What is created, per engine (name is the guard's name):
+ *   SQLite      one trigger per event: <name>_insert, <name>_update
+ *               BEFORE <event> ON table [WHEN cond] BEGIN SELECT RAISE(ABORT, message); END
+ *   MySQL       one trigger per event: <name>_insert, <name>_update
+ *               BEFORE <event> ... FOR EACH ROW [IF cond THEN] SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = message
+ *   PostgreSQL  a function <name>() and a trigger <name> on the table
+ *               BEFORE INSERT OR UPDATE ... FOR EACH ROW: IF cond THEN RAISE EXCEPTION USING MESSAGE = message
+ * The refused statement fails with an error whose message is the guard's
+ * message on every engine (SQLite SQLITE_CONSTRAINT_TRIGGER, MySQL 1644 /
+ * SQLSTATE 45000, PostgreSQL P0001).
+ *
+ * createGuard replaces a guard of the same name (its old triggers are dropped
+ * first, so a changed `on` list leaves nothing behind); dropGuard drops what
+ * either created and is a no-op when nothing is there.
+ */
+
+const EVENTS = ['insert', 'update'];
+const IDENT = /^[A-Za-z_][A-Za-z0-9_]{0,59}$/;
+const MESSAGE_MAX = 128;   // MySQL's MESSAGE_TEXT limit, applied on every engine
+
+function ident(value, what) {
+    if (typeof value !== 'string' || !IDENT.test(value)) {
+        throw new Error(`masterrecord: guard ${what} must be an identifier (letters, digits, underscore; at most 60), got ${JSON.stringify(value)}.`);
+    }
+    return value;
+}
+
+/** Check and normalize a createGuard/dropGuard spec. */
+export function normalizeGuardSpec(spec, op) {
+    if (!spec || typeof spec !== 'object') throw new Error(`masterrecord: ${op} requires { tableName, name, ... }.`);
+    const tableName = ident(spec.tableName, 'tableName');
+    const name = ident(spec.name, 'name');
+    if (op === 'dropGuard') return { tableName, name };
+
+    const on = spec.on === undefined ? EVENTS : (Array.isArray(spec.on) ? spec.on : [spec.on]);
+    if (!on.length) throw new Error('masterrecord: createGuard on must name at least one of insert, update.');
+    const events = [];
+    for (const e of on) {
+        const ev = typeof e === 'string' ? e.toLowerCase() : e;
+        if (!EVENTS.includes(ev)) throw new Error(`masterrecord: createGuard on accepts 'insert' and 'update', got ${JSON.stringify(e)}.`);
+        if (!events.includes(ev)) events.push(ev);
+    }
+    if (typeof spec.message !== 'string' || !spec.message.trim()) throw new Error('masterrecord: createGuard requires a message (the error a refused write raises).');
+    if (spec.message.length > MESSAGE_MAX) throw new Error(`masterrecord: createGuard message is at most ${MESSAGE_MAX} characters (MySQL's limit, kept on every engine).`);
+    if ([...spec.message].some(ch => ch.charCodeAt(0) < 0x20 || ch.charCodeAt(0) === 0x7f)) throw new Error('masterrecord: createGuard message must not contain control characters.');
+    if (spec.message.includes(PG_TAG)) throw new Error(`masterrecord: createGuard message must not contain ${PG_TAG}.`);
+    if (spec.refuseWhen === undefined) throw new Error('masterrecord: createGuard requires refuseWhen (true, or a condition).');
+    checkCondition(spec.refuseWhen);
+    for (const key of Object.keys(spec)) {
+        if (!['tableName', 'name', 'on', 'refuseWhen', 'message'].includes(key)) throw new Error(`masterrecord: createGuard has no option '${key}'.`);
+    }
+    return { tableName, name, events, refuseWhen: spec.refuseWhen, message: spec.message };
+}
+
+// The PostgreSQL function body is dollar-quoted with this tag: no value or message may contain it.
+const PG_TAG = '$mr_guard$';
+
+function checkValue(v) {
+    if (typeof v === 'string' && v.includes(PG_TAG)) throw new Error(`masterrecord: guard values must not contain ${PG_TAG}.`);
+    if (typeof v === 'string' || typeof v === 'boolean') return;
+    if (typeof v === 'number' && Number.isFinite(v)) return;
+    throw new Error(`masterrecord: guard values are strings, finite numbers or booleans (use isNull for NULL), got ${JSON.stringify(v)}.`);
+}
+
+function checkCondition(c) {
+    if (c === true) return;
+    if (!c || typeof c !== 'object' || Array.isArray(c)) {
+        throw new Error(`masterrecord: guard condition must be true or an object, got ${JSON.stringify(c)}.`);
+    }
+    const keys = Object.keys(c);
+    if ('column' in c) {
+        ident(c.column, 'column');
+        const ops = keys.filter(k => k !== 'column');
+        if (ops.length !== 1 || !['equals', 'notEquals', 'isNull'].includes(ops[0])) {
+            throw new Error(`masterrecord: a guard column condition takes exactly one of equals, notEquals, isNull: ${JSON.stringify(c)}.`);
+        }
+        if (ops[0] === 'isNull') { if (typeof c.isNull !== 'boolean') throw new Error('masterrecord: guard isNull is true or false.'); }
+        else checkValue(c[ops[0]]);
+        return;
+    }
+    if (keys.length !== 1) throw new Error(`masterrecord: a guard condition has one key (column, exists, notExists, all, any, not): ${JSON.stringify(c)}.`);
+    const [k] = keys;
+    if (k === 'exists' || k === 'notExists') {
+        const e = c[k];
+        if (!e || typeof e !== 'object') throw new Error(`masterrecord: guard ${k} takes { tableName, match }.`);
+        ident(e.tableName, `${k}.tableName`);
+        const pairs = e.match && typeof e.match === 'object' ? Object.entries(e.match) : [];
+        if (!pairs.length) throw new Error(`masterrecord: guard ${k}.match names at least one { theirColumn: 'newRowColumn' } pair.`);
+        for (const [theirs, mine] of pairs) { ident(theirs, `${k}.match column`); ident(mine, `${k}.match column`); }
+        for (const key of Object.keys(e)) if (!['tableName', 'match'].includes(key)) throw new Error(`masterrecord: guard ${k} has no option '${key}'.`);
+        return;
+    }
+    if (k === 'all' || k === 'any') {
+        if (!Array.isArray(c[k]) || !c[k].length) throw new Error(`masterrecord: guard ${k} takes a non-empty array of conditions.`);
+        c[k].forEach(checkCondition);
+        return;
+    }
+    if (k === 'not') { checkCondition(c.not); return; }
+    throw new Error(`masterrecord: unknown guard condition '${k}' (column, exists, notExists, all, any, not).`);
+}
+
+const DIALECTS = {
+    sqlite: {
+        q: (n) => `"${n}"`,
+        str: (s) => `'${s.replace(/'/g, "''")}'`,
+        bool: (b) => (b ? '1' : '0'),
+    },
+    postgres: {
+        q: (n) => `"${n}"`,
+        str: (s) => `'${s.replace(/'/g, "''")}'`,   // standard_conforming_strings: backslashes are literal
+        bool: (b) => (b ? 'TRUE' : 'FALSE'),
+    },
+    mysql: {
+        q: (n) => `\`${n}\``,
+        str: (s) => `'${s.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`,
+        bool: (b) => (b ? 'TRUE' : 'FALSE'),
+    },
+};
+
+function literal(d, v) {
+    if (typeof v === 'string') return d.str(v);
+    if (typeof v === 'boolean') return d.bool(v);
+    return String(v);
+}
+
+/** The condition as SQL over NEW, or null for `true` (always). */
+export function conditionSql(c, dialect) {
+    const d = DIALECTS[dialect];
+    if (c === true) return null;
+    const walk = (x) => {
+        if (x === true) return '1=1';
+        if ('column' in x) {
+            const col = `NEW.${d.q(x.column)}`;
+            if ('isNull' in x) return `${col} IS ${x.isNull ? '' : 'NOT '}NULL`;
+            if ('equals' in x) return `${col} = ${literal(d, x.equals)}`;
+            return `${col} <> ${literal(d, x.notEquals)}`;
+        }
+        if (x.exists || x.notExists) {
+            const e = x.exists || x.notExists;
+            const t = d.q(e.tableName);
+            const where = Object.entries(e.match).map(([theirs, mine]) => `${t}.${d.q(theirs)} = NEW.${d.q(mine)}`).join(' AND ');
+            return `${x.notExists ? 'NOT ' : ''}EXISTS (SELECT 1 FROM ${t} WHERE ${where})`;
+        }
+        if (x.all) return `(${x.all.map(walk).join(' AND ')})`;
+        if (x.any) return `(${x.any.map(walk).join(' OR ')})`;
+        return `NOT (${walk(x.not)})`;
+    };
+    return walk(c);
+}
+
+/** Statements that drop a guard (and any trigger an earlier createGuard of that name made). */
+export function dropGuardStatements(spec, dialect) {
+    const d = DIALECTS[dialect];
+    if (dialect === 'postgres') {
+        return [
+            `DROP TRIGGER IF EXISTS ${d.q(spec.name)} ON ${d.q(spec.tableName)}`,
+            `DROP FUNCTION IF EXISTS ${d.q(spec.name)}()`,
+        ];
+    }
+    return EVENTS.map(ev => `DROP TRIGGER IF EXISTS ${d.q(`${spec.name}_${ev}`)}`);
+}
+
+/** Statements that create a guard (after dropGuardStatements). */
+export function createGuardStatements(spec, dialect) {
+    const d = DIALECTS[dialect];
+    const cond = conditionSql(spec.refuseWhen, dialect);
+    const msg = literal(d, spec.message);
+    const table = d.q(spec.tableName);
+    if (dialect === 'postgres') {
+        const fn = d.q(spec.name);
+        const raise = `RAISE EXCEPTION USING MESSAGE = ${msg};`;
+        const body = cond ? `IF ${cond} THEN ${raise} END IF;` : raise;
+        return [
+            `CREATE OR REPLACE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS ${PG_TAG} BEGIN ${body} RETURN NEW; END; ${PG_TAG}`,
+            `CREATE TRIGGER ${fn} BEFORE ${spec.events.map(e => e.toUpperCase()).join(' OR ')} ON ${table} FOR EACH ROW EXECUTE FUNCTION ${fn}()`,
+        ];
+    }
+    if (dialect === 'mysql') {
+        const signal = `SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = ${msg};`;
+        return spec.events.map(ev => `CREATE TRIGGER ${d.q(`${spec.name}_${ev}`)} BEFORE ${ev.toUpperCase()} ON ${table} FOR EACH ROW BEGIN ${cond ? `IF ${cond} THEN ${signal} END IF;` : signal} END`);
+    }
+    return spec.events.map(ev => `CREATE TRIGGER ${d.q(`${spec.name}_${ev}`)} BEFORE ${ev.toUpperCase()} ON ${table}${cond ? ` WHEN ${cond}` : ''} BEGIN SELECT RAISE(ABORT, ${msg}); END`);
+}

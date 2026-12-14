@@ -20,6 +20,12 @@ class QueryParameters {
             throw new Error(`Parameter value cannot be undefined at index ${this.paramIndex}`);
         }
 
+        // Bytes bind as a Buffer on every driver: a Uint8Array (or other
+        // typed-array view) is wrapped over the same memory, not copied.
+        if (ArrayBuffer.isView(value) && !Buffer.isBuffer(value)) {
+            value = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+        }
+
         // Add to parameters array
         this.params.push(value);
         this.paramIndex++;
@@ -119,8 +125,8 @@ class QueryParameters {
             return true;
         }
 
-        // Allow Buffer (for binary data)
-        if (Buffer.isBuffer(value)) {
+        // Allow bytes (for binary data): a Buffer or a Uint8Array / typed-array view
+        if (ArrayBuffer.isView(value)) {
             return true;
         }
 

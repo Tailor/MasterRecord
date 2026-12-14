@@ -1008,6 +1008,41 @@ const result = await connection.transaction(async (client) => {
 // Automatically commits on success, rolls back on error
 ```
 
+### Transaction options: isolation and SQLite's write lock (1.42.0)
+
+```javascript
+// One snapshot for every read inside (PostgreSQL BEGIN ISOLATION LEVEL; MySQL SET TRANSACTION ISOLATION LEVEL).
+await db.transaction(async () => { /* reads that must agree */ }, { isolation: 'repeatable read' });
+
+// SQLite: take the write lock at BEGIN (BEGIN IMMEDIATE), so a second writer waits at the start, never halfway.
+await fileDb.transaction(async () => { /* read, decide, write */ }, { lock: 'immediate' });
+```
+
+| Option | PostgreSQL | MySQL | SQLite |
+|---|---|---|---|
+| `isolation: 'read committed' \| 'repeatable read' \| 'serializable'` | `BEGIN ISOLATION LEVEL …` | `SET TRANSACTION ISOLATION LEVEL …` on the transaction's connection, this transaction only | accepted: always serializable |
+| `lock: 'deferred' \| 'immediate' \| 'exclusive'` | throws (rows lock as they are written) | throws | `BEGIN` / `BEGIN IMMEDIATE` / `BEGIN EXCLUSIVE` |
+
+`beginTransaction(options)` takes the same. Unknown keys and values throw before anything starts.
+
+### Binary columns (1.42.0)
+
+A `binary()` column takes a `Buffer` or `Uint8Array` in `insert()`, `add()` + `saveChanges()`, `upsert()` and
+`executeUpdate()`, and reads back as a `Buffer` on every engine. Bytes are a `$$` value too, so a compare-and-set works:
+
+```javascript
+const changed = await db.File.where('f => f.path == $$ && f.bytes == $$', path, before).executeUpdate({ bytes: after });
+// The size and the first MiB, without reading the rest of the value:
+const head = await db.File.where('f => f.path == $$', path).byteSlice('bytes', { length: 1048576 });   // { size, bytes } | null
+```
+
+### Deleting a SQLite file (1.42.0)
+
+A SQLite connection stays pooled after the last context closes (`MR_POOL_IDLE_MS`). It is reused only while its path
+still names the same file, so a file deleted and created again at the same path gets a new connection (before 1.42 the
+first write failed "attempt to write a readonly database" for up to a minute). `await context.closeDatabase(file)` closes
+a file's pooled connection at once; it throws while a context is still open on the file.
+
 ### Query Result Caching
 
 MasterRecord includes a **production-grade two-level caching system** similar to Entity Framework and Hibernate. The cache dramatically improves performance by storing query results and automatically invalidating them when data changes.
@@ -3110,6 +3145,8 @@ schema.addColumn({ tableName, name, type })
 schema.dropColumn({ tableName, name })
 schema.alterColumn({ tableName, table: { name, type, nullable, default } })
 schema.dropNotNull({ tableName, name })        // name may be a list; only NOT NULL changes (1.41.0)
+schema.createGuard({ tableName, name, on, refuseWhen, message })   // refuse writes declaratively (1.42.0)
+schema.dropGuard({ tableName, name })
 schema.renameColumn({ tableName, name, newName })
 schema.seed(tableName, data)
 schema.bulkSeed(tableName, dataArray)

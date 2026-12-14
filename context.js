@@ -149,6 +149,40 @@ function _poolKey(type, cfg) {
 }
 
 // ----------------------------------------------------------------------------
+// SQLite pooled connections and the file they were opened on
+// ----------------------------------------------------------------------------
+// A pooled SQLite connection stays open after the last context closes (see
+// _POOL_IDLE_MS). If the file is deleted (or replaced) meanwhile, that
+// connection still points at the old, unlinked file: a new context on the same
+// path reused it and its first write failed with "attempt to write a readonly
+// database" until the reaper closed it. Each pooled SQLite entry remembers the
+// file's identity (device + inode) and is reused only while the path still
+// names that file; otherwise it is retired and a fresh connection is opened.
+// A retired entry still serves the contexts that hold it and is closed when
+// the last of them closes.
+const _retiredSqlite = global.__MR_RETIRED_SQLITE__ || (global.__MR_RETIRED_SQLITE__ = new Set());
+
+function _sqliteFileId(file) {
+    if (!file || file === ':memory:' || String(file).startsWith('file:')) return null;
+    try { const st = fs.statSync(file); return `${st.dev}:${st.ino}`; } catch (_) { return 'missing'; }
+}
+
+// The pooled entry for `key` if it may be reused, else null (a stale entry is
+// retired: closed now when idle, or when its last context closes).
+function _reusableSqliteEntry(key, file) {
+    const entry = _pools.get(key);
+    if (!entry) return null;
+    if (entry.fileId == null || entry.fileId === _sqliteFileId(file)) return entry;
+    _pools.delete(key);
+    if (entry.refCount > 0) {
+        _retiredSqlite.add(entry);
+    } else {
+        try { if (entry.engine && typeof entry.engine.close === 'function') Promise.resolve(entry.engine.close()).catch(() => {}); } catch (_) { /* best-effort */ }
+    }
+    return null;
+}
+
+// ----------------------------------------------------------------------------
 // One clean copy per row
 // ----------------------------------------------------------------------------
 // A tracked query returns the row as the database has it now, as a new object,
@@ -971,13 +1005,11 @@ class context {
             // Determine environment: prefer explicit 'master' env var, then NODE_ENV
             // Schema-only CLI commands (add-migration, enable-migrations) may run without
             // an environment set — allow fallback to 'development' for those.
+            // The environment name picks env.<name>.json, so only the file lookup
+            // needs it: an inline config object (or a --connection override)
+            // works without one (before 1.42.0 it threw "No environment specified").
             const envType = this.__environment || process.env.NODE_ENV
                 || (process.env.MASTERRECORD_SCHEMA_ONLY === '1' ? 'development' : null);
-            if (!envType) {
-                throw new ConfigurationError(
-                    "No environment specified. Set the 'master' or 'NODE_ENV' environment variable (e.g., master=production or NODE_ENV=development)."
-                );
-            }
             const contextName = this.__name;
 
             // CLI `--connection <json>` override (EF `dotnet ef ... --connection`):
@@ -1006,6 +1038,11 @@ class context {
                 rootFolder = process.cwd();
             } else {
                 // (2) Folder path — locate and read env.<NODE_ENV>.json.
+                if (!envType) {
+                    throw new ConfigurationError(
+                        "No environment specified. Set the 'master' or 'NODE_ENV' environment variable (e.g., master=production or NODE_ENV=development)."
+                    );
+                }
                 // Try multiple base roots for robustness
                 const candidateRoots = [process.cwd(), findAppRoot(), __dirname];
                 let file = null;
@@ -1109,9 +1146,10 @@ class context {
                 const sqliteOptions = { ...options, completeConnection: dbPath };
 
                 const sqliteKey = _poolKey('sqlite', sqliteOptions);
-                if (_pools.has(sqliteKey)) {
-                    const cached = _pools.get(sqliteKey);
+                const cached = _reusableSqliteEntry(sqliteKey, dbPath);
+                if (cached) {
                     cached.refCount++;
+                    cached.idleSince = null;
                     this.db = cached.db;
                     this._SQLEngine = cached.engine;
                     return this;
@@ -1120,7 +1158,7 @@ class context {
                 this.db = this.__SQLiteInit(sqliteOptions, 'better-sqlite3');
                 this._SQLEngine.setDB(this.db, 'better-sqlite3');
 
-                _pools.set(sqliteKey, { db: this.db, engine: this._SQLEngine, refCount: 1, dbType: 'sqlite' });
+                _pools.set(sqliteKey, { db: this.db, engine: this._SQLEngine, refCount: 1, dbType: 'sqlite', file: dbPath, fileId: _sqliteFileId(dbPath) });
                 return this;
             }
 
@@ -1272,9 +1310,10 @@ class context {
             }
 
             const sqliteKey = _poolKey('sqlite', options);
-            if (_pools.has(sqliteKey)) {
-                const cached = _pools.get(sqliteKey);
+            const cached = _reusableSqliteEntry(sqliteKey, dbPath);
+            if (cached) {
                 cached.refCount++;
+                cached.idleSince = null;
                 this.db = cached.db;
                 this._SQLEngine = cached.engine;
                 return this;
@@ -1283,7 +1322,7 @@ class context {
             this.db = this.__SQLiteInit(options, 'better-sqlite3');
             this._SQLEngine.setDB(this.db, 'better-sqlite3');
 
-            _pools.set(sqliteKey, { db: this.db, engine: this._SQLEngine, refCount: 1, dbType: 'sqlite' });
+            _pools.set(sqliteKey, { db: this.db, engine: this._SQLEngine, refCount: 1, dbType: 'sqlite', file: dbPath, fileId: _sqliteFileId(dbPath) });
             return this;
         } catch (error) {
             // Preserve original error if it's already a ContextError
@@ -3254,7 +3293,8 @@ class context {
      *   await db.commit();
      * } catch (e) { await db.rollback(); throw e; }
      */
-    async beginTransaction() {
+    async beginTransaction(options) {
+        const txOptions = this._transactionOptions(options);
         if (this.__userTx) {
             throw new Error('masterrecord: a transaction is already open on this context (nested transactions are not supported — use createSavepoint()).');
         }
@@ -3271,7 +3311,7 @@ class context {
         await gate;
         this.__engineLockDepth = (this.__engineLockDepth || 0) + 1;
         try {
-            await this._SQLEngine.startTransaction();
+            await this._SQLEngine.startTransaction(txOptions);
         } catch (e) {
             this.__engineLockDepth--;
             releaseLock();
@@ -3279,6 +3319,55 @@ class context {
         }
         this.__userTx = { releaseLock, savepoints: 0 };
         return this;
+    }
+
+    /**
+     * Check and normalize the options of beginTransaction()/transaction(fn, options).
+     * Unknown keys and values throw before anything starts.
+     *
+     *   isolation: 'read committed' | 'repeatable read' | 'serializable'
+     *     PostgreSQL: BEGIN ISOLATION LEVEL <level>.
+     *     MySQL:      SET TRANSACTION ISOLATION LEVEL <level> on the transaction's
+     *                 connection, then START TRANSACTION (this transaction only).
+     *     SQLite:     accepted; a SQLite transaction is always serializable, which
+     *                 meets each level.
+     *   lock: 'deferred' | 'immediate' | 'exclusive'   (SQLite only)
+     *     BEGIN DEFERRED (the default: the write lock is taken at the first write),
+     *     BEGIN IMMEDIATE (take the write lock now: another writer waits or gets
+     *     SQLITE_BUSY at begin, never halfway through), BEGIN EXCLUSIVE.
+     *     PostgreSQL and MySQL lock rows as statements write them and have no
+     *     database write lock, so `lock` throws there.
+     * @returns {{ isolation?: string, lock?: string }}
+     */
+    _transactionOptions(options) {
+        if (options === undefined || options === null) return {};
+        if (typeof options !== 'object' || Array.isArray(options)) {
+            throw new TypeError('masterrecord: transaction options must be an object, e.g. { isolation: \'repeatable read\' }.');
+        }
+        const out = {};
+        for (const key of Object.keys(options)) {
+            const value = options[key];
+            if (value === undefined) continue;
+            if (key === 'isolation') {
+                const level = typeof value === 'string' ? value.trim().toLowerCase().replace(/[\s_-]+/g, ' ') : value;
+                if (!['read committed', 'repeatable read', 'serializable'].includes(level)) {
+                    throw new Error(`masterrecord: unknown transaction isolation ${JSON.stringify(value)} — use 'read committed', 'repeatable read' or 'serializable'.`);
+                }
+                out.isolation = level;
+            } else if (key === 'lock') {
+                const lock = typeof value === 'string' ? value.trim().toLowerCase() : value;
+                if (!['deferred', 'immediate', 'exclusive'].includes(lock)) {
+                    throw new Error(`masterrecord: unknown transaction lock ${JSON.stringify(value)} — use 'deferred', 'immediate' or 'exclusive' (SQLite).`);
+                }
+                if (!this.isSQLite) {
+                    throw new Error(`masterrecord: transaction lock '${lock}' is SQLite only — ${this.isPostgres ? 'PostgreSQL' : 'MySQL'} locks rows as statements write them; use { isolation: 'serializable' } or a compare-and-set update instead.`);
+                }
+                out.lock = lock;
+            } else {
+                throw new Error(`masterrecord: unknown transaction option '${key}' — use isolation or lock.`);
+            }
+        }
+        return out;
     }
 
     /** Commit the transaction opened by beginTransaction(). */
@@ -3318,7 +3407,11 @@ class context {
 
     /**
      * Run `fn(ctx)` inside a transaction: begin, run, commit — or roll back if
-     * `fn` throws (the error is rethrown). The recommended form.
+     * `fn` throws (the error is rethrown). The recommended form. `options`
+     * takes { isolation, lock } (see _transactionOptions):
+     *
+     *   await db.transaction(async () => { ... }, { isolation: 'repeatable read' });
+     *   await fileDb.transaction(async () => { ... }, { lock: 'immediate' });   // SQLite
      *
      * @example
      * await db.transaction(async (tx) => {
@@ -3326,9 +3419,9 @@ class context {
      *   await tx.execute('UPDATE ...');
      * });
      */
-    async transaction(fn) {
+    async transaction(fn, options) {
         if (typeof fn !== 'function') throw new TypeError('masterrecord: transaction(fn) expects a function.');
-        await this.beginTransaction();
+        await this.beginTransaction(options);
         try {
             const result = await fn(this);
             await this.commit();
@@ -4045,7 +4138,11 @@ class context {
                     // reaper closes it only after it has been idle past the
                     // timeout. (MR_POOL_IDLE_MS=0 disables retention -> close now.)
                     entry.refCount = 0;
-                    if (_POOL_IDLE_MS <= 0) {
+                    // A SQLite file that was deleted or replaced while open is
+                    // never reused (see _reusableSqliteEntry): close it now.
+                    const sqliteFileGone = entry.dbType === 'sqlite' && entry.fileId != null
+                        && entry.fileId !== _sqliteFileId(entry.file);
+                    if (_POOL_IDLE_MS <= 0 || sqliteFileGone) {
                         _pools.delete(key);
                         if (this._SQLEngine && typeof this._SQLEngine.close === 'function') {
                             await this._SQLEngine.close();
@@ -4065,10 +4162,70 @@ class context {
             }
         }
 
+        // A SQLite connection retired because its file was deleted or replaced:
+        // close it when the last context that held it closes.
+        for (const entry of _retiredSqlite) {
+            if (entry.engine !== this._SQLEngine) continue;
+            entry.refCount--;
+            if (this.__commandObserver && typeof this._SQLEngine.removeCommandObserver === 'function') {
+                this._SQLEngine.removeCommandObserver(this.__commandObserver);
+            }
+            if (entry.refCount <= 0) {
+                _retiredSqlite.delete(entry);
+                if (typeof this._SQLEngine.close === 'function') await this._SQLEngine.close();
+            }
+            this._SQLEngine = null;
+            this.db = null;
+            return;
+        }
+
         // Fallback (not in registry)
         if (this._SQLEngine && typeof this._SQLEngine.close === 'function') {
             return await this._SQLEngine.close();
         }
+    }
+
+    /**
+     * Close the pooled connection of one SQLite database file for good, now,
+     * instead of keeping it open and idle for the next context (MR_POOL_IDLE_MS).
+     * Call it before deleting or replacing the file, or after, so the next
+     * context on that path opens the file that is there then. A context still
+     * open on the file is not cut off: the call throws and names how many.
+     *
+     * (Since 1.42.0 a pooled connection is also never reused once its path
+     * names a different file, or none: deleting and recreating the file works
+     * without this call; the call just frees the old connection at once.)
+     *
+     * @param {string} filePath - The database file (absolute, or relative to the working directory).
+     * @returns {Promise<boolean>} true when a pooled connection was closed.
+     * @example
+     *   await ctx.close();
+     *   await context.closeDatabase(file);
+     *   fs.rmSync(file);
+     */
+    static async closeDatabase(filePath) {
+        if (!filePath || typeof filePath !== 'string') {
+            throw new TypeError('masterrecord: closeDatabase(filePath) expects the path of a SQLite database file.');
+        }
+        const target = path.resolve(filePath);
+        let closed = false;
+        for (const [key, entry] of Array.from(_pools)) {
+            if (entry.dbType !== 'sqlite' || !entry.file || path.resolve(entry.file) !== target) continue;
+            if (entry.refCount > 0) {
+                throw new Error(`masterrecord: closeDatabase('${filePath}') — ${entry.refCount} open context(s) still use this database; close them first.`);
+            }
+            _pools.delete(key);
+            if (entry.engine && typeof entry.engine.close === 'function') await entry.engine.close();
+            closed = true;
+        }
+        for (const entry of Array.from(_retiredSqlite)) {
+            if (!entry.file || path.resolve(entry.file) !== target) continue;
+            if (entry.refCount > 0) {
+                throw new Error(`masterrecord: closeDatabase('${filePath}') — ${entry.refCount} open context(s) still use this database; close them first.`);
+            }
+            _retiredSqlite.delete(entry);
+        }
+        return closed;
     }
 
     /**
@@ -4107,6 +4264,11 @@ class context {
             }
         }
         _pools.clear();
+        for (const entry of _retiredSqlite) {
+            try { if (entry.engine && typeof entry.engine.close === 'function') await entry.engine.close(); }
+            catch (err) { console.error('[MasterRecord] Error closing pool:', err.message); }
+        }
+        _retiredSqlite.clear();
         // Stop the idle-connection reaper (nothing left to reap).
         if (_poolReaper) {
             clearInterval(_poolReaper);

@@ -8,6 +8,7 @@ import sqlquery from './migrationMySQLQuery.js';
 import postgresQuery from './migrationPostgresQuery.js';
 import { _poolKey } from '../context.js';
 import { normalizeDropNotNullSpec, sqliteDropNotNull, mysqlDropNotNull, postgresDropNotNull } from './dropNotNull.js';
+import { normalizeGuardSpec, createGuardStatements, dropGuardStatements } from './guards.js';
 
 const { Pool } = pg;
 
@@ -1145,6 +1146,66 @@ class schema{
         for(const stmt of statements){
             await this.context._execute(stmt);
         }
+    }
+
+    _guardDialect(){
+        return this.context.isSQLite ? 'sqlite' : this.context.isMySQL ? 'mysql' : 'postgres';
+    }
+
+    /**
+     * Refuse writes to a table declaratively (a row guard, compiled to each
+     * engine's trigger; see Migrations/guards.js for the condition forms and
+     * what is created per engine). Replaces a guard of the same name.
+     *
+     * @param {{ tableName: string, name: string, on?: ('insert'|'update')[], refuseWhen: true|object, message: string }} spec
+     * @example
+     * await this.createGuard({
+     *     tableName: 'Workspace', name: 'vf_deleted_org_guard', on: ['insert', 'update'],
+     *     refuseWhen: { all: [
+     *         { exists: { tableName: 'DeletedOrganization', match: { organization_id: 'organization_id' } } },
+     *         { column: 'status', notEquals: 'deleted' },
+     *     ] },
+     *     message: 'Organization deleted',
+     * });
+     */
+    async createGuard(spec){
+        await this._readyFor('createGuard');
+        const guard = normalizeGuardSpec(spec, 'createGuard');
+        const dialect = this._guardDialect();
+        // The table must exist: a guard on a missing table is a mistake, and
+        // PostgreSQL/MySQL would fail halfway (after the function was made).
+        if(!(await this.context._SQLEngine.tableExists(guard.tableName))){
+            throw new Error(`masterrecord: createGuard — table '${guard.tableName}' does not exist.`);
+        }
+        for(const stmt of [...dropGuardStatements(guard, dialect), ...createGuardStatements(guard, dialect)]){
+            await this._executeGuardStatement(stmt);
+        }
+    }
+
+    /**
+     * Drop a row guard made by createGuard (no-op when it is not there).
+     * @param {{ tableName: string, name: string }} spec
+     */
+    async dropGuard(spec){
+        await this._readyFor('dropGuard');
+        const guard = normalizeGuardSpec(spec, 'dropGuard');
+        const dialect = this._guardDialect();
+        // PostgreSQL drops a trigger "ON table": with the table gone, the trigger
+        // went with it; only the function can be left.
+        const tableThere = await this.context._SQLEngine.tableExists(guard.tableName);
+        for(const stmt of dropGuardStatements(guard, dialect)){
+            if(dialect === 'postgres' && !tableThere && /^DROP TRIGGER/.test(stmt)) continue;
+            await this._executeGuardStatement(stmt);
+        }
+    }
+
+    // MySQL takes trigger DDL over the text protocol only (ER_UNSUPPORTED_PS).
+    async _executeGuardStatement(stmt){
+        const engine = this.context._SQLEngine;
+        if(this.context.isMySQL && engine && typeof engine._executeUnprepared === 'function'){
+            return engine._executeUnprepared(stmt);
+        }
+        return this.context._execute(stmt);
     }
 
     async seed(tableName, rows){

@@ -1,5 +1,74 @@
 # MasterRecord Changelog
 
+## v1.42.0 — row guards; transaction isolation and SQLite's write lock; binary values; closing a SQLite file
+
+**New: `createGuard()` / `dropGuard()` refuse writes declaratively (row guards).**
+- **Example:** `await this.createGuard({ tableName: 'Workspace', name: 'vf_deleted_org_guard', on: ['insert', 'update'],
+  refuseWhen: { all: [{ exists: { tableName: 'DeletedOrganization', match: { organization_id: 'organization_id' } } },
+  { column: 'status', notEquals: 'deleted' }] }, message: 'Organization deleted' })`.
+- **Conditions** on the new row: `true` (always), `{ column, equals | notEquals | isNull }`,
+  `{ exists | notExists: { tableName, match: { theirColumn: 'newRowColumn' } } }`, `all`, `any`, `not`. Values are
+  strings, finite numbers or booleans; SQL rules apply (a NULL column matches neither `equals` nor `notEquals`).
+  `on` takes `insert` and `update` (both by default).
+- **No SQL text** is accepted: table, guard and column names must be identifiers, values and the message are literals
+  masterrecord quotes (MySQL backslashes too). The message is at most 128 characters (MySQL's limit) without control
+  characters.
+- **What it makes:** SQLite triggers `<name>_insert` / `<name>_update` (`RAISE(ABORT, message)`); MySQL the same two
+  triggers with `SIGNAL SQLSTATE '45000'`, sent over the text protocol (MySQL refuses trigger DDL as a prepared
+  statement); PostgreSQL a plpgsql function `<name>()` and a trigger `<name>` (`RAISE EXCEPTION USING MESSAGE`).
+- **The refused write** fails with an error whose message is the guard's message, through `insert()`, `add()` +
+  `saveChanges()`, `executeUpdate()` and tracked updates: SQLite `SQLITE_CONSTRAINT_TRIGGER`, MySQL errno 1644,
+  PostgreSQL `P0001`.
+- **Idempotent:** `createGuard` drops the guard's triggers first (a changed `on` leaves nothing behind) and refuses a
+  table that does not exist; `dropGuard` is a no-op when there is nothing to drop. Both work from a script or test
+  (`new (class extends masterrecord.schema {})(Ctx)`), like the other schema operations.
+- **Why:** apps wrote triggers by hand (`CREATE TRIGGER … RAISE(ABORT …)`, plpgsql functions) to fence writes and to
+  make writes fail in tests.
+
+**New: `ctx.transaction(fn, { isolation, lock })` and `beginTransaction({ isolation, lock })`.**
+- **Before:** the second argument was ignored.
+- **isolation** `'read committed' | 'repeatable read' | 'serializable'`: PostgreSQL `BEGIN ISOLATION LEVEL …`; MySQL
+  `SET TRANSACTION ISOLATION LEVEL …` on the transaction's own connection, for that transaction only; SQLite accepts it
+  (a SQLite transaction is always serializable).
+- **lock** `'deferred' | 'immediate' | 'exclusive'` (SQLite): `BEGIN`, `BEGIN IMMEDIATE` (the write lock now, so a
+  second writer waits at the start, never halfway through), `BEGIN EXCLUSIVE`. PostgreSQL and MySQL have no database
+  write lock and throw.
+- **Unknown keys and values throw** before anything starts. A PostgreSQL client or MySQL connection whose BEGIN fails
+  is released instead of being kept as the transaction's connection.
+
+**Fix: binary values in `insert()`, `add()` and `where()`.**
+- **Before:** `insert()` and `add()` + `saveChanges()` threw "contains an Object, expected a scalar value" for a Buffer
+  in a `binary()` column (only `upsert()` stored it); past that check the engines dropped the value and wrote NULL.
+  A `Uint8Array` was refused as a `$$` value.
+- **Now:** a `Buffer` or `Uint8Array` (any typed-array view, wrapped without copying) is written as bytes on every
+  engine, by `insert()`, `add()` + `saveChanges()`, tracked updates and `executeUpdate()`; it is a `$$` value in
+  `where()`, so a compare-and-set (`where('f => f.path == $$ && f.bytes == $$', p, before).executeUpdate({ bytes })`)
+  works; reads give back a Buffer. A plain object is still refused, and bytes are still refused for a non-binary column.
+
+**New: `.byteSlice(field, { start, length })`** — the size in bytes and a slice of a binary column for the first row the
+query selects (`orderBy` respected), without reading the whole value: `{ size, bytes }` or `null` for no row
+(SQLite `LENGTH`/`SUBSTR` over `CAST(col AS BLOB)`, PostgreSQL `OCTET_LENGTH`/`SUBSTRING`, MySQL `LENGTH`/`SUBSTRING`).
+
+**Fix: a SQLite file deleted and created again at the same path.**
+- **Before:** a pooled SQLite connection stays open after its last context closes (`MR_POOL_IDLE_MS`, 60 s). After the
+  file was deleted, a new context on the same path reused it and its first write failed with "attempt to write a
+  readonly database" until the reaper closed it.
+- **Now:** a pooled SQLite connection is reused only while its path names the same file (device and inode); otherwise
+  a new one is opened, and the old one still serves the contexts holding it and is closed when the last of them closes.
+  `close()` closes the connection at once when its file is gone.
+- **New:** `await context.closeDatabase(file)` closes a file's pooled connection now (true when one was closed); it
+  throws while a context is still open on the file.
+
+**Fix: an inline connection needs no environment name.** `this.env({ type: 'sqlite', connection })` threw "No
+environment specified" unless `master` or `NODE_ENV` was set, though the name only picks `env.<name>.json`. Now only
+the env-file lookup needs it.
+
+**Tests:** new `test/integration/row-guards.test.js`, `transaction-options.test.js` (behaviour, not a setting: a
+second connection commits while the transaction is open, and only READ COMMITTED sees the row; MySQL SERIALIZABLE
+blocks the writer), `binary-values.test.js`, `test/sqlite-delete-recreate.test.js` and
+`test/env-inline-no-environment.test.js`. Each new case fails on 1.41.0. The full suite passes on SQLite,
+PostgreSQL 16 and MySQL 8.4.
+
 ## v1.41.0 — dropNotNull(); schema operations from scripts; plain rows from select()
 
 **New: `await this.dropNotNull({ tableName, name })` makes columns optional in place.**
