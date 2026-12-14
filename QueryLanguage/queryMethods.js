@@ -114,6 +114,114 @@ function runFieldValidators(fieldDef, value){
     }
 }
 
+// ---- Plain rows (no entity construction) -----------------------------------
+// A detached read — a select() projection under asNoTracking(), or
+// toObjectList() — needs the row's values, not an entity: no change tracking,
+// no accessors, no navigation getters. Building a tracked entity per row cost
+// ~3 µs/row (20,000 ids: ~50 ms against ~3 ms for the driver). These helpers
+// map driver rows straight to plain objects with exactly the values the entity
+// path exposes: the column's fromDatabase transform (or the built-in boolean
+// materialization) and then its custom get(), as the entity accessor does.
+
+const isNavigation = (d) => !!d && typeof d === 'object'
+    && (d.type === 'hasOne' || d.type === 'hasMany' || d.type === 'hasManyThrough' || d.relationshipType === 'belongsTo');
+
+/** The value reader for one column, or null when the raw value is already it. */
+function plainColumnReader(def, key, entityName) {
+    const transform = FieldTransformer.hasTransformer(def);
+    const customGet = (def && typeof def.get === 'function' && !def.skipGetFunction) ? def.get : null;
+    const isBool = !!def && (def.type === 'boolean' || def.type === 'bool');
+    if (!transform && !isBool && !customGet) return null;
+    return (raw) => {
+        let value;
+        if (transform) {
+            // Same fallback as the entity path (entityTrackerModel): a failing
+            // transform logs and leaves the raw value.
+            try { value = FieldTransformer.fromDatabase(raw, def, entityName, key); }
+            catch (err) { console.error(`Warning: Failed to transform ${entityName}.${key} from database: ${err.message}`); value = raw; }
+        } else {
+            value = FieldTransformer.materialize(raw, def);
+        }
+        return customGet ? customGet(value) : value;
+    };
+}
+
+/**
+ * Rows as the entity path's enumerable view of them: every column the row has,
+ * in row order (what Object.keys / spread / JSON of a projection entity give).
+ * Returns undefined when a row column is a navigation (the entity path treats
+ * those specially), so the caller falls back to building entities.
+ */
+function plainRows(rows, def) {
+    if (!rows) return null;
+    if (rows.length === 0) return rows;
+    const keys = Object.keys(rows[0]);
+    const readers = [];
+    let identity = true;
+    for (const key of keys) {
+        const d = def[key];
+        if (isNavigation(d)) return undefined;
+        const r = plainColumnReader(d, key, def.__name);
+        readers.push(r);
+        if (r) identity = false;
+    }
+    const proto = Object.getPrototypeOf(rows[0]);
+    if (identity && (proto === Object.prototype || proto === null)) return rows;   // the driver's rows already are the answer
+    const n = keys.length;
+    const out = new Array(rows.length);
+    for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        const o = {};
+        for (let k = 0; k < n; k++) {
+            const key = keys[k];
+            const r = readers[k];
+            o[key] = r === null ? row[key] : r(row[key]);
+        }
+        out[i] = o;
+    }
+    return out;
+}
+
+/**
+ * Rows as entity.toObject() returns them: every declared non-navigation field
+ * of the model, in declaration order, undefined when the query did not select
+ * it. Navigations are never included (the query has no include(), so the
+ * entity path never had them loaded either). Returns undefined to fall back to
+ * the entity path where that cannot be reproduced exactly.
+ */
+function plainObjects(rows, def) {
+    if (!rows || rows.length === 0) return [];
+    const rowKeys = new Set(Object.keys(rows[0]));
+    for (const key of rowKeys) if (isNavigation(def[key])) return undefined;
+    const names = [];
+    const present = [];
+    const readers = [];
+    for (const name in def) {
+        if (name.startsWith('__')) continue;
+        const d = def[name];
+        if (d && (d.type === 'hasMany' || d.type === 'hasOne' || d.relationshipType === 'belongsTo')) continue;
+        if (d && d.type === 'hasManyThrough') return undefined;   // toObject() exposed its navigation getter
+        if (d && d.lifecycle === true) continue;                  // a hook, not data
+        names.push(name);
+        present.push(rowKeys.has(name));
+        readers.push(plainColumnReader(d, name, def.__name));
+    }
+    const n = names.length;
+    const out = new Array(rows.length);
+    for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        const o = {};
+        for (let k = 0; k < n; k++) {
+            const name = names[k];
+            if (!present[k]) { o[name] = undefined; continue; }
+            const r = readers[k];
+            o[name] = r === null ? row[name] : r(row[name]);
+        }
+        out[i] = o;
+    }
+    return out;
+}
+
 class queryMethods{
 
     constructor(entity, context) {
@@ -347,7 +455,14 @@ class queryMethods{
      * not tracked. `options` are passed to entity.toObject().
      */
     async toObjectList(options){
-        const rows = await this.asNoTracking().toList();
+        // Plain objects straight from the driver rows (no entity, no tracking)
+        // whenever that gives exactly what entity.toObject() gave; otherwise
+        // (include(), TPH, hasManyThrough) entities are built and converted.
+        this.__plainMode = 'object';
+        let rows;
+        try { rows = await this.asNoTracking().toList(); }
+        finally { this.__plainMode = null; }
+        if (!rows) return [];
         return rows.map(r => (typeof r.toObject === 'function' ? r.toObject(options) : r));
     }
 
@@ -730,6 +845,21 @@ class queryMethods{
      * partial row must not replace the entity), and not a full-text search (each
      * row carries a per-query __rank).
      */
+    /**
+     * Which plain-row mode (if any) this toList() runs in. Only where plain
+     * objects reproduce the entity path's values exactly: no include()
+     * (navigations would be loaded), no TPH (the row's type picks the model).
+     */
+    __plainModeFor(){
+        const s = this.__queryObject.script;
+        const mode = this.__plainMode === 'object' ? 'object'
+            : (this.__noTracking && s.select ? 'rows' : null);
+        if (!mode) return null;
+        if ((s.include && s.include.length) || (this.__postIncludes && this.__postIncludes.length)) return null;
+        if (this.__entity && this.__entity.__tph) return null;
+        return mode;
+    }
+
     __identityResolvable(){
         const s = this.__queryObject.script;
         return !this.__noTracking && !s.raw && !s.select && !s.search;
@@ -790,6 +920,7 @@ class queryMethods{
     }
 
     __reset(){
+        this.__plainMode = null;
         this.__queryObject.reset();
         this.__filtersApplied = false;
         this.__ignoredFilters = null;
@@ -1558,9 +1689,13 @@ class queryMethods{
             this.__queryObject.skipClause( this.__entity.__name);
         }
 
+        // Detached reads skip entity construction: toObjectList() ('object'),
+        // and a select() projection under asNoTracking() ('rows').
+        const plainMode = this.__plainModeFor();
+
         // Generate cache key
         const tableName = this.__entity.__name;
-        const queryString = JSON.stringify(this.__queryObject.script);
+        const queryString = JSON.stringify(this.__queryObject.script) + (plainMode ? `#plain:${plainMode}` : '');
         const params = this.__queryObject.script.parameters ? this.__queryObject.script.parameters.getParams() : [];
         const cacheKey = this.__context._queryCache.generateKey(queryString, params, tableName);
 
@@ -1580,17 +1715,12 @@ class queryMethods{
         // Cache miss - execute query
         await this.__context._ensureReady();
         let result = [];
-        if(this.__context.isSQLite){
-            var entityValue = await this.__context._execWithRetry(() => this.__context._SQLEngine.all(this.__queryObject.script, this.__entity, this.__context));
-            result = this.__multipleEntityBuilder(entityValue);
-        }
-        else if(this.__context.isMySQL){
-            var entityValue = await this.__context._execWithRetry(() => this.__context._SQLEngine.all(this.__queryObject.script, this.__entity, this.__context));
-            result = this.__multipleEntityBuilder(entityValue);
-        }
-        else if(this.__context.isPostgres){
-            var entityValue = await this.__context._execWithRetry(() => this.__context._SQLEngine.all(this.__queryObject.script, this.__entity, this.__context));
-            result = this.__multipleEntityBuilder(entityValue);
+        if(this.__context.isSQLite || this.__context.isMySQL || this.__context.isPostgres){
+            const entityValue = await this.__context._execWithRetry(() => this.__context._SQLEngine.all(this.__queryObject.script, this.__entity, this.__context));
+            let plain;
+            if (plainMode === 'object') plain = plainObjects(entityValue, this.__entity);
+            else if (plainMode === 'rows') plain = plainRows(entityValue, this.__entity);
+            result = plain !== undefined ? plain : this.__multipleEntityBuilder(entityValue);
         }
         else {
             this.__reset();

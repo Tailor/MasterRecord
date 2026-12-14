@@ -1,5 +1,57 @@
 # MasterRecord Changelog
 
+## v1.41.0 — dropNotNull(); schema operations from scripts; plain rows from select()
+
+**New: `await this.dropNotNull({ tableName, name })` makes columns optional in place.**
+- **Example:** `await this.dropNotNull({ tableName: 'OidcClient', name: ['client_secret_hash', 'client_secret_salt'] })`.
+  `name` takes one column or a list (`names` works too).
+- **Only NOT NULL changes.** Type, default, charset/collation, comment, generated expression and data stay, and so do the
+  other columns, indexes, triggers, foreign keys and child rows. The column need not be on any model: the live table is
+  read, never the model.
+- **Re-runnable:** a column that is already nullable or missing (or a missing table) is skipped. Returns
+  `{ tableName, changed, skipped: [{ name, reason }], method }`. A primary-key column is refused.
+- **PostgreSQL:** `ALTER COLUMN … DROP NOT NULL`, one statement for all the columns.
+- **MySQL:** `MODIFY COLUMN` with the column's exact definition from `SHOW CREATE TABLE`, `NOT NULL` → `NULL`. The
+  information_schema row is compared before and after; on any other difference the original is restored and it throws.
+- **SQLite:** native `ALTER TABLE … ALTER COLUMN … DROP NOT NULL` on SQLite 3.53+ (better-sqlite3 13 ships 3.53.4).
+  Older SQLite libraries use the documented `writable_schema` edit: the CREATE text loses its NOT NULL
+  clause, `schema_version` is bumped and `integrity_check` runs, all in one savepoint, so it also works inside the
+  migration's transaction. No table rebuild, so no `ON DELETE CASCADE` child can be emptied, and no undeclared column is
+  lost. An unrecognised definition is refused.
+- **Why:** apps relaxed legacy columns with raw SQL (`ALTER COLUMN … DROP NOT NULL`, hand-edited `sqlite_schema`)
+  because `alterColumn` restates the column from the model: it changes the type on PostgreSQL and rebuilds the table
+  from the model on SQLite, dropping undeclared columns.
+
+**Fix: schema operations used outside the migration runner work or throw.**
+- **Before:** `class M extends masterrecord.schema {}; const m = new M(Ctx); await m.init({}); await m.dropColumn({…})`
+  logged "Must call the addTable function." and did nothing; `alterColumn` likewise. They only ran when `init()` got
+  the runner's table object, which they never used.
+- **Now:** `dropColumn` and `alterColumn` run with `init({})` or no `init()` at all. Every schema operation
+  (`dropNotNull`, `createIndex`, `dropIndex`, `createCompositeIndex`, `dropCompositeIndex`, `renameColumn`,
+  `renameTable`, `createTable`, `dropTable`, full-text indexes, `seed`, `bulkSeed`) waits for the connection and throws
+  "no database dialect is active" when the context has no database. `alterColumn(undefined)` and index operations
+  without a `tableName` throw instead of returning quietly.
+
+**Faster: `select()` under `asNoTracking()`, and `toObjectList()`, return plain rows without building entities.**
+- **Before:** every row became a tracked-entity object (accessors, navigation getters, methods) even under
+  `asNoTracking()`: 20,000 ids took ~50–97 ms against ~3 ms for `groupBy().aggregate()`.
+- **Now:** the driver rows are mapped straight to plain objects with the same values as before: the column's
+  `fromDatabase` transform or the built-in boolean conversion, then its `get()`. On SQLite, 20,000 rows: `select(id)`
+  52 → 1.3–1.6 ms, `select(id).toObjectList()` 64 → 1.9 ms, `toObjectList()` of three columns 80 → 3.3 ms (groupBy: 2.6 ms).
+  `pluck()` gets the same speed.
+- **Where it applies:** `asNoTracking().select(...).toList()` (also under `setQueryTrackingBehavior('no-track')`), and
+  every `toObjectList()`. A query with `include()` or split-query includes, or on a TPH hierarchy, still builds entities
+  (and `toObjectList()` converts them, as before). Tracked queries are unchanged.
+- **What differs:** projection rows under `asNoTracking()` are plain objects: no `save()`/`toObject()`/`reload()` and
+  no navigation getters (`await row.Team` was a lazy load; it is now undefined). Their keys, values, `Object.keys`,
+  spread and `JSON.stringify` are unchanged. `toObjectList()` no longer copies lifecycle-hook functions
+  (`beforeSave`, …) into its objects, and no longer starts a background lazy load per row and navigation that it then
+  discarded.
+
+**Tests:** new `test/integration/drop-not-null.test.js`, `schema-outside-runner.test.js` and `plain-rows.test.js`
+(including a 20,000-row timing check against the groupBy path). The full suite passes on SQLite, PostgreSQL 16 and
+MySQL 8.4: 740 of 740, none skipped.
+
 ## v1.40.0 — insert(): one row without the change tracker
 
 **New: `await ctx.T.insert(row)` writes one row now, without the change tracker.**

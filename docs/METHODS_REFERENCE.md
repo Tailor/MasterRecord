@@ -88,8 +88,11 @@ context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 | `.where('r => r.used + r.held + $$ <= r.limit', n)` | `Where(r => r.Used + r.Held + n <= r.Limit)` | Arithmetic (`+ - *`) over the row's columns, `$$` and numbers; `$$ > r.x` too (1.37.0) |
 | `ctx.database.listTables()` / `tableExists(t)` / `getColumns(t)` / `listIndexes(t?)` | `DatabaseModel` (scaffolding) | Schema inspection on every engine (1.36.0); `listIndexes` gives `columns` in order (1.38.0) |
 | `ctx.database.findNarrowFloatColumns()` / `widenFloatColumns()` | — | Find and repair 4-byte float columns made before 1.36 (1.36.0) |
+| `await this.dropNotNull({ tableName, name })` (migration schema; `name` may be a list) | `AlterColumn(nullable: true)` | Make columns optional in place: only NOT NULL goes; type, default, data, other columns, indexes, triggers and child rows stay; works on columns no model declares; already nullable or missing = skipped. Returns `{ tableName, changed, skipped, method }` (1.41.0) |
+| `new (class extends masterrecord.schema {})(Ctx)` + `init({})` | — | A schema used from a script or test: `dropColumn`, `alterColumn`, `dropNotNull`, `createIndex`, `renameColumn`, … work without the migration runner, or throw; none logs and does nothing (1.41.0) |
 | `ctx.database.advisoryLock(name)` | — | Named lock until the transaction ends: PostgreSQL xact lock, MySQL GET_LOCK, no-op on SQLite (1.36.0) |
-| `.toObjectList([options])` | projection | Plain-object results (not tracked) |
+| `.toObjectList([options])` | projection | Plain-object results (not tracked): the model's declared columns, as `entity.toObject()` gives them; mapped straight from the driver rows, no entity built (1.41.0) |
+| `.asNoTracking().select('r => [r.id, r.name]').toList()` | `AsNoTracking().Select(...)` | A projection under no tracking returns plain rows (the selected columns, same values and coercion as before), no entity built: 20,000 ids in ~1 ms instead of ~50 ms (1.41.0) |
 | `.pluck(field)` | — | One column, as a SQL projection |
 | `.asNoTracking()` / `.asTracking()` | `AsNoTracking/AsTracking` | Per-query tracking control |
 | `.ignoreQueryFilters([names])` | `IgnoreQueryFilters` | Skip global query filters |

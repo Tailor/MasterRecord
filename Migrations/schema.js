@@ -7,6 +7,7 @@ import sqliteQuery from './migrationSQLiteQuery.js';
 import sqlquery from './migrationMySQLQuery.js';
 import postgresQuery from './migrationPostgresQuery.js';
 import { _poolKey } from '../context.js';
+import { normalizeDropNotNullSpec, sqliteDropNotNull, mysqlDropNotNull, postgresDropNotNull } from './dropNotNull.js';
 
 const { Pool } = pg;
 
@@ -212,6 +213,60 @@ class schema{
             this._tableObj = table;
         }
     }
+
+    /**
+     * Every schema operation starts here: wait for the connection, then make
+     * sure a dialect is active. A schema instance used from a script or a test
+     * (outside `masterrecord update-database`) gets the same behaviour as one
+     * the migration runner drives — it works, or it throws. It never logs and
+     * carries on doing nothing.
+     */
+    async _readyFor(op){
+        await this._ensureReady();
+        if(!this.context || (!this.context.isSQLite && !this.context.isMySQL && !this.context.isPostgres)){
+            throw new Error(`masterrecord: ${op} — no database dialect is active (the context has no database configured).`);
+        }
+    }
+
+    /**
+     * Make columns optional in place: drop their NOT NULL requirement and
+     * change nothing else (type, default, data, other columns, indexes,
+     * triggers and child rows all stay). Works on columns no model declares.
+     * A column that is already nullable or does not exist is skipped.
+     *
+     * @param {{ tableName: string, name: string|string[], names?: string[], sqliteMethod?: 'auto'|'alter'|'schema-edit' }} spec
+     * @returns {Promise<{ tableName: string, changed: string[], skipped: { name: string, reason: string }[], method: string|null }>}
+     * @example await this.dropNotNull({ tableName: 'OidcClient', name: ['client_secret_hash', 'client_secret_salt'] });
+     */
+    async dropNotNull(spec){
+        await this._readyFor('dropNotNull');
+        const { tableName, names } = normalizeDropNotNullSpec(spec);
+        let result;
+        if(this.context.isSQLite){
+            const db = this.context._SQLEngine && this.context._SQLEngine.db;
+            if(!db || typeof db.prepare !== 'function'){
+                throw new Error('masterrecord: dropNotNull — the SQLite connection is not open.');
+            }
+            result = sqliteDropNotNull(db, tableName, names, { method: (spec && spec.sqliteMethod) || 'auto' });
+        } else {
+            const engine = this.context._SQLEngine;
+            const query = async (sql, params) => {
+                const rows = await engine.query(sql, params);
+                return Array.isArray(rows) ? rows : [];
+            };
+            const execute = (sql) => this.context._execute(sql);
+            result = this.context.isMySQL
+                ? await mysqlDropNotNull(query, execute, tableName, names)
+                : await postgresDropNotNull(query, execute, tableName, names);
+        }
+        if(process.env.MR_SILENT_MIGRATIONS !== 'true'){
+            const parts = [];
+            if(result.changed.length) parts.push(`now optional: ${result.changed.join(', ')}`);
+            for(const s of result.skipped) parts.push(`${s.name} skipped (${s.reason})`);
+            console.log(`[masterrecord:migration] dropNotNull ${tableName} — ${parts.join('; ')}`);
+        }
+        return result;
+    }
     
     // create obj to convert into create sql
     async addColumn(table){
@@ -296,7 +351,7 @@ class schema{
     }
 
     async dropColumn(table){
-        await this._ensureReady();
+        await this._readyFor('dropColumn');
         // Fail loudly rather than silently skipping (see addColumn) — a drift
         // between the committed snapshot and this database can leave the
         // migration's re-derived `table.<col>` undefined.
@@ -307,61 +362,59 @@ class schema{
                 `full column spec inline) or apply it against a database whose snapshot matches.`
             );
         }
-        if(table){
-            if(this.fullTable){
-                // Neither SQLite nor MySQL supports `IF EXISTS` on DROP COLUMN
-                // (MySQL never has — that is MariaDB syntax), so emulate it for
-                // both: probe the live schema and bail out if the column is
-                // already gone. Only Postgres emits the clause in its DDL.
-                if(this.context.isSQLite || this.context.isMySQL){
-                    if (typeof this.context._SQLEngine.getTableInfo === 'function') {
-                        const cols = await this.context._SQLEngine.getTableInfo(table.tableName);
-                        const exists = Array.isArray(cols) && cols.some(c => c && (c.name === table.name || c.COLUMN_NAME === table.name));
-                        if (!exists) {
-                            return;
-                        }
-                    }
-                }
+        // Works with or without init(table): the drop needs only the table and
+        // column names, so a schema used from a script does the same as one the
+        // migration runner drives (it used to log "Must call the addTable
+        // function." and do nothing).
 
-                if(this.context.isSQLite){
-                    // SQLite refuses to drop a column an index still covers
-                    // ("error in index … after drop column"). Drop those indexes
-                    // first, as PostgreSQL does on its own.
-                    if (this.context.database && typeof this.context.database.listIndexes === 'function') {
-                        for (const index of await this.context.database.listIndexes(table.tableName)) {
-                            if (index.columns.includes(table.name)) {
-                                if (!/^[A-Za-z0-9_]+$/.test(index.name)) throw new Error(`masterrecord: cannot drop index '${index.name}'.`);
-                                await this.context._execute(`DROP INDEX IF EXISTS [${index.name}]`);
-                            }
-                        }
-                    }
-                    var queryBuilder = new sqliteQuery();
-                    var query = queryBuilder.dropColumn(table);
-                    await this.context._execute(query);
+        // Neither SQLite nor MySQL supports `IF EXISTS` on DROP COLUMN
+        // (MySQL never has — that is MariaDB syntax), so emulate it for
+        // both: probe the live schema and bail out if the column is
+        // already gone. Only Postgres emits the clause in its DDL.
+        if(this.context.isSQLite || this.context.isMySQL){
+            if (typeof this.context._SQLEngine.getTableInfo === 'function') {
+                const cols = await this.context._SQLEngine.getTableInfo(table.tableName);
+                const exists = Array.isArray(cols) && cols.some(c => c && (c.name === table.name || c.COLUMN_NAME === table.name));
+                if (!exists) {
+                    return;
                 }
-
-                if(this.context.isMySQL){
-                    var queryBuilder = new sqlquery();
-                    var query = queryBuilder.dropColumn(table);
-                    await this.context._execute(query);
-                }
-
-                if(this.context.isPostgres){
-                    var queryBuilder = new postgresQuery();
-                    var query = queryBuilder.dropColumn(table);
-                    await this.context._execute(query);
-                }
-
-            }else{
-                console.log("Must call the addTable function.");
             }
+        }
+
+        if(this.context.isSQLite){
+            // SQLite refuses to drop a column an index still covers
+            // ("error in index … after drop column"). Drop those indexes
+            // first, as PostgreSQL does on its own.
+            if (this.context.database && typeof this.context.database.listIndexes === 'function') {
+                for (const index of await this.context.database.listIndexes(table.tableName)) {
+                    if (index.columns.includes(table.name)) {
+                        if (!/^[A-Za-z0-9_]+$/.test(index.name)) throw new Error(`masterrecord: cannot drop index '${index.name}'.`);
+                        await this.context._execute(`DROP INDEX IF EXISTS [${index.name}]`);
+                    }
+                }
+            }
+            var queryBuilder = new sqliteQuery();
+            var query = queryBuilder.dropColumn(table);
+            await this.context._execute(query);
+        }
+
+        if(this.context.isMySQL){
+            var queryBuilder = new sqlquery();
+            var query = queryBuilder.dropColumn(table);
+            await this.context._execute(query);
+        }
+
+        if(this.context.isPostgres){
+            var queryBuilder = new postgresQuery();
+            var query = queryBuilder.dropColumn(table);
+            await this.context._execute(query);
         }
     }
     
     async createTable(table){
         // Ensure async DB init is complete (safety net for older migrations
         // that call this.init(table) without await)
-        await this._ensureReady();
+        await this._readyFor('createTable');
 
         if(table){
             // If table exists, run sync instead of blind create
@@ -708,6 +761,7 @@ class schema{
 
 
     async dropTable(table){
+        await this._readyFor('dropTable');
         if(table){
             if(this.context.isSQLite){
                                 var queryBuilder = new sqliteQuery();
@@ -743,52 +797,50 @@ class schema{
 
    //"dbo.People", "Location"
     async alterColumn(table){
-        await this._ensureReady();
-        if(table){
-            if(this.fullTable){
-                if(this.context.isSQLite){
-                    // SQLite has no ALTER/MODIFY COLUMN — a type change needs a
-                    // full table rebuild (rename → recreate with new schema →
-                    // copy common columns → drop old). Reconcile the table to
-                    // its entity definition via syncTable, which performs that
-                    // rebuild and is a no-op when the type is unchanged at
-                    // SQLite's affinity level (e.g. string -> text, both TEXT).
-                    // (The previous builder.alterColumn path emitted invalid
-                    // SQL — "near )" — when handed an empty/missing schema.)
-                    const entity = (this.context.__entities || []).find(e => e && e.__name === table.tableName)
-                        || (this._tableObj && this._tableObj[table.tableName])
-                        || (this.fullTable && this.fullTable[table.tableName]);
-                    if (!entity || !entity.__name) {
-                        throw new Error(
-                            `masterrecord: alterColumn could not resolve the full schema for table '${table.tableName}' ` +
-                            `to rebuild it on SQLite. Ensure the context registers this entity (dbset).`
-                        );
-                    }
-                    await this.syncTable(entity);
-                }
-
-                if(this.context.isMySQL){
-                                        var queryBuilder = new sqlquery();
-                    var query = queryBuilder.alterColumn(table);
-                    await this.context._execute(query);
-                }
-
-                if(this.context.isPostgres){
-                                        var queryBuilder = new postgresQuery();
-                    var query = queryBuilder.alterColumn(table);
-                    await this.context._execute(query);
-                }
-
-            }else{
-                console.log("Must call the addTable function.");
+        await this._readyFor('alterColumn');
+        if(!table || !table.tableName || !(table.table || table).name){
+            throw new Error(`masterrecord: alterColumn requires { tableName, name, type, ... } (or { tableName, table: {...} }), got ${JSON.stringify(table)}`);
+        }
+        // Works with or without init(table) (see dropColumn).
+        if(this.context.isSQLite){
+            // SQLite has no ALTER/MODIFY COLUMN — a type change needs a
+            // full table rebuild (rename → recreate with new schema →
+            // copy common columns → drop old). Reconcile the table to
+            // its entity definition via syncTable, which performs that
+            // rebuild and is a no-op when the type is unchanged at
+            // SQLite's affinity level (e.g. string -> text, both TEXT).
+            // (The previous builder.alterColumn path emitted invalid
+            // SQL — "near )" — when handed an empty/missing schema.)
+            // To make a column optional without a rebuild, use dropNotNull().
+            const entity = (this.context.__entities || []).find(e => e && e.__name === table.tableName)
+                || (this._tableObj && this._tableObj[table.tableName])
+                || (this.fullTable && this.fullTable[table.tableName]);
+            if (!entity || !entity.__name) {
+                throw new Error(
+                    `masterrecord: alterColumn could not resolve the full schema for table '${table.tableName}' ` +
+                    `to rebuild it on SQLite. Ensure the context registers this entity (dbset).`
+                );
             }
+            await this.syncTable(entity);
+        }
+
+        if(this.context.isMySQL){
+            var queryBuilder = new sqlquery();
+            var query = queryBuilder.alterColumn(table);
+            await this.context._execute(query);
+        }
+
+        if(this.context.isPostgres){
+            var queryBuilder = new postgresQuery();
+            var query = queryBuilder.alterColumn(table);
+            await this.context._execute(query);
         }
     }
 
     async renameColumn(table){
-        await this._ensureReady();
-        if(table){
-            if(!table.tableName || !table.name || !table.newName){
+        await this._readyFor('renameColumn');
+        {
+            if(!table || !table.tableName || !table.name || !table.newName){
                 throw new Error(`masterrecord: renameColumn requires { tableName, name, newName }, got ${JSON.stringify(table)}`);
             }
             if(this.context.isSQLite){
@@ -813,7 +865,7 @@ class schema{
 
     /** Rename a table: `{ tableName, newName }` (data-preserving). */
     async renameTable(spec){
-        await this._ensureReady();
+        await this._readyFor('renameTable');
         if(!spec || !spec.tableName || !spec.newName){
             throw new Error(`masterrecord: renameTable requires { tableName, newName }, got ${JSON.stringify(spec)}`);
         }
@@ -927,7 +979,11 @@ class schema{
     }
 
     async createIndex(indexInfo){
-        if(indexInfo){
+        await this._readyFor('createIndex');
+        if(!indexInfo || !indexInfo.tableName){
+            throw new Error(`masterrecord: createIndex requires { tableName, ... }, got ${JSON.stringify(indexInfo)}`);
+        }
+        {
             if(this.context.isSQLite){
                                 var queryBuilder = new sqliteQuery();
                 var query = queryBuilder.createIndex(indexInfo);
@@ -949,7 +1005,11 @@ class schema{
     }
 
     async dropIndex(indexInfo){
-        if(indexInfo){
+        await this._readyFor('dropIndex');
+        if(!indexInfo || !indexInfo.tableName){
+            throw new Error(`masterrecord: dropIndex requires { tableName, ... }, got ${JSON.stringify(indexInfo)}`);
+        }
+        {
             if(this.context.isSQLite){
                                 var queryBuilder = new sqliteQuery();
                 var query = queryBuilder.dropIndex(indexInfo);
@@ -971,7 +1031,11 @@ class schema{
     }
 
     async createCompositeIndex(indexInfo){
-        if(indexInfo){
+        await this._readyFor('createCompositeIndex');
+        if(!indexInfo || !indexInfo.tableName){
+            throw new Error(`masterrecord: createCompositeIndex requires { tableName, ... }, got ${JSON.stringify(indexInfo)}`);
+        }
+        {
             if(this.context.isSQLite){
                                 var queryBuilder = new sqliteQuery();
                 var query = queryBuilder.createCompositeIndex(indexInfo);
@@ -993,7 +1057,11 @@ class schema{
     }
 
     async dropCompositeIndex(indexInfo){
-        if(indexInfo){
+        await this._readyFor('dropCompositeIndex');
+        if(!indexInfo || !indexInfo.tableName){
+            throw new Error(`masterrecord: dropCompositeIndex requires { tableName, ... }, got ${JSON.stringify(indexInfo)}`);
+        }
+        {
             if(this.context.isSQLite){
                                 var queryBuilder = new sqliteQuery();
                 var query = queryBuilder.dropCompositeIndex(indexInfo);
@@ -1038,6 +1106,7 @@ class schema{
      * });
      */
     async createFullTextIndex(info){
+        await this._readyFor('createFullTextIndex');
         if(!info || !info.tableName || !Array.isArray(info.columns) || info.columns.length === 0){
             throw new Error('createFullTextIndex requires { tableName, columns: [...] }');
         }
@@ -1057,6 +1126,7 @@ class schema{
      * Drop the full-text search index created by createFullTextIndex.
      */
     async dropFullTextIndex(info){
+        await this._readyFor('dropFullTextIndex');
         if(!info || !info.tableName){
             throw new Error('dropFullTextIndex requires { tableName }');
         }
@@ -1074,6 +1144,7 @@ class schema{
 
     async seed(tableName, rows){
         if(!tableName || !rows){ return; }
+        await this._readyFor('seed');
         const items = Array.isArray(rows) ? rows : [rows];
 
         // Use query builders for consistent seed data handling
@@ -1116,6 +1187,7 @@ class schema{
      */
     async bulkSeed(tableName, rows){
         if(!tableName || !rows || rows.length === 0){ return; }
+        await this._readyFor('bulkSeed');
 
         if(this.context.isSQLite){
                         var queryBuilder = new sqliteQuery();
