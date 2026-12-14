@@ -715,9 +715,15 @@ class postgresEngine {
                 const gid = e.group;
                 const orParts = [];
                 while (i < exprs.length && exprs[i].group === gid) {
-                    const sql = exprToSql(exprs[i]);
-                    if (sql) orParts.push(sql);
-                    i++;
+                    // `a || (b && c)`: atoms that share a `sub` id are one AND term of the OR group.
+                    const sub = exprs[i].sub;
+                    const ands = [];
+                    do {
+                        const sql = exprToSql(exprs[i]);
+                        if (sql) ands.push(sql);
+                        i++;
+                    } while (sub && i < exprs.length && exprs[i].group === gid && exprs[i].sub === sub);
+                    if (ands.length) orParts.push(ands.length > 1 ? `(${ands.join(" AND ")})` : ands[0]);
                 }
                 i--; // the for-loop steps forward again
                 if (orParts.length > 0) pieces.push(`(${orParts.join(" OR ")})`);
