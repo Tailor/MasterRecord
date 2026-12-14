@@ -1,5 +1,31 @@
 # MasterRecord Changelog
 
+## v1.35.0 — ilike, conditional aggregates, FOR NO KEY UPDATE
+
+**New: `x.ilike($$)`.** A case-insensitive LIKE, the same on every engine: `LOWER(x) LIKE LOWER(?) ESCAPE '\'`.
+
+- `!x.like($$)` and `!x.ilike($$)` are now NOT LIKE.
+- **Behaviour change:** `like()` and `ilike()` now use backslash as the escape character on every engine. PostgreSQL and
+  MySQL already did; SQLite had no escape character before.
+- **New `escapeLike(text)`** (also `masterrecord.escapeLike`). It escapes `%`, `_` and `\`, so user text matches literally:
+  ``where('n => n.title.ilike($$)', `%${escapeLike(q)}%`)``.
+- `like()` keeps each database's own case rule: case-sensitive on PostgreSQL, but case-insensitive for ASCII on SQLite
+  and on MySQL's default collation. Use `ilike()` when case must not matter anywhere.
+
+**New: conditional aggregates.** A third element `{ when: { column: value | [values] | null } }` in `groupBy().aggregate()`,
+for example
+`{ tokens: ['sum', 'r => r.value', { when: { metric: 'tokens' } }], errors: ['count', null, { when: { status: 'error' } }] }`.
+It compiles to `SUM(CASE WHEN metric = ? THEN value END)` and `COUNT(CASE WHEN … THEN 1 END)`.
+
+- It works with `countDistinct`, `min`/`max`/`avg`, `having` and `orderBy`.
+- The values are parameters, placed correctly on every engine: before the WHERE values for `?`, and numbered after them on PostgreSQL.
+
+**New: `forUpdate({ noKey: true })`.** This is PostgreSQL `FOR NO KEY UPDATE`, a lighter row lock that still lets other
+transactions insert rows that reference the locked one. On MySQL it is `FOR UPDATE`.
+
+- New `test/integration/like.test.js`, and new cases in `locks-distinct.test.js`. All integration tests pass on SQLite and
+  PostgreSQL 16 (93 pass). MySQL was not run for this release.
+
 ## v1.34.0 — upsert, update operations, row locks, COUNT DISTINCT
 
 **New: `upsert(rows, { on, update })`.** INSERT a row, or update the one already there when a unique key matches.

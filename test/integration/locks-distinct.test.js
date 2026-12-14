@@ -86,6 +86,32 @@ for (const eng of ENGINES) {
         assert.throws(() => c.LkJob.forUpdate({ skipLocked: true, noWait: true }), /not both/);
     });
 
+    test(`[${eng.name}] conditional aggregates: when: { column: value | list | null }`, { skip }, async () => {
+        const c = await ready();
+        const rows = await c.LkJob.groupBy('j => j.team').aggregate({
+            ready: ['count', null, { when: { state: 'ready' } }],
+            open: ['count', null, { when: { state: ['ready', 'running'] } }],
+            nobody: ['count', null, { when: { user_ref: null } }],
+            annJobs: ['count', 'j => j.id', { when: { user_ref: 'ann', team: 'a' } }],
+            readyPeople: ['countDistinct', 'j => j.user_ref', { when: { state: 'ready' } }],
+            maxReady: ['max', 'j => j.id', { when: { state: 'ready' } }],
+        }, { orderBy: [['team', 'asc']], having: { open: ['>=', 0] } });
+        const shape = rows.map((r) => [r.team, Number(r.ready), Number(r.open), Number(r.nobody), Number(r.annJobs), Number(r.readyPeople), r.maxReady === null ? null : Number(r.maxReady)]);
+        // team a: jobs 1..3 (state may be running for job 1 after the transaction test), team b: job 4 done
+        const a = shape[0];
+        assert.equal(a[0], 'a');
+        assert.equal(a[2], 3);                 // ready or running
+        assert.equal(a[3], 0);
+        assert.equal(a[4], 2);                 // ann's two jobs
+        assert.deepEqual(shape[1], ['b', 0, 0, 1, 0, 0, null]);
+        // a conditional aggregate in having, with parameters before and after the WHERE
+        const teams = await c.LkJob.where('j => j.id > $$', 0).groupBy('j => j.team')
+            .aggregate({ annJobs: ['count', null, { when: { user_ref: 'ann' } }] }, { having: { annJobs: ['>', 1] } });
+        assert.deepEqual(teams.map((t) => t.team), ['a']);
+        await assert.rejects(() => c.LkJob.groupBy('j => j.team').aggregate({ x: ['count', null, { when: {} }] }), /when: needs an object/);
+        await assert.rejects(() => c.LkJob.groupBy('j => j.team').aggregate({ x: ['count', null, { when: { nope: 1 } }] }), /'nope' is not a column/);
+    });
+
     if (eng.name === 'postgres') {
         test('[postgres] a row another connection holds is skipped, or refused with noWait', { skip }, async () => {
             const c = await ready();
@@ -98,6 +124,9 @@ for (const eng of ENGINES) {
                 const free = await c.LkJob.where('j => j.state == $$', 'ready').orderBy('j => j.id').forUpdate({ skipLocked: true }).toList();
                 assert.deepEqual(free.map((j) => j.id), [3]);
                 await assert.rejects(() => c.LkJob.where('j => j.id == $$', 2).forUpdate({ noWait: true }).toList(), /could not obtain lock/);
+                // FOR NO KEY UPDATE conflicts with the other connection's FOR UPDATE too
+                await assert.rejects(() => c.LkJob.where('j => j.id == $$', 2).forUpdate({ noKey: true, noWait: true }).toList(), /could not obtain lock/);
+                assert.deepEqual((await c.LkJob.where('j => j.id == $$', 3).forUpdate({ noKey: true, noWait: true }).toList()).map((j) => j.id), [3]);
                 // without forUpdate the row is still readable
                 assert.equal((await c.LkJob.where('j => j.id == $$', 2).toList()).length, 1);
             } finally {
