@@ -1,5 +1,22 @@
 # MasterRecord Changelog
 
+## v1.35.1 — a || (b && c); x == null || !x.any($$)
+
+1.35.0 was never published to npm, so 1.35.1 is the first release with the 1.35.0 features below.
+
+**Fix: an AND group inside an OR group.** Before this, `a < $$ || (a == $$ && id < $$)`, the usual keyset cursor, was split in
+the wrong places. It produced SQL such as `id < '?)'` and failed ("Too many parameter values", or a PostgreSQL syntax
+error). Conditions are now split on `&&` and `||` only outside parentheses and quotes. One level of nesting works both
+ways: `a && (b || c)` and `a || (b && c)`, including several AND groups in one OR group. A deeper nesting is refused
+with a clear error rather than mis-parsed.
+
+**Fix: `x == null || !x.any($$)`.** The `.any()` was applied to the earlier `x == null` term and lost its NOT, so the SQL
+read `(x IN (…) or x is null)`. A call now claims the bare `x` it left behind.
+
+- Unparenthesised mixing keeps its old meaning: `a && b || c` is still read as `a && (b || c)`. Write the parentheses.
+- New cases in `test/integration/query-parity.test.js`. All integration tests pass on SQLite and PostgreSQL 16
+  (99 pass). MySQL was not run for this release.
+
 ## v1.35.0 — ilike, conditional aggregates, FOR NO KEY UPDATE
 
 **New: `x.ilike($$)`.** A case-insensitive LIKE, the same on every engine: `LOWER(x) LIKE LOWER(?) ESCAPE '\'`.

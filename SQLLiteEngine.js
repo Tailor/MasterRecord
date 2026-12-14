@@ -624,10 +624,16 @@ class SQLLiteEngine {
             if(e.group){
                 const gid = e.group;
                 const orParts = [];
-                while(i < exprs.length && exprs[i].group === gid){
-                    const sql = exprToSql(exprs[i]);
-                    if(sql){ orParts.push(sql); }
-                    i++;
+                while (i < exprs.length && exprs[i].group === gid) {
+                    // `a || (b && c)`: atoms that share a `sub` id are one AND term of the OR group.
+                    const sub = exprs[i].sub;
+                    const ands = [];
+                    do {
+                        const sql = exprToSql(exprs[i]);
+                        if (sql) ands.push(sql);
+                        i++;
+                    } while (sub && i < exprs.length && exprs[i].group === gid && exprs[i].sub === sub);
+                    if (ands.length) orParts.push(ands.length > 1 ? `(${ands.join(" and ")})` : ands[0]);
                 }
                 i--; // step back one since for-loop will increment
                 if(orParts.length > 0){

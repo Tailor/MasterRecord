@@ -318,6 +318,14 @@ class queryScript{
         // The first condition on this column that no function (.any, .like)
         // has claimed yet: functions are applied in the order they appear, so
         // `c.board_id.any($$) && !c.board_id.any($$)` gives each its own.
+        // `x == null || !x.any($$)`: the call left a bare `x` atom (func 'exists');
+        // that atom is the one to claim, not an earlier comparison on x.
+        for (const key in expression) {
+           const e = expression[key];
+           if(e.field === fieldName && !e.isFunction && e.func === 'exists' && e.arg === undefined){
+            return e
+           }
+        }
         for (const key in expression) {
            if(expression[key].field === fieldName && !expression[key].isFunction){
             return expression[key]
@@ -433,19 +441,36 @@ class queryScript{
             // Drop the lambda head (`r =>` or `(r) =>`) so a first segment
             // like `(a or b)` starts with its parenthesis.
             const normalized = partQuery.replace(/\s+/g, ' ').trim().replace(/^(?:\([^)]*\)|[\w$]+)\s*=>\s*/, '');
-            const splitByAnd = normalized.split(/\sand\s/);
+            // Split on AND, then each AND segment on OR, only at the top level
+            // (outside parentheses and quotes). An OR term may itself be a
+            // parenthesised AND (`a || (b && c)`): its atoms share a `sub` id
+            // and the engines write them as one `(b and c)` term.
+            const splitByAnd = this.splitTopLevel(normalized, 'and');
             let groupId = 0;
+            let subId = 0;
             for (const splitAnds in splitByAnd) {
                 // `a && (b || c)`: the AND segment is `(b or c)`. Strip the
-                // parentheses that wrap the whole segment before splitting it
-                // on OR, else the parts are `(b` and `c)` and neither parses.
+                // parentheses that wrap the whole segment before splitting it on OR.
                 const token = this.stripWrappingParens(splitByAnd[splitAnds]);
-                // Split possible OR groups inside this AND segment
-                const orParts = token.split(/\sor\s/);
-                const hasOrGroup = orParts.length > 1;
+                const orTerms = this.splitTopLevel(token, 'or');
+                const hasOrGroup = orTerms.length > 1;
                 const currentGroup = hasOrGroup ? (++groupId) : null;
+                const orParts = [];
+                for (const term of orTerms){
+                    const inner = this.stripWrappingParens(term);
+                    const ands = hasOrGroup ? this.splitTopLevel(inner, 'and') : [inner];
+                    const sub = ands.length > 1 ? ++subId : null;
+                    for (const atom of ands){
+                        const bare = this.stripWrappingParens(atom);
+                        if (this.splitTopLevel(bare, 'or').length > 1 || this.splitTopLevel(bare, 'and').length > 1) {
+                            throw new Error(`masterrecord: the condition '${partQuery.trim()}' nests groups too deeply. One level is supported: a && (b || c) and a || (b && c). Split it into two where()/and() calls.`);
+                        }
+                        orParts.push({ text: bare, sub });
+                    }
+                }
                 for (const idx in orParts){
-                    let segment = orParts[idx];
+                    let segment = orParts[idx].text;
+                    const segSub = orParts[idx].sub;
                     // strip wrapping parentheses pairs repeatedly
                     segment = segment.trim();
                     while(segment.startsWith('(') && segment.endsWith(')')){
@@ -485,6 +510,7 @@ class queryScript{
                             exprObj.negate = true;
                         }
                         if(currentGroup){ exprObj.group = currentGroup; }
+                        if(currentGroup && segSub){ exprObj.sub = segSub; }
                         part.expressions.push(exprObj);
                         parts.query =  part;
                     }
@@ -493,6 +519,31 @@ class queryScript{
         }
 
         return parts;
+    }
+
+    /**
+     * Split `text` on the word `and` / `or` where it stands outside any
+     * parentheses and quotes: 'a and (b or c)' on 'or' -> ['a and (b or c)'].
+     */
+    splitTopLevel(text, word){
+        const out = [];
+        const t = String(text);
+        const needle = ` ${word} `;
+        let depth = 0, quote = null, start = 0;
+        for(let i = 0; i < t.length; i++){
+            const ch = t[i];
+            if(quote){ if(ch === quote && t[i - 1] !== '\\') quote = null; continue; }
+            if(ch === "'" || ch === '"' || ch === '`'){ quote = ch; continue; }
+            if(ch === '(') depth++;
+            else if(ch === ')') depth--;
+            else if(depth === 0 && t.startsWith(needle, i)){
+                out.push(t.slice(start, i));
+                start = i + needle.length;
+                i = start - 1;
+            }
+        }
+        out.push(t.slice(start));
+        return out.map(s => s.trim()).filter(s => s.length);
     }
 
     /** `(x)` -> `x`, repeatedly, only when the first parenthesis closes at the end. */

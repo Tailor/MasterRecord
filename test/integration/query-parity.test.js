@@ -95,6 +95,33 @@ for (const eng of ENGINES) {
         assert.deepEqual(values(rows), [4, 8]);
     });
 
+    test(`[${eng.name}] a || (b && c): an AND group inside an OR group (keyset cursor)`, { skip }, async () => {
+        const c = await ready();
+        // value < 4 || (value == 4 && id < 9): rows 1, 2 and 4 (id 3, value 4)
+        const rows = await (await scoped()).and('r => r.value < $$ || (r.value == $$ && r.id < $$)', 4, 4, 9).toList();
+        assert.deepEqual(values(rows), [1, 2, 4]);
+        // the same with the AND group first, and inside where()
+        assert.deepEqual(values(await c.Item.where('r => (r.project_id == $$ && r.metric == $$) || r.value == $$', 2, 'a', 16).toList()), [8, 16]);
+        // two AND groups in one OR group, then another condition
+        const two = await c.Item.where('r => (r.metric == $$ && r.project_id == $$) || (r.metric == $$ && r.team == null)', 'a', 2, 'b').and('r => r.value > $$', 0).toList();
+        assert.deepEqual(values(two), [2, 8]);
+        assert.equal(await c.Item.where('r => r.value < $$ || (r.value == $$ && r.id < $$)', 2, 16, 99).count(), 2);
+    });
+
+    test(`[${eng.name}] x == null || !x.any($$): the negation stays on the .any()`, { skip }, async () => {
+        const c = await ready();
+        const rows = await c.Item.where('r => r.team == null || !r.team.any($$)', ['red', 'blue']).toList();
+        assert.deepEqual(values(rows), [2, 16]);
+        const sub = c.Item.where('r => r.project_id == $$', 2).select('r => r.team');
+        assert.deepEqual(values(await c.Item.where('r => r.team == null || !r.team.any($$)', sub).toList()), [1, 2, 4, 16]);
+        assert.deepEqual(values(await c.Item.where('r => r.team == null || r.team.any($$)', ['green']).toList()), [2, 16]);
+    });
+
+    test(`[${eng.name}] a group nested two levels deep is refused with a clear error`, { skip }, async () => {
+        const c = await ready();
+        await assert.rejects(async () => c.Item.where('r => r.value == $$ || (r.value == $$ && (r.id == $$ || r.id == $$))', 1, 2, 3, 4).toList(), /nests groups too deeply/);
+    });
+
     test(`[${eng.name}] an || group in and() matches either side`, { skip }, async () => {
         assert.deepEqual(values(await (await scoped()).and('r => r.metric == $$ || r.metric == $$', 'a', 'c').toList()), [1, 4]);
     });
