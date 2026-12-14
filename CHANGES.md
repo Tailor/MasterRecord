@@ -1,5 +1,16 @@
 # MasterRecord Changelog
 
+## v1.39.0 — sumLength()
+
+**New: `sumLength(field)`, the total length of a text column in characters.**
+- **Example:** `await ctx.Artifact.where('a => a.organization_id == $$', id).sumLength('body')`.
+- **On each engine:** `SUM(LENGTH(col))` on SQLite, and `SUM(CHAR_LENGTH(col))` on PostgreSQL and MySQL. So 'é' counts as 1
+  and '日本' as 2 everywhere.
+- **Edge cases:** NULL counts as nothing, and no rows gives 0.
+- **Why:** an admin figure ("characters stored") needed it without reading every body into the app.
+
+**Tests:** new `test/integration/sum-length.test.js`.
+
 ## v1.38.0 — index columns; dropColumn under an index; like/any in grouped ORs; any([])
 
 **New: `ctx.database.listIndexes()` returns each index's columns.**

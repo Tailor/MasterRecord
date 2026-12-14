@@ -184,6 +184,13 @@ class queryMethods{
     async sum(field){ return this.__aggregate('SUM', field, 0); }
 
     /** How many different non-null values a column has among the filtered rows (COUNT(DISTINCT col)). */
+    /**
+     * The total length, in characters, of a text column over the filtered rows:
+     * SUM(LENGTH(col)) on SQLite, SUM(CHAR_LENGTH(col)) on PostgreSQL and MySQL.
+     * NULL values count as nothing; 0 for no rows.
+     */
+    async sumLength(field){ const n = await this.__aggregate('SUM_LENGTH', field, 0); return Number(n) || 0; }
+
     async countDistinct(field){ const n = await this.__aggregate('COUNT_DISTINCT', field, 0); return Number(n) || 0; }
     /** EF Average(): null for no rows. */
     async avg(field){ return this.__aggregate('AVG', field, null); }
@@ -193,10 +200,10 @@ class queryMethods{
     async max(field){ return this.__aggregate('MAX', field, null); }
 
     async __aggregate(fn, field, emptyValue){
-        if (!field || typeof field !== 'string') throw new TypeError(`masterrecord: ${fn.toLowerCase()}(field) requires a column name.`);
+        if (!field || typeof field !== 'string') throw new TypeError(`masterrecord: ${fn === 'SUM_LENGTH' ? 'sumLength' : fn.toLowerCase()}(field) requires a column name.`);
         const def = this.__entity[field];
         if (!def || typeof def !== 'object' || def.type === 'hasOne' || def.type === 'hasMany' || def.type === 'hasManyThrough') {
-            throw new Error(`masterrecord: ${fn.toLowerCase()}('${field}') — '${field}' is not a column of ${this.__entity.__name}.`);
+            throw new Error(`masterrecord: ${fn === 'SUM_LENGTH' ? 'sumLength' : fn.toLowerCase()}('${field}') — '${field}' is not a column of ${this.__entity.__name}.`);
         }
         const column = (def.relationshipType === 'belongsTo' && def.foreignKey) ? def.foreignKey : (def.name || field);
         this.__applyQueryFilters();
