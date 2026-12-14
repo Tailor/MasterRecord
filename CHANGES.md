@@ -29,8 +29,10 @@
 - **Now:** `dropColumn` and `alterColumn` run with `init({})` or no `init()` at all. Every schema operation
   (`dropNotNull`, `createIndex`, `dropIndex`, `createCompositeIndex`, `dropCompositeIndex`, `renameColumn`,
   `renameTable`, `createTable`, `dropTable`, full-text indexes, `seed`, `bulkSeed`) waits for the connection and throws
-  "no database dialect is active" when the context has no database. `alterColumn(undefined)` and index operations
-  without a `tableName` throw instead of returning quietly.
+  "no database dialect is active" when the context has no database. `alterColumn(undefined)` and `createIndex` /
+  `createCompositeIndex` without a `tableName` throw instead of returning quietly. `dropIndex` and
+  `dropCompositeIndex` drop by `indexName` and need `tableName` only on MySQL (whose `DROP INDEX … ON` names the
+  table) or for `indexName: true`; existing `down()` steps that pass only the name keep working.
 
 **Faster: `select()` under `asNoTracking()`, and `toObjectList()`, return plain rows without building entities.**
 - **Before:** every row became a tracked-entity object (accessors, navigation getters, methods) even under

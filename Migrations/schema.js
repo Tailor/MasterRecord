@@ -1006,8 +1006,11 @@ class schema{
 
     async dropIndex(indexInfo){
         await this._readyFor('dropIndex');
-        if(!indexInfo || !indexInfo.tableName){
-            throw new Error(`masterrecord: dropIndex requires { tableName, ... }, got ${JSON.stringify(indexInfo)}`);
+        // The name is what PostgreSQL and SQLite drop by; MySQL's DROP INDEX … ON needs
+        // the table too, and so does an index named for its table and column (indexName: true).
+        if(!indexInfo || (!(typeof indexInfo.indexName === 'string' && indexInfo.indexName) && !(indexInfo.tableName && indexInfo.columnName))
+            || ((this.context.isMySQL || indexInfo.indexName === true) && !indexInfo.tableName)){
+            throw new Error(`masterrecord: dropIndex requires { indexName } (and tableName on MySQL, or with indexName: true { tableName, columnName }), got ${JSON.stringify(indexInfo)}`);
         }
         {
             if(this.context.isSQLite){
@@ -1058,8 +1061,10 @@ class schema{
 
     async dropCompositeIndex(indexInfo){
         await this._readyFor('dropCompositeIndex');
-        if(!indexInfo || !indexInfo.tableName){
-            throw new Error(`masterrecord: dropCompositeIndex requires { tableName, ... }, got ${JSON.stringify(indexInfo)}`);
+        // Dropped by name; only MySQL's DROP INDEX … ON needs the table (1.41.0 had
+        // required it everywhere, which broke migrations that never passed it).
+        if(!indexInfo || !indexInfo.indexName || (this.context.isMySQL && !indexInfo.tableName)){
+            throw new Error(`masterrecord: dropCompositeIndex requires { indexName } (and tableName on MySQL), got ${JSON.stringify(indexInfo)}`);
         }
         {
             if(this.context.isSQLite){
