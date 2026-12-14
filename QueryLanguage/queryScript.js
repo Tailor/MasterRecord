@@ -275,32 +275,34 @@ class queryScript{
 
     // find all functions from querySections
     getFunctionsInQuery(text) {
-
-        const regex = /(?<=\.(?=[A-z]+\())([^(]+)\((.+?)\)(?!\))/g;
-        let m;
+        // Each `.name(...)` call, read with balanced parentheses (and quotes),
+        // so `x.k.like(?) || x.k.like(?))` gives each call its own `?` and a
+        // long first call (many values, a subquery token) cannot hide the next.
         const items = [];
-        
-        while ((m = regex.exec(text)) !== null) {
-            // This is necessary to avoid infinite loops with zero-width matches
-            if (m.index === regex.lastIndex) {
-                regex.lastIndex++;
+        const re = /\.([A-Za-z]+)\(/g;
+        let m;
+        while ((m = re.exec(text)) !== null) {
+            const fName = m[1];
+            const open = m.index + m[0].length - 1;
+            let depth = 0, quote = null, close = -1;
+            for (let i = open; i < text.length; i++) {
+                const ch = text[i];
+                if (quote) {
+                    if (ch === '\\') { i++; continue; }
+                    if (ch === quote) quote = null;
+                    continue;
+                }
+                if (ch === "'" || ch === '"') { quote = ch; continue; }
+                if (ch === '(') depth++;
+                else if (ch === ')') { depth--; if (depth === 0) { close = i; break; } }
             }
-            
-            const [, fName, query] = m;
-            items.push(
-                {name: fName, query: query, inside : query, parentFeild : this.getParentField(text, m[0]), input: m.input}
-            );
-
-           text = text.replace(`${fName}(${query})`, `func`);
-           // The text just got shorter: carry on right after the `func` that
-           // replaced this call, or a long first call (many values, a
-           // subquery) makes the scan jump past the next one.
-           regex.lastIndex = m.index + 'func'.length;
-
+            if (close < 0) break;
+            const query = text.slice(open + 1, close);
+            items.push({ name: fName, query: query, inside: query, parentFeild: this.getParentField(text, `${fName}(${query})`), input: text });
+            // keep the dot: `x.k.func`
+            text = text.slice(0, m.index + 1) + 'func' + text.slice(close + 1);
+            re.lastIndex = m.index + 1 + 'func'.length;
         }
-
-        //items.push({name: "NOFUNCTIONS", query: str})
-        
         return {
             functions: items,
             query : text
@@ -409,10 +411,20 @@ class queryScript{
                         var expre = this.findExpression(part.parentFeild, cachedExpr.query.expressions)
                         // `!r.status.any($$)` is NOT IN (the parser marks the
                         // negated bare field with negate before .any() is applied).
+                        if (String(part.query).trim() === '__mrempty__') {
+                            // .any([]) matches no row; !x.any([]) matches every row.
+                            const all = expre.negate === true;
+                            delete expre.negate;
+                            expre.func = 'arith';
+                            expre.arith = { op: '==', left: [{ number: '1' }], right: [{ number: all ? '1' : '0' }] };
+                            expre.arg = undefined;
+                            expre.isFunction = true;
+                        } else {
                         expre.func = expre.negate === true ? "NOT IN" : "IN";
                         delete expre.negate;
                         expre.arg = `(${part.query})`;
                         expre.isFunction = true;
+                        }
                     }
 
                     if(part.name === "like" || part.name === "ilike"){

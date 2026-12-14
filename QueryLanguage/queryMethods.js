@@ -1169,6 +1169,15 @@ class queryMethods{
                         throw new Error(msg);
                     }
 
+                    // .any([]): no values. Mark the call; the parser makes it match
+                    // no row (or, negated, every row). Elsewhere an empty list is an error.
+                    if (itemArray.length === 0) {
+                        const at = str.includes('$$') ? str.indexOf('$$') : str.search(/\$(?!\d)/);
+                        if (at >= 0 && /\.any\(\s*$/.test(str.slice(0, at))) {
+                            str = str.slice(0, at) + '__mrempty__' + str.slice(at + (str.startsWith('$$', at) ? 2 : 1));
+                            continue;
+                        }
+                    }
                     // Add array parameters and get comma-separated placeholders
                     const placeholders = this.__queryObject.parameters.addParams(itemArray, dbType);
                     // Replace ONLY FIRST $$ occurrence (not all with /g flag)

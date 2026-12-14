@@ -1,5 +1,28 @@
 # MasterRecord Changelog
 
+## v1.38.0 — index columns; dropColumn under an index; like/any in grouped ORs; any([])
+
+**New: `ctx.database.listIndexes()` returns each index's columns.**
+- **The shape:** `[{ name, table, unique, columns }]`, with the columns in index order, on SQLite, MySQL and PostgreSQL.
+
+**Fix: `dropColumn` on SQLite drops a column that a hand-made index covers.**
+- **Before:** SQLite refused with "error in index … after drop column".
+- **Now:** the indexes that cover the column are dropped first, as PostgreSQL does on its own.
+
+**Fix: function calls in a condition are read by matching parentheses.**
+- **`.like()` lost its value:** in `x.status == $$ && (x.k.like($$) || x.k.like($$))`, the first call took the group's closing
+  parenthesis as part of its argument. It produced `LIKE '?)'` and failed with "Too many parameter values".
+- **`.any()` failed in a grouped OR:** `x.a.any($$) && (x.b.any($$) || x.c.any($$))` failed with "Cannot read properties of
+  undefined (reading 'negate')".
+- **Checked against the Bookbag apps:** 1.37 and 1.38 read all 1,816 string conditions identically.
+
+**Fix: `.any([])` matches no row, and `!x.any([])` matches every row.**
+- **Before:** it threw "Cannot create IN clause with empty array", so every caller had to guard it.
+- **Still an error:** an empty list anywhere except `.any()`.
+
+**Tests:** new `test/integration/index-like-empty.test.js`. Each case fails on 1.37.0. The full suite passes on SQLite,
+PostgreSQL 16 and MySQL 8.4: 694 of 694, none skipped.
+
 ## v1.37.0 — arithmetic in conditions; three silent query bugs fixed
 
 **New: arithmetic in a condition.** `where('b => b.used + b.held + $$ <= b.limit_tokens', n)`.

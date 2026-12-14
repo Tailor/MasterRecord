@@ -84,7 +84,7 @@ context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 | `.forUpdate({ noKey: true })` | — | PostgreSQL `FOR NO KEY UPDATE` (1.35.0) |
 | `.where('r => r.used < r.limit')` | `Where(r => r.Used < r.Limit)` | Compare two columns of the same row (1.36.0) |
 | `.where('r => r.used + r.held + $$ <= r.limit', n)` | `Where(r => r.Used + r.Held + n <= r.Limit)` | Arithmetic (`+ - *`) over the row's columns, `$$` and numbers; `$$ > r.x` too (1.37.0) |
-| `ctx.database.listTables()` / `tableExists(t)` / `getColumns(t)` / `listIndexes(t?)` | `DatabaseModel` (scaffolding) | Schema inspection on every engine (1.36.0) |
+| `ctx.database.listTables()` / `tableExists(t)` / `getColumns(t)` / `listIndexes(t?)` | `DatabaseModel` (scaffolding) | Schema inspection on every engine (1.36.0); `listIndexes` gives `columns` in order (1.38.0) |
 | `ctx.database.findNarrowFloatColumns()` / `widenFloatColumns()` | — | Find and repair 4-byte float columns made before 1.36 (1.36.0) |
 | `ctx.database.advisoryLock(name)` | — | Named lock until the transaction ends: PostgreSQL xact lock, MySQL GET_LOCK, no-op on SQLite (1.36.0) |
 | `.toObjectList([options])` | projection | Plain-object results (not tracked) |

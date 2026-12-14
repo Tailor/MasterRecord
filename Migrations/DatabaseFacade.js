@@ -242,14 +242,33 @@ class DatabaseFacade {
         const db = this.__dbType();
         let rows;
         if (db === 'postgres') {
-            rows = await this.__rows("SELECT i.indexname AS name, i.tablename AS tbl, (i.indexdef LIKE 'CREATE UNIQUE%') AS uniq FROM pg_indexes i WHERE i.schemaname = ANY(current_schemas(false)) AND i.indexname NOT IN (SELECT conname FROM pg_constraint WHERE contype = 'p')");
+            rows = await this.__rows(
+                "SELECT ic.relname AS name, t.relname AS tbl, ix.indisunique AS uniq, "
+                + "array_to_string(ARRAY(SELECT a.attname FROM unnest(ix.indkey) WITH ORDINALITY k(attnum, ord) "
+                + "JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum ORDER BY k.ord), ',') AS cols "
+                + "FROM pg_index ix JOIN pg_class ic ON ic.oid = ix.indexrelid JOIN pg_class t ON t.oid = ix.indrelid "
+                + "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                + "WHERE n.nspname = ANY(current_schemas(false)) AND NOT ix.indisprimary");
         } else if (db === 'mysql') {
-            rows = await this.__rows("SELECT DISTINCT index_name AS name, table_name AS tbl, (non_unique = 0) AS uniq FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name <> 'PRIMARY'");
+            rows = await this.__rows(
+                "SELECT index_name AS name, table_name AS tbl, MIN(non_unique) = 0 AS uniq, "
+                + "GROUP_CONCAT(column_name ORDER BY seq_in_index SEPARATOR ',') AS cols "
+                + "FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name <> 'PRIMARY' "
+                + "GROUP BY index_name, table_name");
         } else {
             rows = await this.__rows("SELECT name, tbl_name AS tbl, sql FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_autoindex_%'");
-            rows = rows.map(r => ({ ...r, uniq: /^\s*CREATE\s+UNIQUE/i.test(String(r.sql || '')) }));
+            for (const r of rows) {
+                r.uniq = /^\s*CREATE\s+UNIQUE/i.test(String(r.sql || ''));
+                const cols = await this.__rows('SELECT name FROM pragma_index_info(?) ORDER BY seqno', [String(r.name)]);
+                r.cols = cols.map(c => c.name).filter(n => n != null).join(',');
+            }
         }
-        const out = rows.map(r => ({ name: String(r.name ?? r.NAME), table: String(r.tbl ?? r.TBL), unique: r.uniq === true || r.uniq === 1 || r.uniq === '1' || r.uniq === 't' }));
+        const out = rows.map(r => ({
+            name: String(r.name ?? r.NAME),
+            table: String(r.tbl ?? r.TBL),
+            unique: r.uniq === true || r.uniq === 1 || r.uniq === '1' || r.uniq === 't',
+            columns: String(r.cols ?? r.COLS ?? '').split(',').filter(Boolean),
+        }));
         return (table ? out.filter(i => i.table === String(table)) : out).sort((a, b) => (a.table + a.name).localeCompare(b.table + b.name));
     }
 
