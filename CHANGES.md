@@ -1,5 +1,41 @@
 # MasterRecord Changelog
 
+## v1.37.0 — arithmetic in conditions; three silent query bugs fixed
+
+**New: arithmetic in a condition.** `where('b => b.used + b.held + $$ <= b.limit_tokens', n)`.
+- **What a side can be:** terms joined by `+ - *`. A term is a column of the query's own entity, `$$`, or a number.
+- **A value on the left works too:** `'b => $$ > b.used'`.
+- **Where it works:** `where`, `and`, `||` groups, `count()` and `executeUpdate()`. That makes a reservation such as
+  "add n only while it fits" one conditional UPDATE.
+- **Negation:** `!(…)` is `NOT (…)`.
+- **What is refused:** division (integer division differs between SQLite, MySQL and PostgreSQL), parentheses inside a side,
+  and other tables.
+- **NULL:** as in SQL, a NULL term makes the comparison false.
+
+**Fix: a condition masterrecord cannot read now throws.**
+- **Before:** the condition pattern was not anchored, so `b.a + b.b + ? <= b.c` was read as `b.a IS NOT NULL`. That
+  silently dropped a filter, and a dropped filter can return rows that should be excluded.
+- **Now:** it throws "cannot read the condition", as does a computed column such as `r[field] == 1`.
+- **Checked against the Bookbag apps:** all 1,751 string conditions were run through the new reader. None of them throws,
+  apart from fixtures in a scanner whose job is to catch `r[field]`.
+
+**Fix: two `.any()` in one `||` group.**
+- **The bug:** `t.a.any($$) || t.b.any($$)` failed with "Unsupported SQL operator: 'any'" when the first list held more than
+  about 10 values, or when either side was a subquery. After replacing a call, the function scan carried on from the old
+  position and jumped past the next call.
+
+**Fix: a lone `(a && b)` group** in `where`/`and` is now two AND conditions. It used to be refused as "nests groups too
+deeply".
+
+**Fix: an id set by hand before `add()` is kept on PostgreSQL.**
+- **The bug:** PostgreSQL dropped any auto-increment column from the INSERT. A row given id 41 got the next sequence value
+  instead. SQLite and MySQL already kept it.
+- **The sequence:** after such an insert, PostgreSQL's sequence (serial or identity) is moved past the highest id, so the next
+  row without an id does not collide.
+
+**Tests:** new `test/integration/arith-ids.test.js`. The full suite passes on SQLite, PostgreSQL 16 and MySQL 8.4: 679 of 679,
+none skipped.
+
 ## v1.36.0 — column comparisons, schema inspection, advisory locks, floats as doubles
 
 **New: compare two columns of the same row.** For example `where('r => r.assigned_count < r.reviewers_needed')`. It works in

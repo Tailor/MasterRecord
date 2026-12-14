@@ -1,6 +1,7 @@
 // Version 0.1.0 - Complete PostgreSQL implementation with pg 8.16.3
 import { setClause } from './QueryLanguage/setterOps.js';
 import { isLikeFunc, likeSql } from './QueryLanguage/likeSql.js';
+import { arithSql } from './QueryLanguage/arithSql.js';
 import { aggregateSql } from './QueryLanguage/aggregateSql.js';
 import tools from './Tools.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
@@ -227,10 +228,24 @@ class postgresEngine {
         const query = `INSERT INTO ${this._q(sqlObject.tableName)} (${sqlObject.columns}) VALUES (${sqlObject.placeholders}) RETURNING ${this._q(primaryKey)}`;
 
         const result = await this._runWithParams(query, sqlObject.params);
+        if (sqlObject.explicitAutoKey) await this._advanceSequence(sqlObject.tableName, sqlObject.explicitAutoKey);
 
         return {
             id: result.rows[0] ? result.rows[0][primaryKey] : undefined
         };
+    }
+
+    /**
+     * After rows were written with ids set by hand, move the column's
+     * sequence (serial or identity) past the highest id, so the next row
+     * without an id does not collide. SQLite and MySQL do this themselves.
+     */
+    async _advanceSequence(tableName, column) {
+        await this._runWithParams(
+            `SELECT setval(seq, GREATEST((SELECT COALESCE(MAX(${this._q(column)}), 0) FROM ${this._q(tableName)}), 1), (SELECT COUNT(*) > 0 FROM ${this._q(tableName)})) `
+            + `FROM (SELECT pg_get_serial_sequence($1, $2) AS seq) s WHERE seq IS NOT NULL`,
+            [this._q(tableName), column]
+        );
     }
 
     /**
@@ -295,6 +310,7 @@ class postgresEngine {
                 const row = result.rows[i];
                 results[group[i].index] = { id: row ? row[primaryKey] : undefined };
             }
+            if (first.explicitAutoKey) await this._advanceSequence(first.tableName, first.explicitAutoKey);
         }
 
         return results;
@@ -693,6 +709,11 @@ class postgresEngine {
                 tools.assertSafeOperator(func);
                 return `${entityRef}.${$that._q(field)} ${func} ${arg}`;
             }
+            if(expr.func === 'arith' && expr.arith){
+                // b.used + b.held + $$ <= b.limit: arithmetic over this row's columns.
+                const sql = arithSql(expr.arith, (c) => `${entityRef}.${$that._q(c)}`);
+                return expr.arith.negate ? `NOT (${sql})` : sql;
+            }
             if(expr.argColumn){
                 // r.used < r.limit: compare two columns of the same row.
                 if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(expr.argColumn)) throw new Error(`masterrecord: '${expr.argColumn}' is not a column name.`);
@@ -997,6 +1018,7 @@ class postgresEngine {
         const $that = this;
         const columnNames = [];
         const params = [];
+        let explicitAutoKey = null;
 
         for (const column in modelEntity) {
             if (column.indexOf("__") === -1) {
@@ -1043,8 +1065,10 @@ class postgresEngine {
                     // Convert to database-specific format
                     fieldColumn = $that._convertValueForDatabase(fieldColumn, modelEntity[column].type);
 
-                    // Skip auto-increment primary keys
-                    if (modelEntity[column].auto !== true) {
+                    // An auto-increment key the caller set by hand is written
+                    // (as on SQLite and MySQL); an unset one was skipped above.
+                    {
+                        if (modelEntity[column].auto === true) explicitAutoKey = column;
                         // For belongsTo relationships, the actual SQL column is
                         // the foreignKey (e.g. `user_id`), not the relationship
                         // property name (`User`). MySQL handles this; Postgres
@@ -1072,7 +1096,8 @@ class postgresEngine {
             tableName: modelEntity.__name,
             columns: columnNames.join(', '),
             placeholders: placeholders,
-            params: params
+            params: params,
+            explicitAutoKey
         };
     }
 

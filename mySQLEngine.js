@@ -1,6 +1,7 @@
 // Version 1.0.0 - Complete MySQL implementation with mysql2/promise
 import { setClause } from './QueryLanguage/setterOps.js';
 import { isLikeFunc, likeSql } from './QueryLanguage/likeSql.js';
+import { arithSql } from './QueryLanguage/arithSql.js';
 import { aggregateSql } from './QueryLanguage/aggregateSql.js';
 import tools from './Tools.js';
 import crypto from 'node:crypto';
@@ -711,6 +712,11 @@ class MySQLEngine {
                 if (func === "!=") func = "is not";
                 tools.assertSafeOperator(func);
                 return `${ent}.${$that._qi(field)} ${func} ${arg}`;
+            }
+            if(expr.func === 'arith' && expr.arith){
+                // b.used + b.held + $$ <= b.limit: arithmetic over this row's columns.
+                const sql = arithSql(expr.arith, (c) => `${ent}.${$that._qi(c)}`);
+                return expr.arith.negate ? `NOT (${sql})` : sql;
             }
             if(expr.argColumn){
                 // r.used < r.limit: compare two columns of the same row.
