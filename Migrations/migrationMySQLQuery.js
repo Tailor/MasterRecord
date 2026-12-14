@@ -98,7 +98,8 @@ class migrationMySQLQuery {
             case "longtext":
                 return "LONGTEXT"
             case "float":
-                return "FLOAT(24)"
+                // JavaScript numbers are doubles; FLOAT(24) kept only 24 bits.
+                return "DOUBLE"
             case "decimal":
                 return "DECIMAL"
             case "datetime":

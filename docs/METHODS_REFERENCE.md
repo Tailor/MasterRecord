@@ -82,6 +82,10 @@ context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 | `.where('n => n.title.ilike($$)', `%${escapeLike(q)}%`)` | `EF.Functions.ILike` | Case-insensitive LIKE on every engine; `!x.like($$)` / `!x.ilike($$)` = NOT LIKE; backslash escapes everywhere (1.35.0) |
 | `aggregate({ tokens: ['sum', 'r => r.value', { when: { metric: 'tokens' } }] })` | `g.Sum(x => x.Metric == "tokens" ? x.Value : 0)` | Conditional aggregate: `SUM(CASE WHEN … THEN col END)`; `when` takes values, lists or null (1.35.0) |
 | `.forUpdate({ noKey: true })` | — | PostgreSQL `FOR NO KEY UPDATE` (1.35.0) |
+| `.where('r => r.used < r.limit')` | `Where(r => r.Used < r.Limit)` | Compare two columns of the same row (1.36.0) |
+| `ctx.database.listTables()` / `tableExists(t)` / `getColumns(t)` / `listIndexes(t?)` | `DatabaseModel` (scaffolding) | Schema inspection on every engine (1.36.0) |
+| `ctx.database.findNarrowFloatColumns()` / `widenFloatColumns()` | — | Find and repair 4-byte float columns made before 1.36 (1.36.0) |
+| `ctx.database.advisoryLock(name)` | — | Named lock until the transaction ends: PostgreSQL xact lock, MySQL GET_LOCK, no-op on SQLite (1.36.0) |
 | `.toObjectList([options])` | projection | Plain-object results (not tracked) |
 | `.pluck(field)` | — | One column, as a SQL projection |
 | `.asNoTracking()` / `.asTracking()` | `AsNoTracking/AsTracking` | Per-query tracking control |

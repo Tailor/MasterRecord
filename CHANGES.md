@@ -1,5 +1,43 @@
 # MasterRecord Changelog
 
+## v1.36.0 — column comparisons, schema inspection, advisory locks, floats as doubles
+
+**New: compare two columns of the same row.** For example `where('r => r.assigned_count < r.reviewers_needed')`. It works in
+`where`, `and`, `||` groups, `count()` and `executeUpdate()`, so a claim such as "take a slot while one is free" is one
+conditional UPDATE again.
+
+**New: schema inspection on `ctx.database`.**
+- `listTables()` and `tableExists(table)`.
+- `getColumns(table)` returns `[{ name, type, nullable }]`.
+- `listIndexes(table?)` returns `[{ name, table, unique }]`, without primary keys.
+- All of them work the same on SQLite, MySQL and PostgreSQL.
+
+**Fix: `float` columns are doubles.**
+- **The bug:** PostgreSQL created them as `REAL` and MySQL as `FLOAT(24)`, both 4-byte types that keep about 7 digits, while
+  JavaScript numbers are doubles.
+- **Now:** new `float` columns are `DOUBLE PRECISION` on PostgreSQL and `DOUBLE` on MySQL. SQLite's REAL was already a double.
+- **Repairing older databases:** `ctx.database.findNarrowFloatColumns()` lists the model's float columns that are still
+  4-byte, and `ctx.database.widenFloatColumns()` widens them in place, one ALTER TABLE per table. On PostgreSQL it
+  converts through text, so 0.1 stays 0.1. It is idempotent.
+
+**New: `ctx.database.advisoryLock(name)`.** A named lock held until the transaction ends, for critical sections with no
+row to lock yet.
+- PostgreSQL: `pg_advisory_xact_lock`.
+- MySQL: `GET_LOCK` on the transaction's connection, released at commit or rollback.
+- SQLite: needs none, so it resolves at once.
+
+**Fix: a failed MySQL connect leaked its pool.** When the first connection failed (unknown database, refused, bad
+credentials), `MySQLAsyncClient.connect()` left the pool it had created open. Each failed connect or retry kept sockets
+and timers alive, and a process could not exit. The pool is now ended before the error is thrown.
+
+**Tests:**
+- New `test/integration/schema-facade.test.js`, and a column-comparison case in `query-parity.test.js`.
+- The integration test files now close their pools when they finish.
+- **The full suite now runs on all three engines, including MySQL 8.4:** 664 tests, 664 pass, 0 skipped, on SQLite,
+  PostgreSQL 16 and MySQL 8.4.13. This first MySQL run also found two problems, both fixed here:
+  - the pool leak above;
+  - MySQL float widening, which lost 0.1's exact value until it was routed through text.
+
 ## v1.35.1 — a || (b && c); x == null || !x.any($$)
 
 1.35.0 was never published to npm, so 1.35.1 is the first release with the 1.35.0 features below.

@@ -184,6 +184,152 @@ class DatabaseFacade {
         });
     }
 
+    // ---- Schema inspection (EF: IRelationalDatabaseCreator / DatabaseModel) ----
+
+    __dbType() {
+        const c = this.context;
+        return c.isPostgres ? 'postgres' : c.isMySQL ? 'mysql' : c.isSQLite ? 'sqlite' : 'unknown';
+    }
+
+    async __rows(sql, params = []) {
+        const engine = this.context._SQLEngine;
+        if (typeof engine.selectRows === 'function') return engine.selectRows(sql, params);
+        throw new Error('masterrecord: this engine cannot run schema reads.');
+    }
+
+    /** The tables of the current schema, sorted: ['Card', 'Order', ...]. */
+    async listTables() {
+        await this._ready();
+        const db = this.__dbType();
+        let rows;
+        if (db === 'postgres') rows = await this.__rows("SELECT table_name AS name FROM information_schema.tables WHERE table_schema = ANY(current_schemas(false)) AND table_type = 'BASE TABLE'");
+        else if (db === 'mysql') rows = await this.__rows("SELECT table_name AS name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'");
+        else rows = await this.__rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'");
+        return rows.map(r => String(r.name ?? r.NAME)).sort();
+    }
+
+    /** Does this table exist? */
+    async tableExists(table) {
+        await this._ready();
+        return this.context._SQLEngine.tableExists(String(table));
+    }
+
+    /**
+     * The columns of a table, in order: [{ name, type, nullable }], where type is
+     * the database's own type in lower case ('integer', 'double precision', 'real',
+     * 'text', 'character varying', ...). [] when the table does not exist.
+     */
+    async getColumns(table) {
+        await this._ready();
+        const t = String(table);
+        const db = this.__dbType();
+        if (db === 'postgres') {
+            const rows = await this.__rows('SELECT column_name AS name, data_type AS type, is_nullable AS nullable FROM information_schema.columns WHERE table_schema = ANY(current_schemas(false)) AND table_name = $1 ORDER BY ordinal_position', [t]);
+            return rows.map(r => ({ name: r.name, type: String(r.type).toLowerCase(), nullable: r.nullable === 'YES' }));
+        }
+        if (db === 'mysql') {
+            const rows = await this.__rows('SELECT column_name AS name, data_type AS type, is_nullable AS nullable FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? ORDER BY ordinal_position', [t]);
+            return rows.map(r => ({ name: r.name ?? r.NAME, type: String(r.type ?? r.TYPE).toLowerCase(), nullable: (r.nullable ?? r.NULLABLE) === 'YES' }));
+        }
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(t)) return [];
+        const rows = await this.__rows(`PRAGMA table_info("${t}")`);
+        return rows.map(r => ({ name: r.name, type: String(r.type || '').toLowerCase(), nullable: !r.notnull }));
+    }
+
+    /** The indexes of the current schema (or of one table): [{ name, table, unique }], primary keys left out. */
+    async listIndexes(table = null) {
+        await this._ready();
+        const db = this.__dbType();
+        let rows;
+        if (db === 'postgres') {
+            rows = await this.__rows("SELECT i.indexname AS name, i.tablename AS tbl, (i.indexdef LIKE 'CREATE UNIQUE%') AS uniq FROM pg_indexes i WHERE i.schemaname = ANY(current_schemas(false)) AND i.indexname NOT IN (SELECT conname FROM pg_constraint WHERE contype = 'p')");
+        } else if (db === 'mysql') {
+            rows = await this.__rows("SELECT DISTINCT index_name AS name, table_name AS tbl, (non_unique = 0) AS uniq FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name <> 'PRIMARY'");
+        } else {
+            rows = await this.__rows("SELECT name, tbl_name AS tbl, sql FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_autoindex_%'");
+            rows = rows.map(r => ({ ...r, uniq: /^\s*CREATE\s+UNIQUE/i.test(String(r.sql || '')) }));
+        }
+        const out = rows.map(r => ({ name: String(r.name ?? r.NAME), table: String(r.tbl ?? r.TBL), unique: r.uniq === true || r.uniq === 1 || r.uniq === '1' || r.uniq === 't' }));
+        return (table ? out.filter(i => i.table === String(table)) : out).sort((a, b) => (a.table + a.name).localeCompare(b.table + b.name));
+    }
+
+    /**
+     * Float columns of this context's model that the database still holds in a
+     * 4-byte type: PostgreSQL REAL or MySQL FLOAT (masterrecord before 1.36
+     * created them that way). [] on SQLite, whose REAL is already a double.
+     * @returns {Promise<{ table: string, column: string }[]>}
+     */
+    async findNarrowFloatColumns() {
+        await this._ready();
+        const db = this.__dbType();
+        if (db !== 'postgres' && db !== 'mysql') return [];
+        const narrow = db === 'postgres' ? new Set(['real']) : new Set(['float']);
+        const out = [];
+        for (const entity of this.context.__entities || []) {
+            const floats = Object.keys(entity).filter(k => !k.startsWith('_') && entity[k] && entity[k].type === 'float' && !entity[k].isNavigational);
+            if (!floats.length) continue;
+            const live = new Map((await this.getColumns(entity.__name)).map(c => [c.name, c.type]));
+            for (const k of floats) {
+                const column = entity[k].name || k;
+                if (narrow.has(live.get(column))) out.push({ table: entity.__name, column });
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Widen every column findNarrowFloatColumns() reports to a double
+     * (PostgreSQL DOUBLE PRECISION, MySQL DOUBLE): one ALTER TABLE per table,
+     * values kept exactly as stored. Idempotent; a no-op on SQLite.
+     * @returns {Promise<{ table: string, column: string }[]>} the columns it changed
+     */
+    async widenFloatColumns() {
+        const narrow = await this.findNarrowFloatColumns();
+        const byTable = new Map();
+        for (const c of narrow) byTable.set(c.table, [...(byTable.get(c.table) || []), c.column]);
+        const db = this.__dbType();
+        const engine = this.context._SQLEngine;
+        for (const [table, columns] of byTable) {
+            if (db === 'postgres') {
+                const q = (n) => `"${String(n).replace(/"/g, '""')}"`;
+                // via text, so 0.1 stored as REAL stays 0.1 rather than 0.100000001490116
+                await engine._runWithParams(`ALTER TABLE ${q(table)} ${columns.map(c => `ALTER COLUMN ${q(c)} TYPE DOUBLE PRECISION USING ${q(c)}::text::double precision`).join(', ')}`, [], { migration: true });
+            } else {
+                const q = (n) => `\`${String(n).replace(/`/g, '``')}\``;
+                const live = new Map((await this.getColumns(table)).map(c => [c.name, c.nullable]));
+                const nul = (c) => (live.get(c) ? ' NULL' : ' NOT NULL');
+                // Through text, as on PostgreSQL: FLOAT -> DOUBLE directly turns 0.1 into
+                // 0.10000000149011612; FLOAT -> VARCHAR writes '0.1', and VARCHAR -> DOUBLE reads it back exactly.
+                await engine._runWithParams(`ALTER TABLE ${q(table)} ${columns.map(c => `MODIFY ${q(c)} VARCHAR(64)${nul(c)}`).join(', ')}`, [], { migration: true });
+                await engine._runWithParams(`ALTER TABLE ${q(table)} ${columns.map(c => `MODIFY ${q(c)} DOUBLE${nul(c)}`).join(', ')}`, [], { migration: true });
+            }
+        }
+        return narrow;
+    }
+
+    /**
+     * Hold a named lock until the current transaction ends, so two requests
+     * cannot run the same critical section at once, even when there is no row
+     * to lock yet (PostgreSQL pg_advisory_xact_lock). Call it inside
+     * ctx.transaction(...). SQLite needs none: a write transaction already holds
+     * the whole database, so it resolves at once. MySQL: GET_LOCK on the
+     * transaction's connection, released when the transaction ends.
+     */
+    async advisoryLock(name) {
+        await this._ready();
+        const key = String(name ?? '');
+        if (!key) throw new TypeError('masterrecord: advisoryLock(name) needs a name.');
+        const db = this.__dbType();
+        if (db === 'sqlite') return;
+        const engine = this.context._SQLEngine;
+        if (db === 'mysql') return engine.advisoryLock(key);
+        if (db !== 'postgres') throw new Error('masterrecord: advisoryLock() is supported on PostgreSQL, MySQL and SQLite.');
+        if (!(typeof engine.inTransaction === 'function' ? engine.inTransaction() : engine._txnClient)) {
+            throw new Error('masterrecord: advisoryLock() holds the lock until the transaction ends; call it inside ctx.transaction(...).');
+        }
+        await engine._runWithParams('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [key]);
+    }
+
     /** Migration ids recorded as applied, oldest first (EF: GetAppliedMigrations). */
     async getAppliedMigrations() {
         await this._ready();

@@ -11,7 +11,7 @@
  * into `(b` and `c)`.
  */
 
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -19,6 +19,9 @@ import path from 'node:path';
 import { mysqlTarget, postgresTarget } from './engineTargets.js';
 
 const { default: context } = await import('../../context.js');
+
+// Close every pool the contexts opened, or the MySQL/PostgreSQL pools keep the process alive.
+after(() => context.closeAll());
 
 class Item {
     id(db) { db.integer().primary().auto(); }
@@ -115,6 +118,19 @@ for (const eng of ENGINES) {
         const sub = c.Item.where('r => r.project_id == $$', 2).select('r => r.team');
         assert.deepEqual(values(await c.Item.where('r => r.team == null || !r.team.any($$)', sub).toList()), [1, 2, 4, 16]);
         assert.deepEqual(values(await c.Item.where('r => r.team == null || r.team.any($$)', ['green']).toList()), [2, 16]);
+    });
+
+    test(`[${eng.name}] r.a > r.b compares two columns of the same row`, { skip }, async () => {
+        const c = await ready();
+        // value vs project_id: (1,1) (2,1) (4,1) (8,2) (16,1)
+        assert.deepEqual(values(await c.Item.where('r => r.value > r.project_id').toList()), [2, 4, 8, 16]);
+        assert.deepEqual(values(await c.Item.where('r => r.value == r.project_id').toList()), [1]);
+        assert.equal(await c.Item.where('r => r.metric == $$', 'a').and('r => r.value <= r.project_id || r.value > $$', 4).count(), 2);
+        // a conditional update that only touches rows still under their limit, in one statement
+        const n = await c.Item.where('r => r.metric == $$ && r.value < r.project_id', 'a').executeUpdate({ team: 'claimed' });
+        assert.equal(n, 0);
+        const m = await c.Item.where('r => r.metric == $$ && r.project_id <= r.value', 'a').executeUpdate({ team: { ifNull: 'x' } });
+        assert.equal(m, 2);
     });
 
     test(`[${eng.name}] a group nested two levels deep is refused with a clear error`, { skip }, async () => {

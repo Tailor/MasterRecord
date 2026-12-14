@@ -6,7 +6,7 @@
  * from a second connection runs on PostgreSQL only.
  */
 
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -14,6 +14,9 @@ import path from 'node:path';
 import { mysqlTarget, postgresTarget } from './engineTargets.js';
 
 const { default: context } = await import('../../context.js');
+
+// Close every pool the contexts opened, or the MySQL/PostgreSQL pools keep the process alive.
+after(() => context.closeAll());
 
 class LkJob {
     id(db) { db.integer().primary().auto(); }

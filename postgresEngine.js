@@ -693,6 +693,12 @@ class postgresEngine {
                 tools.assertSafeOperator(func);
                 return `${entityRef}.${$that._q(field)} ${func} ${arg}`;
             }
+            if(expr.argColumn){
+                // r.used < r.limit: compare two columns of the same row.
+                if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(expr.argColumn)) throw new Error(`masterrecord: '${expr.argColumn}' is not a column name.`);
+                tools.assertSafeOperator(func);
+                return `${entityRef}.${$that._q(field)} ${func} ${entityRef}.${$that._q(expr.argColumn)}`;
+            }
             if(isLikeFunc(func)){
                 return likeSql(`${entityRef}.${$that._q(field)}`, func, arg, 'postgres');
             }

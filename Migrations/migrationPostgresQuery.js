@@ -99,7 +99,8 @@ class migrationPostgresQuery {
                 // sizing has no analogue here; collapse to TEXT for portability.
                 return "TEXT"
             case "float":
-                return "REAL"  // PostgreSQL uses REAL for single-precision
+                // JavaScript numbers are doubles; REAL kept only 24 bits (about 7 digits).
+                return "DOUBLE PRECISION"
             case "decimal":
                 return "DECIMAL"
             case "datetime":
@@ -555,7 +556,7 @@ export default migrationPostgresQuery;
  *   text:        TEXT,
  *   integer:     INTEGER,
  *   bigint:      BIGINT,
- *   float:       REAL,
+ *   float:       DOUBLE PRECISION,
  *   decimal:     DECIMAL,
  *   datetime:    TIMESTAMP,
  *   timestamp:   TIMESTAMP,

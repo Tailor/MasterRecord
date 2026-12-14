@@ -32,6 +32,14 @@ class MySQLAsyncClient {
             connection.release();
         } catch (error) {
             console.error('[MySQL] Connection failed:', error.message);
+            // A pool whose first connection failed (wrong database, refused,
+            // bad credentials) still holds sockets and timers: end it, or every
+            // failed connect or retry leaks one and keeps the process alive.
+            if (this.pool) {
+                const pool = this.pool;
+                this.pool = null;
+                try { await pool.end(); } catch (_) { /* already unusable */ }
+            }
             throw error;
         }
     }
