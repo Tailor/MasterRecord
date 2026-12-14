@@ -1,5 +1,7 @@
 // Version 0.1.0 - Complete PostgreSQL implementation with pg 8.16.3
 import { setClause } from './QueryLanguage/setterOps.js';
+import { isLikeFunc, likeSql } from './QueryLanguage/likeSql.js';
+import { aggregateSql } from './QueryLanguage/aggregateSql.js';
 import tools from './Tools.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
 import { logCommand } from './logging.js';
@@ -163,16 +165,19 @@ class postgresEngine {
         const q = queryObject.script;
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
         const qi = (n) => this._q(n);
+        // WHERE is numbered $1..$k first; aggregate and HAVING values continue from $k+1.
+        const params = q.parameters ? [...q.parameters.getParams()] : [];
+        const place = (v) => { params.push(v); return `$${params.length}`; };
+        const col = (c) => `${alias}.${qi(c)}`;
         const sel = [
             ...groups.map(g => `${alias}.${qi(g.column)} AS ${qi(g.column)}`),
             // COUNT is bigint on Postgres; cast it to int so the driver returns a number
             // (EF/Npgsql does the same). SUM/AVG must NOT be cast — they can be fractional.
-            ...aggs.map(a => `${a.fn}(${a.distinct ? 'DISTINCT ' : ''}${a.column ? `${alias}.${qi(a.column)}` : '*'})${a.fn === 'COUNT' ? '::int' : ''} AS ${qi(a.alias)}`),
+            ...aggs.map(a => `${aggregateSql(a, col, place)}${a.fn === 'COUNT' ? '::int' : ''} AS ${qi(a.alias)}`),
         ].join(', ');
-        const params = q.parameters ? [...q.parameters.getParams()] : [];
         let sql = `SELECT ${sel} ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)} GROUP BY ${groups.map(g => `${alias}.${qi(g.column)}`).join(', ')}`;
         if (having && having.length) {
-            sql += ' HAVING ' + having.map(h => { params.push(h.value); return `${h.agg.fn}(${h.agg.distinct ? 'DISTINCT ' : ''}${h.agg.column ? `${alias}.${qi(h.agg.column)}` : '*'}) ${h.op} $${params.length}`; }).join(' AND ');
+            sql += ' HAVING ' + having.map(h => { const e = aggregateSql(h.agg, col, place); return `${e} ${h.op} ${place(h.value)}`; }).join(' AND ');
         }
         sql += (orderBy && orderBy.length) ? ` ORDER BY ${orderBy.map(o => `${qi(o.name)}${o.desc ? ' DESC' : ' ASC'}`).join(', ')}` : ` ORDER BY ${groups.map(g => qi(g.column)).join(', ')}`;
         sql += ` ${this.buildLimit(q)} ${this.buildSkip(q)}`;
@@ -688,6 +693,9 @@ class postgresEngine {
                 tools.assertSafeOperator(func);
                 return `${entityRef}.${$that._q(field)} ${func} ${arg}`;
             }
+            if(isLikeFunc(func)){
+                return likeSql(`${entityRef}.${$that._q(field)}`, func, arg, 'postgres');
+            }
             if (func === "IN" || func === "NOT IN") {
                 return `${entityRef}.${$that._q(field)} ${func} ${$that._withSubqueries(arg, query)}`;
             }
@@ -725,7 +733,7 @@ class postgresEngine {
     buildLock(query, entity) {
         if (!query.lock) return '';
         const alias = this.getEntity(entity.__name, query.entityMap) || entity.__name;
-        return ` FOR UPDATE OF ${alias}${query.lock.skipLocked ? ' SKIP LOCKED' : query.lock.noWait ? ' NOWAIT' : ''}`;
+        return ` FOR ${query.lock.noKey ? 'NO KEY UPDATE' : 'UPDATE'} OF ${alias}${query.lock.skipLocked ? ' SKIP LOCKED' : query.lock.noWait ? ' NOWAIT' : ''}`;
     }
 
     buildLimit(query) {

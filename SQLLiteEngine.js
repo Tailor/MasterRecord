@@ -1,5 +1,7 @@
 // Version 0.0.23
 import { setClause } from './QueryLanguage/setterOps.js';
+import { isLikeFunc, likeSql } from './QueryLanguage/likeSql.js';
+import { aggregateSql } from './QueryLanguage/aggregateSql.js';
 import tools from './Tools.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
 import { logCommand } from './logging.js';
@@ -102,14 +104,18 @@ class SQLLiteEngine {
     async getGrouped(queryObject, entity, groups, aggs, having, orderBy){
         const q = queryObject.script;
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
+        const col = (c) => `${alias}.[${c}]`;
+        const selParams = [];
+        const selPlace = (v) => { selParams.push(v); return '?'; };
         const sel = [
             ...groups.map(g => `${alias}.[${g.column}] AS [${g.column}]`),
-            ...aggs.map(a => `${a.fn}(${a.distinct ? 'DISTINCT ' : ''}${a.column ? `${alias}.[${a.column}]` : '*'}) AS [${a.alias}]`),
+            ...aggs.map(a => `${aggregateSql(a, col, selPlace)} AS [${a.alias}]`),
         ].join(', ');
-        const params = q.parameters ? [...q.parameters.getParams()] : [];
+        const params = [...selParams, ...(q.parameters ? q.parameters.getParams() : [])];
+        const place = (v) => { params.push(v); return '?'; };
         let sql = `SELECT ${sel} ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)} GROUP BY ${groups.map(g => `${alias}.[${g.column}]`).join(', ')}`;
         if (having && having.length) {
-            sql += ' HAVING ' + having.map(h => { params.push(h.value); return `${h.agg.fn}(${h.agg.distinct ? 'DISTINCT ' : ''}${h.agg.column ? `${alias}.[${h.agg.column}]` : '*'}) ${h.op} ?`; }).join(' AND ');
+            sql += ' HAVING ' + having.map(h => { const e = aggregateSql(h.agg, col, place); return `${e} ${h.op} ${place(h.value)}`; }).join(' AND ');
         }
         sql += (orderBy && orderBy.length) ? ` ORDER BY ${orderBy.map(o => `[${o.name}]${o.desc ? ' DESC' : ' ASC'}`).join(', ')}` : ` ORDER BY ${groups.map(g => `[${g.column}]`).join(', ')}`;
         sql += ` ${this.buildTake(q)} ${this.buildSkip(q)}`;
@@ -593,6 +599,9 @@ class SQLLiteEngine {
                 if(func === "!=") func = "is not";
                 tools.assertSafeOperator(func);
                 return `${ent}.${field}  ${func} ${arg}`;
+            }
+            if(isLikeFunc(func)){
+                return likeSql(`${ent}.${field}`, func, arg, 'sqlite');
             }
             if(func === "IN" || func === "NOT IN"){
                 return `${ent}.${field}  ${func} ${$that._withSubqueries(arg, query)}`;

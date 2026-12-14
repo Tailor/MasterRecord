@@ -235,11 +235,13 @@ class queryMethods{
      * only the main table is locked (FOR UPDATE OF). SQLite has no row locks:
      * a SQLite write transaction already holds the whole database, so this is
      * accepted and does nothing there.
-     * @param {{ skipLocked?: boolean, noWait?: boolean }} [opts]
+     * noKey: PostgreSQL FOR NO KEY UPDATE — a lighter lock that still lets other
+     * transactions insert rows referencing this one (FOR UPDATE on MySQL).
+     * @param {{ skipLocked?: boolean, noWait?: boolean, noKey?: boolean }} [opts]
      */
     forUpdate(opts = {}){
         if (opts.skipLocked && opts.noWait) throw new Error('masterrecord: forUpdate() takes skipLocked or noWait, not both.');
-        this.__queryObject.script.lock = { skipLocked: !!opts.skipLocked, noWait: !!opts.noWait };
+        this.__queryObject.script.lock = { skipLocked: !!opts.skipLocked, noWait: !!opts.noWait, noKey: !!opts.noKey };
         return this;
     }
 
@@ -579,6 +581,24 @@ class queryMethods{
         return this;
     }
 
+    /**
+     * The `when` of a conditional aggregate: { metric: 'tokens', status: ['ok', 'warn'], gone: null }
+     * -> SUM(CASE WHEN metric = ? AND status IN (?, ?) AND gone IS NULL THEN col END).
+     */
+    __aggregateWhen(when, alias){
+        if (!when || typeof when !== 'object' || Array.isArray(when) || !Object.keys(when).length) {
+            throw new Error(`masterrecord: aggregate '${alias}' — when: needs an object of { column: value }.`);
+        }
+        return Object.entries(when).map(([field, value]) => {
+            const { f, column } = this.__writableColumn(field, `aggregate '${alias}' when`);
+            if (Array.isArray(value)) {
+                if (!value.length) throw new Error(`masterrecord: aggregate '${alias}' — when.${field} is an empty list.`);
+                return { column, value: value.map(v => this.__toDbValue(f, field, v)) };
+            }
+            return { column, value: value === null || value === undefined ? null : this.__toDbValue(f, field, value) };
+        });
+    }
+
     /** Terminal for groupBy(): project aggregates per group (see groupBy()). */
     async aggregate(spec, opts = {}){
         if (!this.__groupBy || !this.__groupBy.length) throw new Error('masterrecord: aggregate() must follow groupBy().');
@@ -589,15 +609,17 @@ class queryMethods{
         for (const [alias, def] of Object.entries(spec)) {
             if (!ident.test(alias)) throw new Error(`masterrecord: aggregate alias '${alias}' must be an identifier.`);
             if (this.__groupBy.some(g => g.column === alias)) throw new Error(`masterrecord: aggregate alias '${alias}' collides with a group column.`);
-            let fn, column = null;
+            let fn, column = null, extra = null;
             if (typeof def === 'string') { fn = def; }
-            else if (Array.isArray(def)) { [fn, column] = def; }
+            else if (Array.isArray(def)) { [fn, column, extra] = def; }
             else throw new Error(`masterrecord: aggregate '${alias}' must be 'count' or [fn, column].`);
             fn = String(fn).toLowerCase();
             if (!FN[fn]) throw new Error(`masterrecord: unknown aggregate '${fn}' for '${alias}' (count, countDistinct, sum, avg, min, max).`);
             if (fn === 'countdistinct' && !column) throw new Error(`masterrecord: aggregate '${alias}' — countDistinct needs a column: ['countDistinct', 'x => x.user_id'].`);
             if (fn !== 'count' || column) column = this.__columnNameFrom(column, 'aggregate').column;
-            aggs.push({ alias, fn: FN[fn], column, distinct: fn === 'countdistinct' });
+            const when = extra && extra.when !== undefined ? this.__aggregateWhen(extra.when, alias) : null;
+            if (extra && Object.keys(extra).some(k => k !== 'when')) throw new Error(`masterrecord: aggregate '${alias}' — the third element takes { when: { column: value } } only.`);
+            aggs.push({ alias, fn: FN[fn], column, distinct: fn === 'countdistinct', when });
         }
         const having = [];
         for (const [alias, cond] of Object.entries(opts.having || {})) {

@@ -402,10 +402,11 @@ class queryScript{
                         expre.isFunction = true;
                     }
 
-                    if(part.name === "like"){
-                        // var members = data.memberContext.Member.where(r => r.space_id == $$ && r.user_id != null && r.first_name.like($$),data.params.query.id, "r" ).toList();
+                    if(part.name === "like" || part.name === "ilike"){
+                        // r.first_name.like($$) / .ilike($$) (case-insensitive); !r.x.like($$) is NOT LIKE.
                         var expre = this.findExpression(part.parentFeild, cachedExpr.query.expressions)
-                        expre.func = part.name;
+                        expre.func = (expre.negate === true ? "not " : "") + part.name;
+                        delete expre.negate;
                         expre.arg = part.query;
                         expre.isFunction = true;
                     }
@@ -560,7 +561,7 @@ class queryScript{
     }
     
     isFunction(func){
-        const funcList = [ "include", "like", "any"]
+        const funcList = [ "include", "like", "ilike", "any"]
         for(let i =0; i < funcList.length; i++){
             if(funcList[i] === func){
                 return true

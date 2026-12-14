@@ -79,6 +79,9 @@ context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 | `.executeUpdate({ n: { increment: 1 }, peak: { max: v } })` | `SetProperty(x => x.N, x => x.N + 1)` | Update operations, parameterized: increment, decrement, max, min, ifNull (1.34.0) |
 | `.forUpdate({ skipLocked, noWait })` | `FOR UPDATE` hint | Row locks until the transaction ends (PostgreSQL, MySQL 8); accepted, no effect on SQLite (1.34.0) |
 | `.countDistinct('col')`, `aggregate({ n: ['countDistinct', 'x => x.col'] })` | `Select(x => x.Col).Distinct().Count()` | `COUNT(DISTINCT col)` (1.34.0) |
+| `.where('n => n.title.ilike($$)', `%${escapeLike(q)}%`)` | `EF.Functions.ILike` | Case-insensitive LIKE on every engine; `!x.like($$)` / `!x.ilike($$)` = NOT LIKE; backslash escapes everywhere (1.35.0) |
+| `aggregate({ tokens: ['sum', 'r => r.value', { when: { metric: 'tokens' } }] })` | `g.Sum(x => x.Metric == "tokens" ? x.Value : 0)` | Conditional aggregate: `SUM(CASE WHEN … THEN col END)`; `when` takes values, lists or null (1.35.0) |
+| `.forUpdate({ noKey: true })` | — | PostgreSQL `FOR NO KEY UPDATE` (1.35.0) |
 | `.toObjectList([options])` | projection | Plain-object results (not tracked) |
 | `.pluck(field)` | — | One column, as a SQL projection |
 | `.asNoTracking()` / `.asTracking()` | `AsNoTracking/AsTracking` | Per-query tracking control |
