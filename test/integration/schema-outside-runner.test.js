@@ -130,3 +130,37 @@ test('a schema whose context has no database throws instead of doing nothing', a
         await assert.rejects(m[op](arg), /no database dialect is active/, op);
     }
 });
+
+// 1.41.0 (unpublished) began requiring tableName for dropIndex/dropCompositeIndex even where the
+// statement drops by name alone, which broke `down()` steps that never passed it (Bookbag SSO).
+for (const eng of ENGINES) {
+    const skip = eng.target ? false : `set ${eng.envVar} to run`;
+
+    test(`${eng.name}: an index is dropped by its name; only MySQL needs the table`, { skip }, async () => {
+        const { ctx, Cls } = await fresh(eng);
+        class Script extends schema {}
+        const m = new Script(Cls);
+        await m.init({});
+        const names = async () => (await ctx.database.listIndexes('SoNote')).map(i => i.name);
+
+        await m.createCompositeIndex({ tableName: 'SoNote', columns: ['title', 'score'], indexName: 'ix_sonote_title_score' });
+        await m.createIndex({ tableName: 'SoNote', columnName: 'title', indexName: 'ix_sonote_title_only' });
+        assert.ok((await names()).includes('ix_sonote_title_score'));
+        assert.ok((await names()).includes('ix_sonote_title_only'));
+
+        if (eng.name === 'mysql') {
+            await assert.rejects(m.dropCompositeIndex({ indexName: 'ix_sonote_title_score' }), /tableName on MySQL/);
+            await assert.rejects(m.dropIndex({ indexName: 'ix_sonote_title_only' }), /tableName on MySQL/);
+            await m.dropCompositeIndex({ indexName: 'ix_sonote_title_score', tableName: 'SoNote' });
+            await m.dropIndex({ indexName: 'ix_sonote_title_only', tableName: 'SoNote', columnName: 'title' });
+        } else {
+            await m.dropCompositeIndex({ indexName: 'ix_sonote_title_score' });
+            await m.dropIndex({ indexName: 'ix_sonote_title_only' });
+        }
+        assert.ok(!(await names()).includes('ix_sonote_title_score'), 'composite index dropped');
+        assert.ok(!(await names()).includes('ix_sonote_title_only'), 'index dropped');
+
+        await assert.rejects(m.dropCompositeIndex({}), /dropCompositeIndex requires \{ indexName \}/);
+        await assert.rejects(m.dropIndex({ indexName: true }), /dropIndex requires/);
+    });
+}
