@@ -1,5 +1,27 @@
 # MasterRecord Changelog
 
+## v1.40.0 — insert(): one row without the change tracker
+
+**New: `await ctx.T.insert(row)` writes one row now, without the change tracker.**
+- **Example:** `const row = await ctx.AuditEvent.insert({ actor_id: 7, action: 'login' }); row.id`.
+- **Untracked:** nothing is added to the tracker and `saveChanges()` is not called. Other pending changes on the context
+  stay pending and unsaved, and a bad pending row elsewhere cannot fail this write. Before, `add()` + `saveChanges()`
+  flushed everything pending on the context with it.
+- **Same preparation as `add()`:** field validators and `.set()`, `beforeSave`/`afterSave` hooks, declared defaults,
+  `created_at`/`updated_at`, required-field checks, type checks and coercion, transformers, the TPH discriminator. The row
+  goes through the engine's own single-row INSERT.
+- **Returns:** the row as stored, read back by its key: a plain object of the model's columns with the new id. It also
+  has the foreign-key columns, which `toObjectList()` leaves out.
+- **Keys:** a column, or a belongsTo foreign-key column (`team_id`). Anything else is refused with
+  "'x' is not a column of T", before anything is written.
+- **Transactions:** inside `ctx.transaction()` it joins the open transaction under a savepoint. A failed insert that
+  the caller catches does not abort the transaction on PostgreSQL. Outside a transaction it is one statement.
+- **Errors:** database errors (unique violation, NOT NULL) are thrown as the driver raised them, with its `code`.
+- **Arrays:** `insert([a, b])` inserts in order and returns the rows, all or nothing.
+
+**Tests:** new `test/integration/untracked-insert.test.js`. The full suite passes on SQLite, PostgreSQL 16 and MySQL 8.4:
+721 of 721, none skipped.
+
 ## v1.39.0 — sumLength()
 
 **New: `sumLength(field)`, the total length of a text column in characters.**

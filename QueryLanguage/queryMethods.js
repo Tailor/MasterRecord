@@ -6,6 +6,11 @@ import queryScript from './queryScript.js';
 import JoinQuery from './joinQuery.js';
 import { operationOf, upsertSql, SET_OPS } from './setterOps.js';
 import FieldTransformer from '../Entity/fieldTransformer.js';
+import insertManager from '../insertManager.js';
+
+// The context an untracked insert() hands the engine: it has no tracked
+// entities, so nothing pending on the real context can leak into the row.
+const UNTRACKED = Object.freeze({ __trackedEntities: Object.freeze([]) });
 
 /**
  * A row count is always an integer, on every engine.
@@ -41,6 +46,72 @@ function validateRowCount(value, method){
         throw new Error(`.${method}() requires a non-negative integer, received: ${JSON.stringify(value)}`);
     }
     return n;
+}
+
+/**
+ * Run a field's declared validators (db.required(), db.email(), db.minLength(), …)
+ * against a value; throws `Validation failed: <message>` on the first that fails.
+ * Shared by the .new() entity setters and the untracked insert().
+ */
+function runFieldValidators(fieldDef, value){
+    if (fieldDef && fieldDef.validators && Array.isArray(fieldDef.validators)) {
+        for (const validator of fieldDef.validators) {
+            let isValid = true;
+            const errorMsg = validator.message;
+
+            switch (validator.type) {
+                case 'required':
+                    isValid = value !== null && value !== undefined && value !== '';
+                    break;
+
+                case 'email':
+                    if (value) {
+                        isValid = validator.pattern.test(value);
+                    }
+                    break;
+
+                case 'minLength':
+                    if (value && typeof value === 'string') {
+                        isValid = value.length >= validator.length;
+                    }
+                    break;
+
+                case 'maxLength':
+                    if (value && typeof value === 'string') {
+                        isValid = value.length <= validator.length;
+                    }
+                    break;
+
+                case 'pattern':
+                    if (value) {
+                        isValid = validator.pattern.test(value);
+                    }
+                    break;
+
+                case 'min':
+                    if (value !== null && value !== undefined) {
+                        isValid = Number(value) >= validator.min;
+                    }
+                    break;
+
+                case 'max':
+                    if (value !== null && value !== undefined) {
+                        isValid = Number(value) <= validator.max;
+                    }
+                    break;
+
+                case 'custom':
+                    if (typeof validator.validator === 'function') {
+                        isValid = validator.validator(value);
+                    }
+                    break;
+            }
+
+            if (!isValid) {
+                throw new Error(`Validation failed: ${errorMsg}`);
+            }
+        }
+    }
 }
 
 class queryMethods{
@@ -432,6 +503,185 @@ class queryMethods{
             }
             return written;
         });
+    }
+
+    /**
+     * INSERT a row now, WITHOUT the change tracker (an untracked set operation,
+     * like executeUpdate / executeDelete / upsert). Nothing is added to the
+     * tracker and saveChanges() is not called, so other pending changes on the
+     * context stay pending and unsaved, and a bad pending row elsewhere cannot
+     * fail this write.
+     *
+     * The row goes through the same preparation as add() + saveChanges():
+     * validators and .set() of the given fields, beforeSave/afterSave hooks,
+     * declared defaults, created_at/updated_at, required-field checks, type
+     * checks and coercion, field transformers, the TPH discriminator, and the
+     * engine's own single-row INSERT.
+     *
+     *   const row = await db.AuditEvent.insert({ actor_id: 7, action: 'login' });
+     *   row.id   // the new id
+     *
+     * Inside ctx.transaction() it joins the open transaction (under a savepoint,
+     * so a failed insert the caller catches does not abort the transaction on
+     * PostgreSQL). Database errors (unique violation, NOT NULL, …) are thrown
+     * as the driver raised them.
+     *
+     * @param {object|object[]} rows  a plain object (or entity instance) of
+     *   { column: value }; an array inserts each row in order, all or nothing
+     * @returns {Promise<object|object[]>} the inserted row as stored, read back
+     *   by its key — model columns only, like toObjectList() — or an array of them
+     */
+    async insert(rows){
+        const many = Array.isArray(rows);
+        const list = many ? rows : [rows];
+        if (list.some(r => !r || typeof r !== 'object' || Array.isArray(r))) {
+            throw new TypeError('masterrecord: insert(row) expects an object or an array of objects.');
+        }
+        const script = this.__queryObject.script;
+        if (script.where || (script.and && script.and.length) || script.raw) {
+            throw new Error('masterrecord: insert() goes on the dbset itself (ctx.X.insert(...)), not after where().');
+        }
+        // Every row is checked before anything is written.
+        const carriers = list.map(r => this.__insertCarrier(r));
+        if (!carriers.length) return [];
+        const ctx = this.__context;
+        return this.__runExecute(async eng => {
+            const inTx = typeof eng.inTransaction === 'function' && eng.inTransaction();
+            let sp = null;
+            let ownTx = false;
+            if (inTx && typeof eng.savepoint === 'function') {
+                ctx.__savepointSeq = (ctx.__savepointSeq || 0) + 1;
+                sp = `mr_sp_${ctx.__savepointSeq}`;
+                await eng.savepoint(sp);
+            } else if (!inTx && carriers.length > 1) {
+                await eng.startTransaction();
+                ownTx = true;
+            }
+            const out = [];
+            try {
+                for (const c of carriers) out.push(await this.__insertCarrierRow(eng, c));
+                if (sp) await eng.releaseSavepoint(sp);
+                if (ownTx) await eng.endTransaction();
+            } catch (error) {
+                try {
+                    if (sp) await eng.rollbackToSavepoint(sp);
+                    if (ownTx) await eng.errorTransaction();
+                } catch (_) { /* keep the original error */ }
+                throw error;
+            }
+            return many ? out : out[0];
+        });
+    }
+
+    /**
+     * A detached insert carrier for one row: an own-property object shaped like
+     * an added entity (what insertManager and the engines read). Refuses keys
+     * that are not columns. Never tracked.
+     */
+    __insertCarrier(row){
+        const def = this.__entity;
+        const carrier = {};
+        for (const key of Object.keys(row)) {
+            if (key.startsWith('__')) continue;
+            const value = row[key];
+            if (typeof value === 'function') continue;   // an unset field of a class instance resolves to its definition method
+            let field = key;
+            const f = def[key];
+            if (!f || typeof f !== 'object') {
+                // A belongsTo foreign-key column (`author_id`) stands for its navigation (`Author`).
+                const nav = Object.keys(def).find(k => !k.startsWith('__') && def[k] && def[k].relationshipType === 'belongsTo' && def[k].foreignKey === key);
+                if (nav) field = nav;
+                else this.__writableColumn(key, 'insert');   // throws "'x' is not a column of T"
+            } else {
+                this.__writableColumn(key, 'insert');
+            }
+            const fd = def[field];
+            if (fd.relationshipType === 'belongsTo' && value && typeof value === 'object' && value.__entity) {
+                // An entity on a belongsTo: take its key; never insert it here.
+                const pk = tools.getPrimaryKeyObject(value.__entity);
+                const pkVal = pk ? tools.dataValue(value, pk) : undefined;
+                if (value.__state === 'insert' || pkVal === undefined || pkVal === null || typeof pkVal === 'function') {
+                    throw new Error(`masterrecord: insert() — '${key}' is an unsaved ${value.__entity.__name}; save it first or pass its key.`);
+                }
+                carrier[field] = pkVal;
+            } else {
+                carrier[field] = value;
+            }
+        }
+        // TPH: the row carries this set's discriminator (as add() does).
+        if (def.__tph) carrier[def.__tph.column] = def.__tph.value;
+        for (const [k, v] of Object.entries({ __state: 'insert', __entity: def, __context: this.__context, __name: def.__name, __dirtyFields: [] })) {
+            Object.defineProperty(carrier, k, { value: v, writable: true, enumerable: false, configurable: true });
+        }
+        return carrier;
+    }
+
+    /** INSERT one carrier through the engine's single-row path; returns the stored row. */
+    async __insertCarrierRow(eng, carrier){
+        const def = this.__entity;
+        const ctx = this.__context;
+        const hook = (name) => (def[name] && def[name].lifecycle === true && typeof def[name].method === 'function') ? def[name].method : null;
+        const beforeSave = hook('beforeSave');
+        if (beforeSave) await beforeSave.call(carrier);
+        // Validators and .set() of each given field, as the .new() setters apply them.
+        for (const key of Object.keys(carrier)) {
+            const fd = def[key];
+            if (!fd || typeof fd !== 'object' || fd.lifecycle === true) continue;
+            runFieldValidators(fd, carrier[key]);
+            if (typeof fd.set === 'function') carrier[key] = fd.set(carrier[key]);
+        }
+        // Defaults, timestamps, required fields, belongsTo keys — insertManager's
+        // own preparation, with a private error model (the context's modelState()
+        // is not touched).
+        const manager = new insertManager(eng, { isValid: true, errors: [] }, ctx.__entities);
+        const clean = await manager.prepareInsertModel(carrier);
+        // An unset belongsTo must not borrow the key of some tracked entity
+        // (the SQLite/MySQL builders fall back to the tracker for it).
+        clean.__context = UNTRACKED;
+        const result = await eng.insert(clean);
+        const key = {};
+        for (const k of tools.primaryKeys(def)) {
+            const given = clean[k];
+            key[k] = (given !== undefined && given !== null && typeof given !== 'function') ? given : (def[k].auto === true ? result.id : undefined);
+            carrier[k] = key[k];
+        }
+        const row = await this.__readInsertedRow(key) || this.__insertedFallback(clean, key);
+        const afterSave = hook('afterSave');
+        if (afterSave) await afterSave.call(carrier);
+        return row;
+    }
+
+    /** The just-inserted row, read back by its key (no tracking, no query filters). */
+    async __readInsertedRow(key){
+        const keys = Object.keys(key);
+        if (!keys.length || keys.some(k => key[k] === undefined || key[k] === null)) return null;
+        const q = new queryMethods(this.__entity, this.__context).asNoTracking().ignoreQueryFilters();
+        keys.forEach((k, i) => (i === 0 ? q.where(`r => r.${k} == $$`, key[k]) : q.and(`r => r.${k} == $$`, key[k])));
+        const rows = await q.toList();
+        const r = rows && rows[0];
+        if (!r) return null;
+        const out = typeof r.toObject === 'function' ? r.toObject({ includeRelationships: false }) : { ...r };
+        // toObject() leaves out belongsTo; the row's foreign-key columns are its own columns.
+        for (const [nav, f] of Object.entries(this.__entity)) {
+            if (nav.startsWith('__') || !f || f.relationshipType !== 'belongsTo') continue;
+            const fk = f.foreignKey || nav;
+            if (!(fk in out)) out[fk] = tools.foreignKeyValue(r, nav) ?? null;
+        }
+        return out;
+    }
+
+    /** When the row cannot be read back (no usable key): the values written. */
+    __insertedFallback(clean, key){
+        const def = this.__entity;
+        const out = {};
+        for (const k of Object.keys(def)) {
+            const f = def[k];
+            if (k.startsWith('__') || !f || typeof f !== 'object' || f.lifecycle === true) continue;
+            if (f.type === 'hasOne' || f.type === 'hasMany' || f.type === 'hasManyThrough') continue;
+            if (f.relationshipType === 'belongsTo') { out[f.foreignKey || k] = tools.foreignKeyValue(clean, k) ?? null; continue; }
+            if (clean[k] !== undefined && typeof clean[k] !== 'function') out[k] = clean[k];
+        }
+        return Object.assign(out, key);
     }
 
     /**
@@ -1394,64 +1644,7 @@ class queryMethods{
                             configurable: true,
                             set: function(value) {
                                 // Run validators before setting value
-                                if (fieldDef && fieldDef.validators && Array.isArray(fieldDef.validators)) {
-                                    for (const validator of fieldDef.validators) {
-                                        let isValid = true;
-                                        const errorMsg = validator.message;
-
-                                        switch (validator.type) {
-                                            case 'required':
-                                                isValid = value !== null && value !== undefined && value !== '';
-                                                break;
-
-                                            case 'email':
-                                                if (value) {
-                                                    isValid = validator.pattern.test(value);
-                                                }
-                                                break;
-
-                                            case 'minLength':
-                                                if (value && typeof value === 'string') {
-                                                    isValid = value.length >= validator.length;
-                                                }
-                                                break;
-
-                                            case 'maxLength':
-                                                if (value && typeof value === 'string') {
-                                                    isValid = value.length <= validator.length;
-                                                }
-                                                break;
-
-                                            case 'pattern':
-                                                if (value) {
-                                                    isValid = validator.pattern.test(value);
-                                                }
-                                                break;
-
-                                            case 'min':
-                                                if (value !== null && value !== undefined) {
-                                                    isValid = Number(value) >= validator.min;
-                                                }
-                                                break;
-
-                                            case 'max':
-                                                if (value !== null && value !== undefined) {
-                                                    isValid = Number(value) <= validator.max;
-                                                }
-                                                break;
-
-                                            case 'custom':
-                                                if (typeof validator.validator === 'function') {
-                                                    isValid = validator.validator(value);
-                                                }
-                                                break;
-                                        }
-
-                                        if (!isValid) {
-                                            throw new Error(`Validation failed: ${errorMsg}`);
-                                        }
-                                    }
-                                }
+                                runFieldValidators(fieldDef, value);
 
                                 // Apply fieldDef.set transform if the entity defines one — the
                                 // tracker-entity setter (entityTrackerModel.build) already does
