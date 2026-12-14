@@ -503,8 +503,16 @@ class InsertManager {
                         const hasTransformer = FieldTransformer.hasTransformer(currentEntity)
                             && typeof currentEntity.transform.toDatabase === 'function';
                         const canSerialize = hasLegacySet || hasTransformer;
+                        // A binary() column takes bytes: a Buffer, or any
+                        // Uint8Array/typed-array view (handed to the driver as
+                        // a Buffer over the same memory, no copy).
+                        const isBytes = currentEntity.type === 'binary' && ArrayBuffer.isView(val);
+                        if (isBytes && !Buffer.isBuffer(val)) {
+                            const bytes = Buffer.from(val.buffer, val.byteOffset, val.byteLength);
+                            currentModel[entity] = bytes;
+                        }
 
-                        if (!canSerialize && !(val instanceof Date)) {
+                        if (!canSerialize && !isBytes && !(val instanceof Date)) {
                             const entityName = entityModel.__name || 'unknown';
                             if (Array.isArray(val)) {
                                 this._errorModel.isValid = false;

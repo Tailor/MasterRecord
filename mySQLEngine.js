@@ -167,6 +167,17 @@ class MySQLEngine {
         return rows && rows[0] ? rows[0].value : null;
     }
 
+    /** Size and a slice of a binary column for the first row the query selects: { size, bytes } or null. */
+    async getByteSlice(queryObject, entity, column, start, length){
+        const q = queryObject.script;
+        const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
+        const col = `${alias}.\`${column}\``;
+        const sql = `SELECT LENGTH(${col}) AS size, SUBSTRING(${col}, ${start + 1}, ${length}) AS bytes ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)} ${this.buildOrderBy(q, entity)} LIMIT 1`;
+        const params = q.parameters ? q.parameters.getParams() : [];
+        const rows = await this._runWithParams(sql, params);
+        return rows && rows[0] ? rows[0] : null;
+    }
+
     /**
      * INSERT with parameterized query
      * MySQL uses LAST_INSERT_ID() to get the inserted ID
@@ -1051,7 +1062,7 @@ class MySQLEngine {
                     }
                 }
 
-                if ((fieldColumn !== undefined && fieldColumn !== null) && typeof(fieldColumn) !== "object") {
+                if ((fieldColumn !== undefined && fieldColumn !== null) && (typeof(fieldColumn) !== "object" || ArrayBuffer.isView(fieldColumn))) {
                     try {
                         fieldColumn = $that._validateAndCoerceFieldType(fieldColumn, modelEntity[column], modelEntity.__name, column);
                     } catch (typeError) {
@@ -1169,6 +1180,13 @@ class MySQLEngine {
                 if (value === 0 || value === '0' || value === 'false' || value === false) return false;
                 throw new Error(`Invalid boolean value: ${value}`);
 
+            case "binary":
+                // Bytes go to the driver as a Buffer (a Uint8Array view is
+                // wrapped, not copied); anything else is passed through as before.
+                return ArrayBuffer.isView(value) && !Buffer.isBuffer(value)
+                    ? Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+                    : value;
+
             case "time":
                 if (actualType === 'string' || actualType === 'number') {
                     return value;
@@ -1191,6 +1209,25 @@ class MySQLEngine {
         // Migration/DDL path — flag it so the statement is always logged
         // (migrations must be observable in production).
         return this._runWithParams(query, params || [], { migration: true });
+    }
+
+    /**
+     * Run one DDL statement over the text protocol. MySQL refuses some DDL as a
+     * prepared statement (CREATE/DROP TRIGGER: ER_UNSUPPORTED_PS). Only for
+     * statements masterrecord builds itself from checked identifiers and
+     * quoted literals (row guards); never for caller SQL.
+     */
+    async _executeUnprepared(query) {
+        const runner = this._txnConn || this.pool;
+        const start = process.hrtime.bigint();
+        try {
+            const [results] = await runner.query(query);
+            this._notifyCommand({ sql: query, params: [], durationMs: Number(process.hrtime.bigint() - start) / 1e6, engine: 'mysql', migration: true });
+            return results;
+        } catch (error) {
+            this._notifyCommand({ sql: query, params: [], durationMs: Number(process.hrtime.bigint() - start) / 1e6, engine: 'mysql', error, migration: true });
+            throw error;
+        }
     }
 
     /**
@@ -1240,10 +1277,23 @@ class MySQLEngine {
     // rolls the whole batch back. Without this, MySQL writes were autocommitted
     // one statement at a time and a mid-batch error left partial data.
 
-    async startTransaction(){
+    async startTransaction(options = {}){
         if(this._txnConn){ return; } // already inside a transaction
-        this._txnConn = await this.pool.getConnection();
-        await this._txnConn.beginTransaction();
+        // options.isolation is one of three checked words (context._transactionOptions).
+        // SET TRANSACTION (no SESSION) applies to the next transaction on this
+        // connection only, so the pooled connection goes back unchanged.
+        const levels = { 'read committed': 'READ COMMITTED', 'repeatable read': 'REPEATABLE READ', 'serializable': 'SERIALIZABLE' };
+        const level = options && options.isolation ? levels[options.isolation] : null;
+        if(options && options.isolation && !level){ throw new Error(`masterrecord: unknown transaction isolation ${JSON.stringify(options.isolation)}`); }
+        const conn = await this.pool.getConnection();
+        try {
+            if(level){ await conn.query(`SET TRANSACTION ISOLATION LEVEL ${level}`); }
+            await conn.beginTransaction();
+        } catch (e) {
+            conn.release();
+            throw e;
+        }
+        this._txnConn = conn;
     }
 
     async endTransaction(){

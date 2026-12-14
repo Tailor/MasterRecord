@@ -370,6 +370,52 @@ class queryMethods{
      */
     async sumLength(field){ const n = await this.__aggregate('SUM_LENGTH', field, 0); return Number(n) || 0; }
 
+    /**
+     * The size in bytes and a slice of a binary() column, for the first row the
+     * query selects (orderBy respected), without reading the whole value:
+     * { size, bytes } — size is the value's full length in bytes, bytes a Buffer
+     * of at most `length` bytes from `start` (0-based). null when no row matches;
+     * { size: null, bytes: null } when the value is NULL.
+     * SQLite LENGTH/SUBSTR over CAST(col AS BLOB); PostgreSQL OCTET_LENGTH/SUBSTRING
+     * on bytea; MySQL LENGTH/SUBSTRING on BLOB.
+     *
+     *   const head = await db.File.where('f => f.path == $$', p).byteSlice('bytes', { length: 1048576 });
+     *
+     * @param {string} field
+     * @param {{ start?: number, length: number }} opts
+     */
+    async byteSlice(field, opts = {}){
+        if (!field || typeof field !== 'string') throw new TypeError('masterrecord: byteSlice(field, { length }) requires a column name.');
+        const def = this.__entity[field];
+        if (!def || typeof def !== 'object' || def.type === 'hasOne' || def.type === 'hasMany' || def.type === 'hasManyThrough' || def.relationshipType === 'belongsTo') {
+            throw new Error(`masterrecord: byteSlice('${field}') — '${field}' is not a column of ${this.__entity.__name}.`);
+        }
+        const start = opts.start === undefined ? 0 : opts.start;
+        const length = opts.length;
+        if (!Number.isSafeInteger(start) || start < 0) throw new RangeError('masterrecord: byteSlice start must be a non-negative integer.');
+        if (!Number.isSafeInteger(length) || length < 1) throw new RangeError('masterrecord: byteSlice length must be a positive integer.');
+        const column = def.name || field;
+        this.__applyQueryFilters();
+        if (this.__queryObject.script.entityMap.length === 0) this.__queryObject.skipClause(this.__entity.__name);
+        const ctx = this.__context;
+        await ctx._ensureReady();
+        try {
+            const row = await ctx._execWithRetry(() => ctx._SQLEngine.getByteSlice(this.__queryObject, this.__entity, column, start, length));
+            if (!row) return null;
+            const size = row.size === null || row.size === undefined ? null : Number(row.size);
+            let bytes = row.bytes === undefined ? null : row.bytes;
+            // A slice past the end (or of an empty value) is empty, not NULL
+            // (SQLite's SUBSTR gives NULL for an empty blob).
+            if (bytes === null && size !== null) bytes = Buffer.alloc(0);
+            if (bytes !== null && !Buffer.isBuffer(bytes)) {
+                bytes = ArrayBuffer.isView(bytes) ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength) : Buffer.from(String(bytes), 'utf8');
+            }
+            return { size, bytes };
+        } finally {
+            this.__reset();
+        }
+    }
+
     async countDistinct(field){ const n = await this.__aggregate('COUNT_DISTINCT', field, 0); return Number(n) || 0; }
     /** EF Average(): null for no rows. */
     async avg(field){ return this.__aggregate('AVG', field, null); }

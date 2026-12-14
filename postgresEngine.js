@@ -196,6 +196,17 @@ class postgresEngine {
         return row ? row.value : null;
     }
 
+    /** Size and a slice of a binary (bytea) column for the first row the query selects: { size, bytes } or null. */
+    async getByteSlice(queryObject, entity, column, start, length){
+        const q = queryObject.script;
+        const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
+        const col = `${alias}.${this._q(column)}`;
+        const sql = `SELECT OCTET_LENGTH(${col}) AS size, SUBSTRING(${col} FROM ${start + 1} FOR ${length}) AS bytes ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)} ${this.buildOrderBy(q, entity)} LIMIT 1`;
+        const params = q.parameters ? q.parameters.getParams() : [];
+        const result = await this._runWithParams(sql, params);
+        return result && result.rows && result.rows[0] ? result.rows[0] : null;
+    }
+
     /**
      * DELETE with parameterized query
      */
@@ -1054,7 +1065,7 @@ class postgresEngine {
                     }
                 }
 
-                if ((fieldColumn !== undefined && fieldColumn !== null) && typeof(fieldColumn) !== "object") {
+                if ((fieldColumn !== undefined && fieldColumn !== null) && (typeof(fieldColumn) !== "object" || ArrayBuffer.isView(fieldColumn))) {
                     // Validate and coerce type
                     try {
                         fieldColumn = $that._validateAndCoerceFieldType(fieldColumn, modelEntity[column], modelEntity.__name, column);
@@ -1167,6 +1178,13 @@ class postgresEngine {
                 return dateVal;
             }
 
+            case "binary":
+                // Bytes go to the driver as a Buffer (a Uint8Array view is
+                // wrapped, not copied); anything else is passed through as before.
+                return ArrayBuffer.isView(value) && !Buffer.isBuffer(value)
+                    ? Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+                    : value;
+
             case 'json':
             case 'jsonb':
                 if (typeof value === 'object') {
@@ -1255,10 +1273,20 @@ class postgresEngine {
     // rolls the whole batch back. Without this, Postgres writes were
     // autocommitted per statement and a mid-batch error left partial data.
 
-    async startTransaction(){
+    async startTransaction(options = {}){
         if(this._txnClient){ return; }
-        this._txnClient = await this.pool.connect();
-        await this._txnClient.query('BEGIN');
+        // options.isolation is one of three checked words (context._transactionOptions).
+        const levels = { 'read committed': 'READ COMMITTED', 'repeatable read': 'REPEATABLE READ', 'serializable': 'SERIALIZABLE' };
+        const level = options && options.isolation ? levels[options.isolation] : null;
+        if(options && options.isolation && !level){ throw new Error(`masterrecord: unknown transaction isolation ${JSON.stringify(options.isolation)}`); }
+        const client = await this.pool.connect();
+        try {
+            await client.query(level ? `BEGIN ISOLATION LEVEL ${level}` : 'BEGIN');
+        } catch (e) {
+            client.release();
+            throw e;
+        }
+        this._txnClient = client;
     }
 
     async endTransaction(){

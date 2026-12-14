@@ -226,8 +226,8 @@ class AppTokenLegacyCredentials extends masterrecord.schema {
 ### Schema operations from a script or test
 
 A schema instance does not need the migration runner. `init({})` (or no `init` at all) is enough; `dropColumn`,
-`alterColumn`, `dropNotNull`, `createIndex`, `dropIndex`, `renameColumn`, `renameTable`, `createTable`, `dropTable` and
-the full-text index operations run against the context's database:
+`alterColumn`, `dropNotNull`, `createIndex`, `dropIndex`, `renameColumn`, `renameTable`, `createTable`, `dropTable`,
+`createGuard`/`dropGuard` and the full-text index operations run against the context's database:
 
 ```javascript
 class Script extends masterrecord.schema {}
@@ -239,6 +239,52 @@ await s.dropColumn({ tableName: 'OidcClient', name: 'client_secret_salt' });
 Before 1.41, `dropColumn` and `alterColumn` logged "Must call the addTable function." and did nothing unless `init` was
 given the runner's table object. Now an operation either works or throws: a missing argument, or a context with no
 database configured, is an error.
+
+### Row guards: refusing writes declaratively (`createGuard` / `dropGuard`)
+
+A row guard refuses an insert or update with an error, decided by a small declarative condition on the new row. It is
+compiled to each engine's trigger; no SQL text is accepted from you (names are checked identifiers, values are quoted
+literals).
+
+```javascript
+// Refuse a Workspace row of an organization that has a DeletedOrganization row, unless it is being marked deleted.
+await this.createGuard({
+    tableName: 'Workspace', name: 'vf_deleted_org_guard', on: ['insert', 'update'],
+    refuseWhen: { all: [
+        { exists: { tableName: 'DeletedOrganization', match: { organization_id: 'organization_id' } } },
+        { column: 'status', notEquals: 'deleted' },
+    ] },
+    message: 'Organization deleted',
+});
+await this.dropGuard({ tableName: 'Workspace', name: 'vf_deleted_org_guard' });
+
+// Refuse every insert (a test that makes writes fail on purpose).
+await schema.createGuard({ tableName: 'WorkspaceMessage', name: 'no_inserts', on: ['insert'], refuseWhen: true, message: 'disk full' });
+```
+
+`refuseWhen` is `true` (always) or a condition about the new row:
+
+| Condition | Means |
+|---|---|
+| `{ column, equals: v }` / `{ column, notEquals: v }` | `NEW.column = v` / `<> v`; `v` is a string, finite number or boolean. SQL rules: a NULL column matches neither |
+| `{ column, isNull: true \| false }` | `NEW.column IS [NOT] NULL` |
+| `{ exists: { tableName, match: { theirColumn: 'newRowColumn' } } }` | a row of `tableName` matches on every pair; `notExists` for none |
+| `{ all: [...] }` / `{ any: [...] }` / `{ not: cond }` | AND / OR / NOT |
+
+`on` is `['insert', 'update']` by default. The message (at most 128 characters, MySQL's limit) is the message of the
+error the refused statement throws, through `insert()`, `add()` + `saveChanges()`, `executeUpdate()` and tracked updates
+alike: SQLite `SQLITE_CONSTRAINT_TRIGGER`, MySQL errno 1644 / SQLSTATE 45000, PostgreSQL `P0001`.
+
+| Engine | What `createGuard` makes |
+|---|---|
+| SQLite | triggers `<name>_insert`, `<name>_update`: `BEFORE … WHEN <cond> BEGIN SELECT RAISE(ABORT, <message>); END` |
+| MySQL | triggers `<name>_insert`, `<name>_update`: `BEFORE … FOR EACH ROW BEGIN IF <cond> THEN SIGNAL SQLSTATE '45000' …; END IF; END` (sent over the text protocol: MySQL refuses trigger DDL as a prepared statement) |
+| PostgreSQL | function `<name>()` and trigger `<name>`: `BEFORE INSERT OR UPDATE … FOR EACH ROW`, `RAISE EXCEPTION USING MESSAGE = …` |
+
+`createGuard` replaces a guard of the same name (its triggers are dropped first, so a changed `on` leaves nothing behind)
+and refuses a table that does not exist. `dropGuard` drops what `createGuard` made and does nothing when it is not there.
+Triggers written by hand with these names are replaced or dropped the same way: SQLite trigger names ignore case, so a
+guard named `g` also replaces `g_INSERT`.
 
 ### Full-text search indexes
 
