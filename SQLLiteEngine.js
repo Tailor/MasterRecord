@@ -1,6 +1,7 @@
 // Version 0.0.23
 import { setClause } from './QueryLanguage/setterOps.js';
 import { isLikeFunc, likeSql } from './QueryLanguage/likeSql.js';
+import { arithSql } from './QueryLanguage/arithSql.js';
 import { aggregateSql } from './QueryLanguage/aggregateSql.js';
 import tools from './Tools.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
@@ -599,6 +600,11 @@ class SQLLiteEngine {
                 if(func === "!=") func = "is not";
                 tools.assertSafeOperator(func);
                 return `${ent}.${field}  ${func} ${arg}`;
+            }
+            if(expr.func === 'arith' && expr.arith){
+                // b.used + b.held + $$ <= b.limit: arithmetic over this row's columns.
+                const sql = arithSql(expr.arith, (c) => `${ent}.[${c}]`);
+                return expr.arith.negate ? `NOT (${sql})` : sql;
             }
             if(expr.argColumn){
                 // r.used < r.limit: compare two columns of the same row.

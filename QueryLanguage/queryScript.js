@@ -2,6 +2,7 @@
 
 import tools from '../Tools.js';
 import QueryParameters from './queryParameters.js';
+import { parseArithmetic } from './arithSql.js';
 
 // Escape special regex characters so user-supplied names can be safely
 // interpolated into RegExp constructors (prevents "Unmatched ')'" etc.)
@@ -291,6 +292,10 @@ class queryScript{
             );
 
            text = text.replace(`${fName}(${query})`, `func`);
+           // The text just got shorter: carry on right after the `func` that
+           // replaced this call, or a long first call (many values, a
+           // subquery) makes the scan jump past the next one.
+           regex.lastIndex = m.index + 'func'.length;
 
         }
 
@@ -458,8 +463,10 @@ class queryScript{
                 const orParts = [];
                 for (const term of orTerms){
                     const inner = this.stripWrappingParens(term);
-                    const ands = hasOrGroup ? this.splitTopLevel(inner, 'and') : [inner];
-                    const sub = ands.length > 1 ? ++subId : null;
+                    const ands = this.splitTopLevel(inner, 'and');
+                    // `(a && b)` on its own is just two AND conditions; inside an
+                    // OR group its atoms share a `sub` id.
+                    const sub = hasOrGroup && ands.length > 1 ? ++subId : null;
                     for (const atom of ands){
                         const bare = this.stripWrappingParens(atom);
                         if (this.splitTopLevel(bare, 'or').length > 1 || this.splitTopLevel(bare, 'and').length > 1) {
@@ -482,6 +489,23 @@ class queryScript{
                     if(negationMatch){
                         isNegated = true;
                         segment = segment.replace(/^\s*!+\s*/, '');
+                        // `!(a + b >= c)`: the parentheses follow the `!`.
+                        if (segment.startsWith('(')) segment = this.stripWrappingParens(segment).trim();
+                    }
+                    // Arithmetic (`b.used + b.held + $$ <= b.limit`) or a value on the
+                    // left (`$$ > b.used`). Throws for a condition it cannot read,
+                    // which the pattern below would otherwise cut short silently.
+                    const arith = parseArithmetic(segment, entity);
+                    if (arith) {
+                        if (isNegated) arith.negate = true;
+                        part.entity = entity;
+                        const col = arith.left.concat(arith.right).find(t => t.column);
+                        const exprObj = { field: col ? col.column : 'id', func: 'arith', arg: undefined, arith };
+                        if(currentGroup){ exprObj.group = currentGroup; }
+                        if(currentGroup && segSub){ exprObj.sub = segSub; }
+                        part.expressions.push(exprObj);
+                        parts.query = part;
+                        continue;
                     }
                     if ((match = segment.match(exprPartRegExp))) {
                         fields = match[1].split(".");
