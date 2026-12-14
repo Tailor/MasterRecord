@@ -191,6 +191,55 @@ class MakeAgeRequired extends masterrecord.schema {
 export default MakeAgeRequired;
 ```
 
+### Making a column optional in place: `dropNotNull`
+
+`alterColumn` restates the whole column (on PostgreSQL it also sets the type, and on SQLite it rebuilds the table from the
+model). To only relax NOT NULL — for example on a legacy column the model no longer declares — use `dropNotNull`:
+
+```javascript
+class AppTokenLegacyCredentials extends masterrecord.schema {
+    async up(table) {
+        await this.init(table);
+        await this.dropNotNull({ tableName: 'OidcClient', name: ['client_secret_hash', 'client_secret_salt'] });
+    }
+}
+```
+
+- **Changes only the NOT NULL requirement.** The column's type, default, collation/charset, comment, generated
+  expression and data stay, and so does every other column, index, trigger, foreign key and child row. The column does
+  not need to be on any model: the live table is read.
+- **Re-runnable.** A column that is already nullable, or does not exist (nor its table), is skipped. The call returns
+  `{ tableName, changed: [...], skipped: [{ name, reason }], method }` and logs one line (unless
+  `MR_SILENT_MIGRATIONS=true`). A primary-key column is refused.
+- **PostgreSQL:** `ALTER TABLE … ALTER COLUMN … DROP NOT NULL`, all the named columns in one statement.
+- **MySQL:** `MODIFY COLUMN` with the column's own definition from `SHOW CREATE TABLE`, `NOT NULL` replaced by `NULL`.
+  information_schema is compared before and after; if anything but the nullability moved, the original definition is
+  put back and the call throws.
+- **SQLite:** `ALTER TABLE … ALTER COLUMN … DROP NOT NULL` where the SQLite library has it (3.53 and later;
+  better-sqlite3 13 ships 3.53). With an older library the documented no-rewrite procedure is used
+  (sqlite.org/lang_altertable.html, "making other kinds of table schema changes"): the table's CREATE text is edited in
+  `sqlite_schema` under `writable_schema`, `schema_version` is bumped and the table is integrity-checked, all in one
+  transaction (a savepoint inside the migration's). No row is copied and no table is dropped, so `ON DELETE CASCADE`
+  children are never emptied. A definition the editor does not recognise is refused, not guessed at. To force one way,
+  pass `sqliteMethod: 'alter'` or `'schema-edit'`.
+
+### Schema operations from a script or test
+
+A schema instance does not need the migration runner. `init({})` (or no `init` at all) is enough; `dropColumn`,
+`alterColumn`, `dropNotNull`, `createIndex`, `dropIndex`, `renameColumn`, `renameTable`, `createTable`, `dropTable` and
+the full-text index operations run against the context's database:
+
+```javascript
+class Script extends masterrecord.schema {}
+const s = new Script(AppContext);
+await s.init({});
+await s.dropColumn({ tableName: 'OidcClient', name: 'client_secret_salt' });
+```
+
+Before 1.41, `dropColumn` and `alterColumn` logged "Must call the addTable function." and did nothing unless `init` was
+given the runner's table object. Now an operation either works or throws: a missing argument, or a context with no
+database configured, is an error.
+
 ### Full-text search indexes
 
 Create and drop portable FTS indexes. Each engine emits its native equivalent — FTS5 virtual table + triggers on SQLite, `tsvector` column + GIN index + maintenance trigger on PostgreSQL, `FULLTEXT INDEX` on MySQL.
@@ -316,7 +365,7 @@ Migrations are designed to fail loudly and be observable — there are no silent
 
 - **Generated migrations are self-contained.** `add-migration` bakes the full column spec into each `addColumn`/`dropColumn` (`await this.addColumn({ tableName, name, type, … })`), so a migration replays deterministically on every database regardless of how far the committed snapshot has advanced.
 - **Idempotent column ops.** `addColumn` skips if the column already exists (symmetric with `dropColumn`'s skip-if-gone and `createTable`'s `IF NOT EXISTS`), so re-running a migration — or applying one to a database that already has part of the schema — is safe. The existence check uses live introspection, which throws on a real error, so a genuine failure still aborts loudly.
-- **Loud failures.** `addColumn`/`dropColumn` throw on an incomplete operand; introspection (`tableExists`/`getTableInfo`) throws on a real error instead of masquerading as “table absent”; MySQL throws on partial-index `where`. A failed step aborts the migration rather than marking it applied.
+- **Loud failures.** `addColumn`/`dropColumn`/`alterColumn`/`dropNotNull` and the index operations throw on an incomplete operand or a context with no database; introspection (`tableExists`/`getTableInfo`) throws on a real error instead of masquerading as “table absent”; MySQL throws on partial-index `where`. A failed step aborts the migration rather than marking it applied.
 - **Observable DDL.** Every statement run by a migration is logged as `[masterrecord:migration] …`, **including in production**. Set `MR_SILENT_MIGRATIONS=true` to suppress it.
 
 ## Seed Data
