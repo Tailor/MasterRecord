@@ -324,6 +324,17 @@ class schema{
                 }
 
                 if(this.context.isSQLite){
+                    // SQLite refuses to drop a column an index still covers
+                    // ("error in index … after drop column"). Drop those indexes
+                    // first, as PostgreSQL does on its own.
+                    if (this.context.database && typeof this.context.database.listIndexes === 'function') {
+                        for (const index of await this.context.database.listIndexes(table.tableName)) {
+                            if (index.columns.includes(table.name)) {
+                                if (!/^[A-Za-z0-9_]+$/.test(index.name)) throw new Error(`masterrecord: cannot drop index '${index.name}'.`);
+                                await this.context._execute(`DROP INDEX IF EXISTS [${index.name}]`);
+                            }
+                        }
+                    }
                     var queryBuilder = new sqliteQuery();
                     var query = queryBuilder.dropColumn(table);
                     await this.context._execute(query);
