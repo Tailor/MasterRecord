@@ -189,7 +189,7 @@ class postgresEngine {
     async getAggregate(queryObject, entity, fn, column){
         const q = queryObject.script;
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
-        const sql = `SELECT ${fn === 'COUNT_DISTINCT' ? 'COUNT(DISTINCT ' : fn + '('}${alias}.${this._q(column)}) AS value ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)}`;
+        const sql = `SELECT ${fn === 'COUNT_DISTINCT' ? 'COUNT(DISTINCT ' : fn === 'SUM_LENGTH' ? 'SUM(CHAR_LENGTH(' : fn + '('}${alias}.${this._q(column)})${fn === 'SUM_LENGTH' ? ')' : ''} AS value ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)}`;
         const params = q.parameters ? q.parameters.getParams() : [];
         const result = await this._runWithParams(sql, params);
         const row = result && result.rows ? result.rows[0] : null;

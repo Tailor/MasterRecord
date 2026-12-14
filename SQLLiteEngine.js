@@ -127,7 +127,7 @@ class SQLLiteEngine {
     async getAggregate(queryObject, entity, fn, column){
         const q = queryObject.script;
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
-        const sql = `SELECT ${fn === 'COUNT_DISTINCT' ? 'COUNT(DISTINCT ' : fn + '('}${alias}.[${column}]) AS value ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)}`;
+        const sql = `SELECT ${fn === 'COUNT_DISTINCT' ? 'COUNT(DISTINCT ' : fn === 'SUM_LENGTH' ? 'SUM(LENGTH(' : fn + '('}${alias}.[${column}])${fn === 'SUM_LENGTH' ? ')' : ''} AS value ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)}`;
         const params = q.parameters ? q.parameters.getParams() : [];
         const row = this._observed(sql, params, () => this.db.prepare(sql).get(...this._bind(params)));
         return row ? row.value : null;
