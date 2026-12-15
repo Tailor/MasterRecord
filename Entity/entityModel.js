@@ -54,8 +54,21 @@ class EntityModel {
         return this;
     }
 
-    string(){
+    /**
+     * A string column. `db.string()` is VARCHAR(255) on PostgreSQL and MySQL;
+     * `db.string(n)` (1.43.0) is VARCHAR(n), n a whole number 1..65535. SQLite
+     * stores every string as TEXT and enforces no length. Use db.text() for
+     * unbounded text on every engine.
+     */
+    string(length){
         this.obj.type = "string";
+        if(length !== undefined && length !== null){
+            const n = Number(length);
+            if(!Number.isInteger(n) || n < 1 || n > 65535){
+                throw new Error(`masterrecord: db.string(length) takes a whole number from 1 to 65535, got ${JSON.stringify(length)} (use db.text() for unbounded text).`);
+            }
+            this.obj.typeSize = n;
+        }
         return this;
     }
 

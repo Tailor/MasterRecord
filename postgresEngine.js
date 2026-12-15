@@ -6,6 +6,7 @@ import { aggregateSql } from './QueryLanguage/aggregateSql.js';
 import tools from './Tools.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
 import { logCommand } from './logging.js';
+import { checkFault } from './faults.js';
 import pg from 'pg';
 
 const { Pool } = pg;
@@ -236,13 +237,17 @@ class postgresEngine {
 
         // Get primary key name for RETURNING clause
         const primaryKey = tools.getPrimaryKeyObject(queryObject.__entity);
-        const query = `INSERT INTO ${this._q(sqlObject.tableName)} (${sqlObject.columns}) VALUES (${sqlObject.placeholders}) RETURNING ${this._q(primaryKey)}`;
+        // An entity without a primary key (1.43.0): nothing to return; the caller
+        // answers the values written. RETURNING "undefined" failed with
+        // column "undefined" does not exist.
+        const returning = primaryKey ? ` RETURNING ${this._q(primaryKey)}` : '';
+        const query = `INSERT INTO ${this._q(sqlObject.tableName)} (${sqlObject.columns}) VALUES (${sqlObject.placeholders})${returning}`;
 
         const result = await this._runWithParams(query, sqlObject.params);
         if (sqlObject.explicitAutoKey) await this._advanceSequence(sqlObject.tableName, sqlObject.explicitAutoKey);
 
         return {
-            id: result.rows[0] ? result.rows[0][primaryKey] : undefined
+            id: primaryKey && result.rows && result.rows[0] ? result.rows[0][primaryKey] : undefined
         };
     }
 
@@ -312,13 +317,14 @@ class postgresEngine {
                 allParams.push(...row.sql.params);
             }
 
-            const query = `INSERT INTO ${this._q(first.tableName)} (${first.columns}) VALUES ${valueGroups.join(', ')} RETURNING ${this._q(primaryKey)}`;
+            const returning = primaryKey ? ` RETURNING ${this._q(primaryKey)}` : '';
+            const query = `INSERT INTO ${this._q(first.tableName)} (${first.columns}) VALUES ${valueGroups.join(', ')}${returning}`;
             const result = await this._runWithParams(query, allParams);
 
             // RETURNING preserves the VALUES order within a single statement,
             // so row k of the result belongs to group[k].
             for (let i = 0; i < group.length; i++) {
-                const row = result.rows[i];
+                const row = primaryKey && result.rows ? result.rows[i] : undefined;
                 results[group[i].index] = { id: row ? row[primaryKey] : undefined };
             }
             if (first.explicitAutoKey) await this._advanceSequence(first.tableName, first.explicitAutoKey);
@@ -470,7 +476,7 @@ class postgresEngine {
         // a table living in a schema outside the search_path reads as absent.
         let result;
         try {
-            const sql = `SELECT 1 FROM information_schema.tables WHERE table_schema = ANY(current_schemas(false)) AND table_name = $1 LIMIT 1`;
+            const sql = `SELECT 1 FROM information_schema.tables WHERE table_schema = ANY(current_schemas(false)) AND table_name = $1 AND table_type = 'BASE TABLE' LIMIT 1`;
             result = await this._runWithParams(sql, [tableName]);
         } catch (err) {
             throw new Error(`masterrecord: could not determine whether table '${tableName}' exists (PostgreSQL introspection failed): ${err.message}`);
@@ -1247,13 +1253,20 @@ class postgresEngine {
             const start = process.hrtime.bigint();
             const done = (error) => this._notifyCommand({ sql: query, params, durationMs: Number(process.hrtime.bigint() - start) / 1e6, engine: 'postgres', migration: isMigration, ...(error ? { error } : {}) });
             if (this._txnClient) {
-                try { const r = await this._txnClient.query(query, params); done(); return r; }
+                try {
+                    if (this.__mrFaults && this.__mrFaults.length) checkFault(this, query, 'before');
+                    const r = await this._txnClient.query(query, params);
+                    if (this.__mrFaults && this.__mrFaults.length) checkFault(this, query, 'after');
+                    done(); return r;
+                }
                 catch (error) { done(error); throw error; }
             }
 
             const client = await this.pool.connect();
             try {
+                if (this.__mrFaults && this.__mrFaults.length) checkFault(this, query, 'before');
                 const result = await client.query(query, params);
+                if (this.__mrFaults && this.__mrFaults.length) checkFault(this, query, 'after');
                 done();
                 return result;
             } catch (error) {

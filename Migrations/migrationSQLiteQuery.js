@@ -283,7 +283,7 @@ class migrationSQLiteQuery {
     }
 
     createCompositeIndex(indexInfo){
-        const columns = indexInfo.columns.join(', ');
+        const columns = indexInfo.columnsSql || indexInfo.columns.join(', ');
         const uniqueKeyword = indexInfo.unique ? 'UNIQUE ' : '';
         const whereClause = indexInfo.where ? ` WHERE ${indexInfo.where}` : '';
         return `CREATE ${uniqueKeyword}INDEX IF NOT EXISTS ${indexInfo.indexName} ON ${indexInfo.tableName}(${columns})${whereClause}`;
@@ -329,6 +329,16 @@ class migrationSQLiteQuery {
                 INSERT INTO [${ftsTable}](rowid, ${cols}) VALUES (new.id, ${newCols});
             END`,
         ];
+    }
+
+    /**
+     * Re-derive the FTS5 index from its content table (FTS5 'rebuild'), so
+     * rows written before the index existed are indexed.
+     */
+    rebuildFullTextIndex(info){
+        const ftsTable = info.ftsTableName || `${info.tableName}_fts`;
+        if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(ftsTable)){ throw new Error(`rebuildFullTextIndex: '${ftsTable}' is not an identifier`); }
+        return [`INSERT INTO [${ftsTable}]([${ftsTable}]) VALUES('rebuild')`];
     }
 
     /**

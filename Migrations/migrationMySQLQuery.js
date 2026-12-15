@@ -1,6 +1,12 @@
 import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause } from "./ddlClauses.js";
 
 // verison 0.0.4
+/** The length of a db.string(n) column: a whole number from 1 to 65535, else 255. */
+function stringLength(size){
+    const n = Number(size);
+    return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 255;
+}
+
 class migrationMySQLQuery {
 
     #tempTableName = "_temp_alter_column_update"
@@ -44,7 +50,7 @@ class migrationMySQLQuery {
         const primaryKey = (table.primary && !suppressPk) ? " PRIMARY KEY" : "";
         const nullName = (table.nullable && !(table.primary && suppressPk)) ? "" : " NOT NULL";
         const unique = (table.unique && !(table.primary && suppressPk)) ? " UNIQUE" : "";   // primary() implies unique; a composite key is unique as a whole
-        const type = this.typeManager(table.type);
+        const type = this.typeManager(table.type, table.typeSize);
         let tableName = table.name;
         if(table.relationshipType === 'belongsTo' && table.foreignKey){
             tableName = table.foreignKey;
@@ -87,10 +93,11 @@ class migrationMySQLQuery {
         }
     }
 
-    typeManager(type){
+    typeManager(type, size){
         switch(type) {
             case "string":
-                return "VARCHAR(255)"
+                // db.string(n) (1.43.0): VARCHAR(n); db.string() stays VARCHAR(255).
+                return `VARCHAR(${stringLength(size)})`
             case "text":
                 return "TEXT"
             case "mediumtext":
@@ -299,7 +306,7 @@ class migrationMySQLQuery {
         if (indexInfo.where) {
             throw new Error(`masterrecord: MySQL does not support partial/filtered indexes (the \`where\` option on index '${indexInfo.indexName}'). Enforce this invariant in the write path (e.g. a transactional clear-then-set), or use a generated column. Postgres and SQLite support partial indexes natively.`);
         }
-        const columns = indexInfo.columns.map(c => `\`${c}\``).join(', ');
+        const columns = indexInfo.columnsSql || indexInfo.columns.map(c => `\`${c}\``).join(', ');
         const uniqueKeyword = indexInfo.unique ? 'UNIQUE ' : '';
         return `CREATE ${uniqueKeyword}INDEX \`${indexInfo.indexName}\` ON \`${indexInfo.tableName}\`(${columns})`;
     }
@@ -329,6 +336,14 @@ class migrationMySQLQuery {
         return [
             `ALTER TABLE \`${info.tableName}\` ADD FULLTEXT INDEX \`${idxName}\` (${cols})`,
         ];
+    }
+
+    /**
+     * Nothing to do: a MySQL FULLTEXT index covers the rows that existed when
+     * it was created, and InnoDB keeps it current.
+     */
+    rebuildFullTextIndex(_info){
+        return [];
     }
 
     /**
