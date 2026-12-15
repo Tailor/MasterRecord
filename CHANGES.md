@@ -1,5 +1,87 @@
 # MasterRecord Changelog
 
+## v1.43.0 — catalog reads, partial indexes, delete guards, string length, table locks, fault injection
+
+Each is declarative: none of these APIs accepts SQL text.
+
+**New: `schema.rebuildFullTextIndex({ tableName, columns?, ftsTableName?, config? })`.**
+- **Before:** an FTS5 index made by `createFullTextIndex` on a SQLite table that already held rows found only rows
+  written afterwards (its external-content triggers see new writes only), and nothing but raw SQL could fill it.
+- **Now:** SQLite runs FTS5 `'rebuild'` on `<tableName>_fts` (or `ftsTableName`); PostgreSQL recomputes the tsvector
+  column of every row from `columns` (required there) and `config` (`'english'`), as `createFullTextIndex` does at
+  creation; MySQL is a documented no-op (a FULLTEXT index covers existing rows and InnoDB maintains it). Idempotent.
+- **Repro:** create a table, insert a row, `createFullTextIndex`, insert another row, `search()`: SQLite found only
+  the second row.
+
+**New: `database.listRelations()`, `listViews()`, `relationKind(name)`, `listRoutines()`, `listTypes()`.**
+- `listRelations()` → `[{ name, kind }]`, kind `'table'`, `'view'`, `'materialized view'` or `'foreign table'`
+  (the last two PostgreSQL); `listViews()` the view names (materialized views included); `relationKind(name)` one name's
+  kind or `null`. `listRoutines()` → `[{ name, kind: 'function' | 'procedure' | 'aggregate' | 'window' }]` (PostgreSQL
+  without extension members, MySQL's functions and procedures, `[]` on SQLite); `listTypes()` → PostgreSQL enums,
+  domains and ranges (`[]` elsewhere).
+- **Changed: `tableExists` answers base tables only** (the engines' own check, used by `database.tableExists` and the
+  schema operations). Before, on PostgreSQL and MySQL a view of that name counted as a table; on SQLite it never did.
+  `createTable` with the name of an existing view now fails instead of skipping the table.
+
+**Changed: `database.listIndexes()` lists an inline UNIQUE on SQLite, and says more about every index.**
+- **Before:** SQLite left out the index a column's `.unique()` makes (`sqlite_autoindex_<table>_<n>`), while PostgreSQL
+  (`<table>_<column>_key`) and MySQL listed theirs, so an app could not confirm that uniqueness on SQLite.
+- **Now** each row is `{ name, table, unique, columns, keys, partial, predicate, valid, ready, origin }`:
+  `keys` `[{ column, order: 'asc' | 'desc', collation, prefixLength }]` (column `null` for an expression; collation
+  `null` when the key uses the column's own; prefixLength MySQL's `KEY (col(10))`); `partial` and `predicate` (the
+  engine's normalized text, read-only); `valid`/`ready` (PostgreSQL `indisvalid`/`indisready`, true elsewhere); `origin`
+  `'constraint'` for an index a UNIQUE constraint made (SQLite and PostgreSQL), else `'index'` (MySQL does not tell them
+  apart). The names differ per engine: find an inline UNIQUE by table and columns.
+- **Callers:** a SQLite list now has one more row per inline UNIQUE. `schema.dropColumn` on SQLite drops only
+  `origin: 'index'` indexes before the column (SQLite cannot drop a constraint's index).
+
+**Changed: `database.getColumns()` reports `primaryKey`, `default`, `rawDefault` and `maxLength`.**
+- `default` is the default as text: a literal's value without quotes, casts or wrapping parentheses (`'draft'`,
+  `'0'`), an expression as the engine writes it, `null` for none or NULL; `rawDefault` the engine's own text;
+  `maxLength` the length of a VARCHAR/CHAR column, else `null` (SQLite stores strings as TEXT: `null`). The existing
+  `name`, `type` and `nullable` are unchanged.
+
+**New: a declarative `where` on `createIndex` / `createCompositeIndex` (partial indexes).**
+- `where: { column: 'idempotency_key', isNull: false }` and the rest of `createGuard`'s condition language over the
+  indexed row (`equals`, `notEquals`, `isNull`, `all`, `any`, `not`; no `exists`): compiled and quoted by masterrecord
+  on SQLite and PostgreSQL; MySQL has no partial indexes and throws, as it did. A string `where` is still passed on as
+  before (deprecated: it is SQL text).
+- `createCompositeIndex` columns may be `{ column, order: 'asc' | 'desc', collation }` (collation an identifier,
+  SQLite and PostgreSQL; MySQL takes `order` and throws on `collation`), so a test can build the index it expects
+  `listIndexes` to report.
+
+**New: `createGuard({ on: ['delete'] })`.** A guard refuses deletes, reading the old row (`OLD` in SQL); one guard may
+name insert, update and delete, each reading its own row (PostgreSQL picks by `TG_OP` and returns `OLD` for a delete).
+SQLite and MySQL make a `<name>_delete` trigger; `dropGuard` drops it too.
+
+**New: `db.string(n)`.** VARCHAR(n) on PostgreSQL and MySQL (n a whole number 1..65535); `db.string()` stays
+VARCHAR(255); SQLite stores TEXT for both and enforces no length. A changed length in a model is a column change for
+the migration generator (`typeSize`), which alters the column.
+
+**Fix: `insert()` / `add()` of an entity without a primary key on PostgreSQL.**
+- **Before:** `column "undefined" does not exist` (the INSERT asked to RETURN the missing key); `add()` +
+  `saveChanges()` threw reading `.auto` of the missing key on every engine.
+- **Now:** the INSERT has no RETURNING and `insert()` answers the values written.
+
+**New: `database.lockTable(tables, { mode })`** inside a transaction. PostgreSQL `LOCK TABLE … IN <MODE> MODE`, modes
+`'access share'` … `'access exclusive'` (the default, as LOCK TABLE's); SQLite takes the database write lock now (a
+write that changes nothing), so every other writer waits until the transaction ends; MySQL throws (LOCK TABLES would
+commit the transaction: use `advisoryLock` or `forUpdate()`). Outside a transaction it throws; a missing table throws.
+
+**New: `ctx.connectionInTransaction`.** True while the connection the context uses has a transaction open, whoever
+opened it. PostgreSQL and MySQL contexts built from the same settings share one engine: a statement of context B runs
+in the transaction context A began, while `B.inTransaction` (this context's own transaction) is false.
+
+**New: `ctx.injectFault({ op, table?, column?, when?, error?, times? })` and `ctx.clearFaults()` for tests.** The next
+matching statement fails, `before` it runs or `after` (a lost acknowledgement), without replacing `_execute` or other
+internals. `op`: `select`, `insert`, `update`, `delete`, `createTable`, `alterTable`, `addColumn`, `dropColumn`,
+`dropTable`, `createIndex`, `dropIndex`, `ddl`, `write`, `any`. Returns `{ hits, remaining, remove() }`. Faults belong
+to the connection; transaction control is never failed.
+
+**Tests:** new `test/integration/introspection-locks.test.js` (31 cases: every API above on SQLite, PostgreSQL 16 and
+MySQL 8.4, plus statement classification). The full suite passes on all three engines.
+
+
 ## v1.42.0 — row guards; transaction isolation and SQLite's write lock; binary values; closing a SQLite file
 
 **New: `createGuard()` / `dropGuard()` refuse writes declaratively (row guards).**

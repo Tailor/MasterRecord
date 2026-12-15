@@ -1,5 +1,11 @@
 import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause } from "./ddlClauses.js";
 // Version 1.0.0 - PostgreSQL migration query builder
+/** The length of a db.string(n) column: a whole number from 1 to 65535, else 255. */
+function stringLength(size){
+    const n = Number(size);
+    return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 255;
+}
+
 class migrationPostgresQuery {
 
     #tempTableName = "_temp_alter_column_update"
@@ -54,7 +60,7 @@ class migrationPostgresQuery {
             auto = "";
             primaryKey = " PRIMARY KEY";
         } else {
-            type = this.typeManager(table.type);
+            type = this.typeManager(table.type, table.typeSize);
         }
 
         let tableName = table.name;
@@ -88,10 +94,11 @@ class migrationPostgresQuery {
         return `${q(tableName)} ${type}${nullName}${defaultValue || defaultSqlClause(table, 'postgres')}${checkClause(table, q)}${unique}${primaryKey}${auto}`;
     }
 
-    typeManager(type){
+    typeManager(type, size){
         switch(type) {
             case "string":
-                return "VARCHAR(255)"
+                // db.string(n) (1.43.0): VARCHAR(n); db.string() stays VARCHAR(255).
+                return `VARCHAR(${stringLength(size)})`
             case "text":
             case "mediumtext":
             case "longtext":
@@ -150,7 +157,7 @@ class migrationPostgresQuery {
             const col = table.table || table;
             const colName = col.name;
             const tableName = table.tableName;
-            const type = this.typeManager(col.type);
+            const type = this.typeManager(col.type, col.typeSize);
 
             // Build ALTER statements - PostgreSQL requires separate statements for different changes
             const statements = [];
@@ -292,7 +299,7 @@ class migrationPostgresQuery {
     }
 
     createCompositeIndex(indexInfo){
-        const columns = indexInfo.columns.map(c => `"${c}"`).join(', ');
+        const columns = indexInfo.columnsSql || indexInfo.columns.map(c => `"${c}"`).join(', ');
         const uniqueKeyword = indexInfo.unique ? 'UNIQUE ' : '';
         const whereClause = indexInfo.where ? ` WHERE ${indexInfo.where}` : '';
         return `CREATE ${uniqueKeyword}INDEX IF NOT EXISTS "${indexInfo.indexName}" ON "${indexInfo.tableName}"(${columns})${whereClause}`;
@@ -380,6 +387,22 @@ $masterrecord$ LANGUAGE plpgsql`,
             `CREATE TRIGGER "${trgName}" BEFORE INSERT OR UPDATE ON "${info.tableName}"
                 FOR EACH ROW EXECUTE FUNCTION "${fnName}"()`,
         ];
+    }
+
+    /**
+     * Recompute the tsvector column of every existing row (what
+     * createFullTextIndex's backfill does). Needs the indexed columns.
+     */
+    rebuildFullTextIndex(info){
+        if(!Array.isArray(info.columns) || info.columns.length === 0){
+            throw new Error('rebuildFullTextIndex on PostgreSQL requires { tableName, columns: [...] } (the columns createFullTextIndex indexed)');
+        }
+        const ident = /^[A-Za-z_][A-Za-z0-9_]*$/;
+        for(const c of info.columns){ if(!ident.test(c)) throw new Error(`rebuildFullTextIndex: '${c}' is not an identifier`); }
+        const cfg = info.config || 'english';
+        if(!ident.test(cfg)){ throw new Error(`rebuildFullTextIndex: '${cfg}' is not a text search configuration name`); }
+        const concat = info.columns.map(c => `coalesce("${c}", '')`).join(` || ' ' || `);
+        return [`UPDATE "${info.tableName}" SET "${this._ftsColumnName()}" = to_tsvector('${cfg}', ${concat})`];
     }
 
     /**

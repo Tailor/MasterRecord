@@ -91,7 +91,7 @@ class InsertManager {
         const primaryKey = tools.getPrimaryKeyObject(currentModel.__entity);
 
         // use returned insert id directly; avoid redundant post-insert SELECT
-        if (currentModel.__entity[primaryKey].auto === true) {
+        if (primaryKey && currentModel.__entity[primaryKey].auto === true) {
             currentModel[primaryKey] = SQL.id;
         }
 

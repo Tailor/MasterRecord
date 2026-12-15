@@ -8,7 +8,7 @@ import sqlquery from './migrationMySQLQuery.js';
 import postgresQuery from './migrationPostgresQuery.js';
 import { _poolKey } from '../context.js';
 import { normalizeDropNotNullSpec, sqliteDropNotNull, mysqlDropNotNull, postgresDropNotNull } from './dropNotNull.js';
-import { normalizeGuardSpec, createGuardStatements, dropGuardStatements } from './guards.js';
+import { normalizeGuardSpec, createGuardStatements, dropGuardStatements, normalizeIndexPredicate, predicateSql } from './guards.js';
 
 const { Pool } = pg;
 
@@ -388,7 +388,8 @@ class schema{
             // first, as PostgreSQL does on its own.
             if (this.context.database && typeof this.context.database.listIndexes === 'function') {
                 for (const index of await this.context.database.listIndexes(table.tableName)) {
-                    if (index.columns.includes(table.name)) {
+                    // An index a UNIQUE constraint made (sqlite_autoindex_*) cannot be dropped on its own.
+                    if (index.origin === 'index' && index.columns.includes(table.name)) {
                         if (!/^[A-Za-z0-9_]+$/.test(index.name)) throw new Error(`masterrecord: cannot drop index '${index.name}'.`);
                         await this.context._execute(`DROP INDEX IF EXISTS [${index.name}]`);
                     }
@@ -548,13 +549,13 @@ class schema{
                     }
                     if(this.context.isMySQL){
                                                 var queryBuilder = new sqlquery();
-                        newCol.realDataType = queryBuilder.typeManager(col.type);
+                        newCol.realDataType = queryBuilder.typeManager(col.type, col.typeSize);
                         const query = queryBuilder.addColum(newCol);
                         await this.context._execute(query);
                     }
                     if(this.context.isPostgres){
                                                 var queryBuilder = new postgresQuery();
-                        newCol.realDataType = queryBuilder.typeManager(col.type);
+                        newCol.realDataType = queryBuilder.typeManager(col.type, col.typeSize);
                         const query = queryBuilder.addColum(newCol);
                         await this.context._execute(query);
                     }
@@ -634,7 +635,7 @@ class schema{
                 const differsNull = (desiredNotNull === true && existingNullable === true) || (desiredNotNull !== true && existingNullable === false);
                 const differsDef = (dsDef ?? null) !== (exDef2 ?? null);
                 if(differsNull || differsDef){
-                    const type = queryBuilder.typeManager(d.col.type);
+                    const type = queryBuilder.typeManager(d.col.type, d.col.typeSize);
                     const nullPart = desiredNotNull ? 'NOT NULL' : 'NULL';
                     let defPart = '';
                     if(dsDef !== undefined && dsDef !== null){
@@ -979,11 +980,68 @@ class schema{
         }
     }
 
+    /**
+     * `where` of a partial index: a condition object (1.43.0) is checked and
+     * compiled to the engine's predicate; the legacy SQL string is passed on
+     * unchanged. MySQL has no partial indexes and refuses either.
+     */
+    _indexWithPredicate(indexInfo){
+        indexInfo = this._indexKeys(indexInfo);
+        const where = indexInfo.where;
+        if(where === undefined || where === null || typeof where === 'string') return indexInfo;
+        const name = indexInfo.indexName === true ? `${indexInfo.tableName}.${indexInfo.columnName}` : indexInfo.indexName;
+        normalizeIndexPredicate(where, name);
+        if(this.context.isMySQL) return indexInfo;   // the MySQL builder refuses any where, with its reason
+        return { ...indexInfo, where: predicateSql(where, this._guardDialect()) };
+    }
+
+    /**
+     * createCompositeIndex columns may name a sort order and a collation per
+     * key (1.43.0): 'col' or { column: 'col', order: 'asc' | 'desc', collation: 'NOCASE' }.
+     * Names are checked identifiers; MySQL takes order, not collation (an index
+     * uses its column's collation there).
+     */
+    _indexKeys(indexInfo){
+        if(!Array.isArray(indexInfo.columns) || !indexInfo.columns.some(c => c && typeof c === 'object')) return indexInfo;
+        const ident = /^[A-Za-z_][A-Za-z0-9_]*$/;
+        const dialect = this._guardDialect();
+        const q = dialect === 'mysql' ? (n) => `\`${n}\`` : (n) => `"${n}"`;
+        const parts = indexInfo.columns.map(c => {
+            const key = typeof c === 'string' ? { column: c } : c;
+            if(!key || typeof key !== 'object') throw new Error(`masterrecord: index '${indexInfo.indexName}' columns are names or { column, order, collation }.`);
+            for(const k of Object.keys(key)) if(!['column', 'order', 'collation'].includes(k)) throw new Error(`masterrecord: index key has no option '${k}'.`);
+            if(typeof key.column !== 'string' || !ident.test(key.column)) throw new Error(`masterrecord: index column must be an identifier, got ${JSON.stringify(key.column)}.`);
+            const order = key.order === undefined ? 'asc' : String(key.order).toLowerCase();
+            if(!['asc', 'desc'].includes(order)) throw new Error(`masterrecord: index key order is 'asc' or 'desc', got ${JSON.stringify(key.order)}.`);
+            let sql = q(key.column);
+            if(key.collation !== undefined && key.collation !== null){
+                if(typeof key.collation !== 'string' || !ident.test(key.collation)) throw new Error(`masterrecord: index key collation must be an identifier, got ${JSON.stringify(key.collation)}.`);
+                if(dialect === 'mysql') throw new Error('masterrecord: MySQL indexes use their column\'s collation; an index key cannot name one.');
+                sql += ` COLLATE "${key.collation}"`;
+            }
+            if(order === 'desc') sql += ' DESC';
+            return { name: key.column, sql };
+        });
+        return { ...indexInfo, columns: parts.map(p => p.name), columnsSql: parts.map(p => p.sql).join(', ') };
+    }
+
+    /**
+     * Create a single-column index. `where` makes it partial (SQLite and
+     * PostgreSQL): a condition over the row's own columns, as createGuard's
+     * refuseWhen without exists — { column, isNull: false },
+     * { column, equals | notEquals: value }, { all | any: [...] }, { not }.
+     *
+     * @example
+     * await this.createIndex({ tableName: 'OrgCredit', columnName: 'idempotency_key',
+     *     indexName: 'idx_org_credit_idem', unique: true,
+     *     where: { column: 'idempotency_key', isNull: false } });
+     */
     async createIndex(indexInfo){
         await this._readyFor('createIndex');
         if(!indexInfo || !indexInfo.tableName){
             throw new Error(`masterrecord: createIndex requires { tableName, ... }, got ${JSON.stringify(indexInfo)}`);
         }
+        indexInfo = this._indexWithPredicate(indexInfo);
         {
             if(this.context.isSQLite){
                                 var queryBuilder = new sqliteQuery();
@@ -1034,11 +1092,16 @@ class schema{
         }
     }
 
+    /**
+     * Create an index over several columns; `where` as in createIndex. A
+     * column may be { column, order: 'desc', collation: 'NOCASE' } (1.43.0).
+     */
     async createCompositeIndex(indexInfo){
         await this._readyFor('createCompositeIndex');
         if(!indexInfo || !indexInfo.tableName){
             throw new Error(`masterrecord: createCompositeIndex requires { tableName, ... }, got ${JSON.stringify(indexInfo)}`);
         }
+        indexInfo = this._indexWithPredicate(indexInfo);
         {
             if(this.context.isSQLite){
                                 var queryBuilder = new sqliteQuery();
@@ -1148,6 +1211,37 @@ class schema{
         }
     }
 
+    /**
+     * Index the rows a table already holds in the full-text index made by
+     * createFullTextIndex (1.43.0). Idempotent: the result depends on the rows,
+     * not on what the index held before.
+     *
+     *   SQLite     FTS5 'rebuild' of the external-content table (<tableName>_fts,
+     *              or ftsTableName): rows written before the index existed, or
+     *              while its triggers were missing, become searchable.
+     *   PostgreSQL recompute the tsvector column of every row from `columns`
+     *              (and `config`, 'english' by default), as createFullTextIndex
+     *              does when it creates the index. `columns` is required.
+     *   MySQL      no-op: a FULLTEXT index covers existing rows from creation and
+     *              InnoDB maintains it.
+     *
+     * @param {{ tableName: string, columns?: string[], ftsTableName?: string, config?: string }} info
+     */
+    async rebuildFullTextIndex(info){
+        await this._readyFor('rebuildFullTextIndex');
+        if(!info || !info.tableName){
+            throw new Error('rebuildFullTextIndex requires { tableName }');
+        }
+        let builder;
+        if(this.context.isSQLite){ builder = new sqliteQuery(); }
+        else if(this.context.isMySQL){ builder = new sqlquery(); }
+        else if(this.context.isPostgres){ builder = new postgresQuery(); }
+        else { throw new Error('rebuildFullTextIndex: unsupported database engine'); }
+        for(const stmt of builder.rebuildFullTextIndex(info)){
+            await this.context._execute(stmt);
+        }
+    }
+
     _guardDialect(){
         return this.context.isSQLite ? 'sqlite' : this.context.isMySQL ? 'mysql' : 'postgres';
     }
@@ -1157,7 +1251,7 @@ class schema{
      * engine's trigger; see Migrations/guards.js for the condition forms and
      * what is created per engine). Replaces a guard of the same name.
      *
-     * @param {{ tableName: string, name: string, on?: ('insert'|'update')[], refuseWhen: true|object, message: string }} spec
+     * @param {{ tableName: string, name: string, on?: ('insert'|'update'|'delete')[], refuseWhen: true|object, message: string }} spec
      * @example
      * await this.createGuard({
      *     tableName: 'Workspace', name: 'vf_deleted_org_guard', on: ['insert', 'update'],

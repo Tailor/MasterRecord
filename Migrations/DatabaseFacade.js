@@ -12,6 +12,50 @@ const require = createRequire(import.meta.url);
 let PRODUCT_VERSION = null;
 try { PRODUCT_VERSION = require('../package.json').version; } catch (_) { PRODUCT_VERSION = null; }
 
+/** One listIndexes row, fields in a fixed order. */
+function indexRow(i) {
+    return {
+        name: String(i.name), table: String(i.table), unique: !!i.unique, columns: i.columns,
+        keys: i.keys, partial: i.predicate != null, predicate: i.predicate ?? null,
+        valid: i.valid !== false, ready: i.ready !== false, origin: i.origin,
+    };
+}
+
+/** The WHERE text of a SQLite CREATE INDEX statement, as written. */
+function sqlitePredicate(sql) {
+    if (!sql) return null;
+    // CREATE [UNIQUE] INDEX name ON table (cols...) WHERE predicate: the first ")" followed by WHERE closes the column list.
+    const m = /\)\s*WHERE\s+([\s\S]+)$/i.exec(sql);
+    return m ? m[1].trim() : null;
+}
+
+/**
+ * A column default as text: quotes, PostgreSQL casts and wrapping parentheses
+ * taken off a literal; NULL as null; an expression left as written.
+ */
+function normalizeDefault(raw, db) {
+    if (raw === null || raw === undefined) return null;
+    let t = String(raw).trim();
+    const balanced = (x) => {
+        let depth = 0;
+        for (let i = 0; i < x.length; i++) {
+            if (x[i] === '(') depth++;
+            else if (x[i] === ')') { depth--; if (depth === 0 && i < x.length - 1) return false; }
+        }
+        return depth === 0;
+    };
+    for (let guard = 0; guard < 8; guard++) {
+        const before = t;
+        if (db === 'postgres') t = t.replace(/::(?:"[^"]+"|[A-Za-z_][\w ]*?)(?:\[\])?$/, '').trim();
+        if (t.startsWith('(') && t.endsWith(')') && balanced(t)) t = t.slice(1, -1).trim();
+        if (t === before) break;
+    }
+    if (/^NULL$/i.test(t)) return null;
+    const quoted = /^'((?:[^']|'')*)'$/.exec(t);
+    if (quoted) return quoted[1].replace(/''/g, "'");
+    return t;
+}
+
 /**
  * Database-level operations for a context — EF's `context.Database`.
  *
@@ -197,7 +241,7 @@ class DatabaseFacade {
         throw new Error('masterrecord: this engine cannot run schema reads.');
     }
 
-    /** The tables of the current schema, sorted: ['Card', 'Order', ...]. */
+    /** The tables of the current schema, sorted: ['Card', 'Order', ...]. Base tables only: no views. */
     async listTables() {
         await this._ready();
         const db = this.__dbType();
@@ -208,67 +252,251 @@ class DatabaseFacade {
         return rows.map(r => String(r.name ?? r.NAME)).sort();
     }
 
-    /** Does this table exist? */
+    /**
+     * Every table and view of the current schema, sorted by name (1.43.0):
+     * [{ name, kind }], kind one of 'table', 'view', 'materialized view'
+     * (PostgreSQL) and 'foreign table' (PostgreSQL). A partitioned PostgreSQL
+     * table is a 'table'. SQLite's own sqlite_* tables are left out.
+     */
+    async listRelations() {
+        await this._ready();
+        const db = this.__dbType();
+        let rows;
+        if (db === 'postgres') {
+            rows = await this.__rows(
+                "SELECT c.relname::text AS name, CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' "
+                + "WHEN 'f' THEN 'foreign table' ELSE 'table' END AS kind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                + "WHERE n.nspname = ANY(current_schemas(false)) AND c.relkind IN ('r', 'p', 'v', 'm', 'f')");
+        } else if (db === 'mysql') {
+            rows = await this.__rows("SELECT table_name AS name, CASE WHEN table_type = 'BASE TABLE' THEN 'table' ELSE 'view' END AS kind FROM information_schema.tables WHERE table_schema = DATABASE()");
+        } else {
+            rows = await this.__rows("SELECT name, type AS kind FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'");
+        }
+        return rows.map(r => ({ name: String(r.name ?? r.NAME), kind: String(r.kind ?? r.KIND) }))
+            .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    }
+
+    /** The views of the current schema, sorted (1.43.0); PostgreSQL's materialized views included. */
+    async listViews() {
+        return (await this.listRelations()).filter(r => r.kind === 'view' || r.kind === 'materialized view').map(r => r.name);
+    }
+
+    /** 'table', 'view', 'materialized view', 'foreign table', or null when there is no such relation (1.43.0). */
+    async relationKind(name) {
+        const relations = await this.listRelations();
+        const wanted = String(name);
+        // MySQL on macOS/Windows (lower_case_table_names 1 or 2) reports some names in lower case.
+        const found = relations.find(r => r.name === wanted)
+            || (this.__dbType() === 'mysql' ? relations.find(r => r.name.toLowerCase() === wanted.toLowerCase()) : null);
+        return found ? found.kind : null;
+    }
+
+    /**
+     * Stored routines of the current schema, sorted (1.43.0): [{ name, kind }],
+     * kind 'function', 'procedure', 'aggregate' or 'window'. PostgreSQL leaves
+     * out what an extension installed; MySQL lists the database's functions and
+     * procedures; SQLite has no stored routines ([]).
+     */
+    async listRoutines() {
+        await this._ready();
+        const db = this.__dbType();
+        if (db === 'sqlite') return [];
+        let rows;
+        if (db === 'postgres') {
+            rows = await this.__rows(
+                "SELECT p.proname::text AS name, CASE p.prokind WHEN 'p' THEN 'procedure' WHEN 'a' THEN 'aggregate' WHEN 'w' THEN 'window' ELSE 'function' END AS kind "
+                + "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = ANY(current_schemas(false)) "
+                + "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')");
+        } else {
+            rows = await this.__rows("SELECT routine_name AS name, LOWER(routine_type) AS kind FROM information_schema.routines WHERE routine_schema = DATABASE()");
+        }
+        return rows.map(r => ({ name: String(r.name ?? r.NAME), kind: String(r.kind ?? r.KIND) }))
+            .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    }
+
+    /**
+     * User-defined types of the current schema, sorted (1.43.0): PostgreSQL
+     * enums, domains and ranges, [{ name, kind: 'enum' | 'domain' | 'range' }],
+     * leaving out what an extension installed. [] on MySQL and SQLite, which
+     * have none.
+     */
+    async listTypes() {
+        await this._ready();
+        if (this.__dbType() !== 'postgres') return [];
+        const rows = await this.__rows(
+            "SELECT t.typname::text AS name, CASE t.typtype WHEN 'e' THEN 'enum' WHEN 'd' THEN 'domain' ELSE 'range' END AS kind "
+            + "FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = ANY(current_schemas(false)) "
+            + "AND t.typtype IN ('e', 'd', 'r') "
+            + "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e')");
+        return rows.map(r => ({ name: String(r.name), kind: String(r.kind) }))
+            .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    }
+
+    /** Does this table exist? A base table: a view of that name is not one (see relationKind). */
     async tableExists(table) {
         await this._ready();
         return this.context._SQLEngine.tableExists(String(table));
     }
 
     /**
-     * The columns of a table, in order: [{ name, type, nullable }], where type is
-     * the database's own type in lower case ('integer', 'double precision', 'real',
-     * 'text', 'character varying', ...). [] when the table does not exist.
+     * The columns of a table, in order. [] when the table does not exist.
+     *   name        the column's name
+     *   type        the database's own type in lower case ('integer', 'double precision',
+     *               'real', 'text', 'character varying', ...)
+     *   nullable    true when it accepts NULL
+     *   primaryKey  true when it is (part of) the primary key (1.43.0)
+     *   default     the default as text (1.43.0): a literal's value without quotes or
+     *               casts ('draft', '0', 'true'), an expression as the engine writes it
+     *               (nextval('"T_id_seq"'::regclass), CURRENT_TIMESTAMP), null when
+     *               there is none or it is NULL
+     *   rawDefault  the engine's own text for the default, unchanged (1.43.0)
+     *   maxLength   the declared length of a character column (VARCHAR(n) -> n), else null (1.43.0)
      */
     async getColumns(table) {
         await this._ready();
         const t = String(table);
         const db = this.__dbType();
         if (db === 'postgres') {
-            const rows = await this.__rows('SELECT column_name AS name, data_type AS type, is_nullable AS nullable FROM information_schema.columns WHERE table_schema = ANY(current_schemas(false)) AND table_name = $1 ORDER BY ordinal_position', [t]);
-            return rows.map(r => ({ name: r.name, type: String(r.type).toLowerCase(), nullable: r.nullable === 'YES' }));
+            const rows = await this.__rows(
+                'SELECT c.column_name AS name, c.data_type AS type, c.is_nullable AS nullable, c.column_default AS dflt, '
+                + 'c.character_maximum_length AS maxlen, EXISTS (SELECT 1 FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid '
+                + 'AND a.attnum = ANY(i.indkey) WHERE i.indisprimary AND i.indrelid = (quote_ident(c.table_schema) || \'.\' || quote_ident(c.table_name))::regclass '
+                + 'AND a.attname = c.column_name) AS pk FROM information_schema.columns c '
+                + 'WHERE c.table_schema = ANY(current_schemas(false)) AND c.table_name = $1 ORDER BY c.ordinal_position', [t]);
+            return rows.map(r => ({
+                name: r.name, type: String(r.type).toLowerCase(), nullable: r.nullable === 'YES',
+                primaryKey: r.pk === true, default: normalizeDefault(r.dflt, 'postgres'), rawDefault: r.dflt ?? null,
+                maxLength: r.maxlen == null ? null : Number(r.maxlen),
+            }));
         }
         if (db === 'mysql') {
-            const rows = await this.__rows('SELECT column_name AS name, data_type AS type, is_nullable AS nullable FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? ORDER BY ordinal_position', [t]);
-            return rows.map(r => ({ name: r.name ?? r.NAME, type: String(r.type ?? r.TYPE).toLowerCase(), nullable: (r.nullable ?? r.NULLABLE) === 'YES' }));
+            const rows = await this.__rows(
+                'SELECT column_name AS name, data_type AS type, is_nullable AS nullable, column_default AS dflt, column_key AS colkey, '
+                + 'extra AS extra, character_maximum_length AS maxlen FROM information_schema.columns '
+                + 'WHERE table_schema = DATABASE() AND table_name = ? ORDER BY ordinal_position', [t]);
+            return rows.map(r => {
+                const type = String(r.type ?? r.TYPE).toLowerCase();
+                const dflt = r.dflt ?? r.DFLT ?? null;
+                const maxlen = r.maxlen ?? r.MAXLEN;
+                return {
+                    name: r.name ?? r.NAME, type, nullable: (r.nullable ?? r.NULLABLE) === 'YES',
+                    primaryKey: (r.colkey ?? r.COLKEY) === 'PRI',
+                    default: dflt === null ? null : String(dflt), rawDefault: dflt === null ? null : String(dflt),
+                    maxLength: (type === 'varchar' || type === 'char') && maxlen != null ? Number(maxlen) : null,
+                };
+            });
         }
         if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(t)) return [];
         const rows = await this.__rows(`PRAGMA table_info("${t}")`);
-        return rows.map(r => ({ name: r.name, type: String(r.type || '').toLowerCase(), nullable: !r.notnull }));
+        return rows.map(r => {
+            const len = /^\s*(?:var)?char(?:acter)?(?:\s+varying)?\s*\(\s*(\d+)\s*\)/i.exec(String(r.type || ''));
+            return {
+                name: r.name, type: String(r.type || '').toLowerCase(), nullable: !r.notnull,
+                primaryKey: Number(r.pk) > 0, default: normalizeDefault(r.dflt_value, 'sqlite'), rawDefault: r.dflt_value ?? null,
+                maxLength: len ? Number(len[1]) : null,
+            };
+        });
     }
 
-    /** The indexes of the current schema (or of one table): [{ name, table, unique }], primary keys left out. */
+    /**
+     * The indexes of the current schema (or of one table), sorted by table and
+     * name; primary keys left out.
+     *   name, table
+     *   unique      true for a unique index
+     *   columns     the indexed columns, in order (an expression has none)
+     *   keys        [{ column, order: 'asc' | 'desc', collation, prefixLength }] per key
+     *               (1.43.0): column null for an expression; collation null when the
+     *               key uses the column's own (SQLite BINARY, PostgreSQL the column's
+     *               collation), else its name; prefixLength the MySQL prefix length
+     *               (KEY (name(10))), else null
+     *   partial     true when the index has a predicate (1.43.0)
+     *   predicate   the predicate as the engine normalized it, read-only text
+     *               ('(idempotency_key IS NOT NULL)' on PostgreSQL, the WHERE text
+     *               as written on SQLite), null when not partial (1.43.0)
+     *   valid, ready  PostgreSQL's indisvalid / indisready (false while a
+     *               CREATE INDEX CONCURRENTLY is unfinished or failed); true on
+     *               SQLite and MySQL (1.43.0)
+     *   origin      'constraint' when a UNIQUE constraint made it (an inline
+     *               .unique(), SQLite's sqlite_autoindex_<table>_<n>, PostgreSQL's
+     *               <table>_<column>_key), else 'index'. MySQL does not tell the two
+     *               apart: 'index' (1.43.0)
+     * An inline UNIQUE is listed on every engine since 1.43.0 (SQLite left it out
+     * before). Its name differs per engine, so find it by table and columns:
+     *   (await ctx.database.listIndexes('T')).find(i => i.unique && i.columns.join() === 'launch_request_key')
+     */
     async listIndexes(table = null) {
         await this._ready();
         const db = this.__dbType();
-        let rows;
+        let out;
         if (db === 'postgres') {
-            rows = await this.__rows(
-                "SELECT ic.relname AS name, t.relname AS tbl, ix.indisunique AS uniq, "
+            const rows = await this.__rows(
+                "SELECT ic.relname AS name, t.relname AS tbl, ix.indisunique AS uniq, ix.indisvalid AS valid, ix.indisready AS ready, "
+                + "pg_get_expr(ix.indpred, ix.indrelid) AS pred, "
+                + "EXISTS (SELECT 1 FROM pg_constraint con WHERE con.conindid = ix.indexrelid AND con.conrelid = ix.indrelid) AS is_constraint, "
                 + "array_to_string(ARRAY(SELECT a.attname FROM unnest(ix.indkey) WITH ORDINALITY k(attnum, ord) "
-                + "JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum ORDER BY k.ord), ',') AS cols "
+                + "JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum ORDER BY k.ord), ',') AS cols, "
+                + "(SELECT json_agg(json_build_object('column', a.attname, 'desc', (ix.indoption[k.ord - 1] & 1) = 1, "
+                + "'collation', CASE WHEN ix.indcollation[k.ord - 1] = 0 OR a.attcollation = ix.indcollation[k.ord - 1] THEN NULL ELSE coll.collname END) ORDER BY k.ord) "
+                + "FROM unnest(ix.indkey) WITH ORDINALITY k(attnum, ord) "
+                + "LEFT JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum AND k.attnum > 0 "
+                + "LEFT JOIN pg_collation coll ON coll.oid = ix.indcollation[k.ord - 1] "
+                + "WHERE k.ord <= ix.indnkeyatts) AS keys "
                 + "FROM pg_index ix JOIN pg_class ic ON ic.oid = ix.indexrelid JOIN pg_class t ON t.oid = ix.indrelid "
                 + "JOIN pg_namespace n ON n.oid = t.relnamespace "
                 + "WHERE n.nspname = ANY(current_schemas(false)) AND NOT ix.indisprimary");
+            out = rows.map(r => {
+                const keys = (typeof r.keys === 'string' ? JSON.parse(r.keys) : r.keys) || [];
+                return indexRow({
+                    name: r.name, table: r.tbl, unique: r.uniq === true, columns: String(r.cols || '').split(',').filter(Boolean),
+                    keys: keys.map(k => ({ column: k.column ?? null, order: k.desc ? 'desc' : 'asc', collation: k.collation ?? null, prefixLength: null })),
+                    predicate: r.pred ?? null, valid: r.valid === true, ready: r.ready === true,
+                    origin: r.is_constraint === true ? 'constraint' : 'index',
+                });
+            });
         } else if (db === 'mysql') {
-            rows = await this.__rows(
-                "SELECT index_name AS name, table_name AS tbl, MIN(non_unique) = 0 AS uniq, "
-                + "GROUP_CONCAT(column_name ORDER BY seq_in_index SEPARATOR ',') AS cols "
-                + "FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name <> 'PRIMARY' "
-                + "GROUP BY index_name, table_name");
-        } else {
-            rows = await this.__rows("SELECT name, tbl_name AS tbl, sql FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_autoindex_%'");
+            const rows = await this.__rows(
+                "SELECT index_name AS name, table_name AS tbl, non_unique AS nonuniq, column_name AS col, seq_in_index AS seq, "
+                + "collation AS coll, sub_part AS prefix FROM information_schema.statistics "
+                + "WHERE table_schema = DATABASE() AND index_name <> 'PRIMARY' ORDER BY table_name, index_name, seq_in_index");
+            const byKey = new Map();
             for (const r of rows) {
-                r.uniq = /^\s*CREATE\s+UNIQUE/i.test(String(r.sql || ''));
-                const cols = await this.__rows('SELECT name FROM pragma_index_info(?) ORDER BY seqno', [String(r.name)]);
-                r.cols = cols.map(c => c.name).filter(n => n != null).join(',');
+                const name = String(r.name ?? r.NAME);
+                const tbl = String(r.tbl ?? r.TBL);
+                const key = `${tbl}\u0000${name}`;
+                if (!byKey.has(key)) byKey.set(key, { name, table: tbl, unique: true, columns: [], keys: [] });
+                const idx = byKey.get(key);
+                if (Number(r.nonuniq ?? r.NONUNIQ) !== 0) idx.unique = false;
+                const col = r.col ?? r.COL ?? null;
+                if (col != null) idx.columns.push(String(col));
+                const prefix = r.prefix ?? r.PREFIX;
+                idx.keys.push({ column: col == null ? null : String(col), order: (r.coll ?? r.COLL) === 'D' ? 'desc' : 'asc', collation: null, prefixLength: prefix == null ? null : Number(prefix) });
+            }
+            out = [...byKey.values()].map(i => indexRow({ ...i, predicate: null, valid: true, ready: true, origin: 'index' }));
+        } else {
+            const tables = await this.__rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'" + (table ? ' AND name = ?' : ''), table ? [String(table)] : []);
+            const sqlOf = new Map((await this.__rows("SELECT name, sql FROM sqlite_master WHERE type = 'index'")).map(r => [String(r.name), r.sql == null ? null : String(r.sql)]));
+            out = [];
+            for (const t of tables) {
+                const tbl = String(t.name);
+                for (const ix of await this.__rows('SELECT name, "unique" AS uniq, origin, partial FROM pragma_index_list(?)', [tbl])) {
+                    if (ix.origin === 'pk') continue;
+                    const xinfo = (await this.__rows('SELECT seqno, cid, name, "desc" AS dsc, coll, "key" AS iskey FROM pragma_index_xinfo(?) ORDER BY seqno', [String(ix.name)]))
+                        .filter(k => Number(k.iskey) === 1);
+                    const keys = xinfo.map(k => ({
+                        column: Number(k.cid) === -2 || k.name == null ? null : String(k.name),
+                        order: Number(k.dsc) === 1 ? 'desc' : 'asc',
+                        collation: k.coll == null || String(k.coll).toUpperCase() === 'BINARY' ? null : String(k.coll),
+                        prefixLength: null,
+                    }));
+                    out.push(indexRow({
+                        name: String(ix.name), table: tbl, unique: Number(ix.uniq) === 1,
+                        columns: keys.map(k => k.column).filter(n => n != null), keys,
+                        predicate: Number(ix.partial) === 1 ? sqlitePredicate(sqlOf.get(String(ix.name))) : null,
+                        valid: true, ready: true, origin: ix.origin === 'u' ? 'constraint' : 'index',
+                    }));
+                }
             }
         }
-        const out = rows.map(r => ({
-            name: String(r.name ?? r.NAME),
-            table: String(r.tbl ?? r.TBL),
-            unique: r.uniq === true || r.uniq === 1 || r.uniq === '1' || r.uniq === 't',
-            columns: String(r.cols ?? r.COLS ?? '').split(',').filter(Boolean),
-        }));
         return (table ? out.filter(i => i.table === String(table)) : out).sort((a, b) => (a.table + a.name).localeCompare(b.table + b.name));
     }
 
@@ -347,6 +575,74 @@ class DatabaseFacade {
             throw new Error('masterrecord: advisoryLock() holds the lock until the transaction ends; call it inside ctx.transaction(...).');
         }
         await engine._runWithParams('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [key]);
+    }
+
+    /**
+     * Lock tables until the current transaction ends (1.43.0), as LOCK TABLE
+     * would. Call it inside ctx.transaction(...) (or while the connection has
+     * a transaction open: see ctx.connectionInTransaction).
+     *
+     *   await ctx.database.lockTable(['Proof', 'ProofVersion'], { mode: 'share row exclusive' });
+     *
+     * mode: 'access share' | 'row share' | 'row exclusive' | 'share update exclusive'
+     *       | 'share' | 'share row exclusive' | 'exclusive' | 'access exclusive'
+     *       (PostgreSQL's lock modes; the default is 'access exclusive', as LOCK TABLE's)
+     *
+     * PostgreSQL  LOCK TABLE "a", "b" IN <MODE> MODE: held to COMMIT or ROLLBACK and
+     *             conflicting with every statement or lock the mode conflicts with,
+     *             whoever takes it (an advisory lock only excludes callers taking
+     *             the same advisory lock).
+     * SQLite      takes the database write lock now, if this transaction does not
+     *             hold it yet (as BEGIN IMMEDIATE would have): every other writer
+     *             waits (busy timeout) or gets SQLITE_BUSY until this transaction
+     *             ends. SQLite has one lock for the whole database, so every mode
+     *             is met for writers; readers are not blocked in WAL mode, so the
+     *             modes that exclude readers ('exclusive', 'access exclusive') are
+     *             met only for writers there.
+     * MySQL       throws: LOCK TABLES commits the open transaction in MySQL, so it
+     *             cannot be taken inside one. Use advisoryLock(name), or forUpdate()
+     *             on the rows the transaction reads.
+     *
+     * @param {string|string[]} tables
+     * @param {{ mode?: string }} [options]
+     */
+    async lockTable(tables, options = {}) {
+        await this._ready();
+        const list = Array.isArray(tables) ? tables : [tables];
+        if (!list.length) throw new TypeError('masterrecord: lockTable(tables) needs at least one table.');
+        for (const t of list) {
+            if (typeof t !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(t)) {
+                throw new TypeError(`masterrecord: lockTable table names are identifiers (letters, digits, underscore), got ${JSON.stringify(t)}.`);
+            }
+        }
+        if (!options || typeof options !== 'object' || Array.isArray(options)) throw new TypeError('masterrecord: lockTable options must be an object, e.g. { mode: \'share row exclusive\' }.');
+        for (const key of Object.keys(options)) if (key !== 'mode') throw new Error(`masterrecord: lockTable has no option '${key}'.`);
+        const modes = ['access share', 'row share', 'row exclusive', 'share update exclusive', 'share', 'share row exclusive', 'exclusive', 'access exclusive'];
+        const mode = options.mode === undefined ? 'access exclusive'
+            : typeof options.mode === 'string' ? options.mode.trim().toLowerCase().replace(/[\s_-]+/g, ' ') : options.mode;
+        if (!modes.includes(mode)) throw new Error(`masterrecord: unknown lockTable mode ${JSON.stringify(options.mode)} — use one of ${modes.map(m => `'${m}'`).join(', ')}.`);
+        const db = this.__dbType();
+        if (db === 'mysql') {
+            throw new Error('masterrecord: lockTable() is not supported on MySQL — LOCK TABLES commits the open transaction there. Use ctx.database.advisoryLock(name), or forUpdate() on the rows the transaction reads.');
+        }
+        const engine = this.context._SQLEngine;
+        if (!(engine && typeof engine.inTransaction === 'function' && engine.inTransaction())) {
+            throw new Error('masterrecord: lockTable() holds the lock until the transaction ends; call it inside ctx.transaction(...).');
+        }
+        for (const t of list) {
+            if (!(await engine.tableExists(t))) throw new Error(`masterrecord: lockTable — table '${t}' does not exist.`);
+        }
+        if (db === 'postgres') {
+            await engine._runWithParams(`LOCK TABLE ${list.map(t => `"${t}"`).join(', ')} IN ${mode.toUpperCase()} MODE`, []);
+            return;
+        }
+        if (db === 'sqlite') {
+            // A write that changes nothing still makes SQLite take the RESERVED
+            // (write) lock for the transaction; a no-op if it already holds it.
+            await engine._runWithParams(`DELETE FROM "${list[0]}" WHERE 0`, []);
+            return;
+        }
+        throw new Error('masterrecord: lockTable() is supported on PostgreSQL and SQLite.');
     }
 
     /** Migration ids recorded as applied, oldest first (EF: GetAppliedMigrations). */

@@ -7,6 +7,7 @@ import tools from './Tools.js';
 import crypto from 'node:crypto';
 import FieldTransformer from './Entity/fieldTransformer.js';
 import { logCommand } from './logging.js';
+import { checkFault } from './faults.js';
 
 class MySQLEngine {
 
@@ -408,7 +409,7 @@ class MySQLEngine {
         // blind-creates (a no-op on an existing table) and skips column syncs.
         let res;
         try {
-            const sql = `SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?`;
+            const sql = `SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND TABLE_TYPE = 'BASE TABLE'`;
             res = await this._runWithParams(sql, [tableName]);
         } catch (err) {
             throw new Error(`masterrecord: could not determine whether table '${tableName}' exists (MySQL introspection failed): ${err.message}`);
@@ -1221,7 +1222,9 @@ class MySQLEngine {
         const runner = this._txnConn || this.pool;
         const start = process.hrtime.bigint();
         try {
+            if (this.__mrFaults && this.__mrFaults.length) checkFault(this, query, 'before');
             const [results] = await runner.query(query);
+            if (this.__mrFaults && this.__mrFaults.length) checkFault(this, query, 'after');
             this._notifyCommand({ sql: query, params: [], durationMs: Number(process.hrtime.bigint() - start) / 1e6, engine: 'mysql', migration: true });
             return results;
         } catch (error) {
@@ -1248,7 +1251,9 @@ class MySQLEngine {
             const runner = this._txnConn || this.pool;
             const start = process.hrtime.bigint();
             try {
+                if (this.__mrFaults && this.__mrFaults.length) checkFault(this, query, 'before');
                 const [results] = await runner.execute(query, params);
+                if (this.__mrFaults && this.__mrFaults.length) checkFault(this, query, 'after');
                 this._notifyCommand({ sql: query, params, durationMs: Number(process.hrtime.bigint() - start) / 1e6, engine: 'mysql', migration: isMigration });
                 return results;
             } catch (error) {

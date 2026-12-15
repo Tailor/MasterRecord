@@ -170,7 +170,8 @@ for (const eng of ENGINES) {
             const base = { tableName: 'RgWorkspace', name: 'rg_lit', refuseWhen: true, message: 'm' };
             await assert.rejects(m.createGuard({ ...base, name: 'x; DROP TABLE y' }), /identifier/);
             await assert.rejects(m.createGuard({ ...base, tableName: 'Rg"Workspace' }), /identifier/);
-            await assert.rejects(m.createGuard({ ...base, on: ['delete'] }), /insert' and 'update'/);
+            // 'delete' is accepted since 1.43.0 (see introspection-locks.test.js); anything else is refused.
+            await assert.rejects(m.createGuard({ ...base, on: ['truncate'] }), /'insert', 'update' and 'delete'/);
             await assert.rejects(m.createGuard({ ...base, message: '' }), /message/);
             await assert.rejects(m.createGuard({ ...base, message: 'x'.repeat(129) }), /at most 128/);
             await assert.rejects(m.createGuard({ ...base, message: 'line\nbreak' }), /control characters/);

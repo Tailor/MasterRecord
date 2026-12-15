@@ -27,6 +27,7 @@ import FieldTransformer from './Entity/fieldTransformer.js';
 import { ConcurrencyError } from './errors.js';
 import { withRetry } from './resilience.js';
 import { log } from './logging.js';
+import { normalizeFault, addFault, clearFaults } from './faults.js';
 import { globSync } from 'glob';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -536,6 +537,10 @@ class context {
         this._ready = true;
         // 'command' listeners registered before the engine was up attach now.
         if (this._hasListeners('command')) this._attachCommandObserver();
+        // Faults injected before the engine was up attach now, too.
+        if (this.__pendingFaults && this.__pendingFaults.length) {
+            for (const p of this.__pendingFaults.splice(0)) p.attach(this._SQLEngine);
+        }
     }
 
     /**
@@ -3402,8 +3407,49 @@ class context {
     commitTransaction() { return this.commit(); }
     rollbackTransaction() { return this.rollback(); }
 
-    /** True while a user transaction (beginTransaction/transaction(fn)) is open. */
+    /** True while a user transaction (beginTransaction/transaction(fn)) is open on THIS context. */
     get inTransaction() { return !!this.__userTx; }
+
+    /**
+     * True while the connection this context uses has a transaction open,
+     * whoever opened it (1.43.0). PostgreSQL and MySQL contexts built from the
+     * same connection settings share one engine: a statement of context B runs
+     * inside a transaction that context A opened, while B's own
+     * `inTransaction` is false. On SQLite each context has its own connection,
+     * so this is also true while a transaction this context's connection began
+     * is open. False before the context has connected.
+     */
+    get connectionInTransaction() {
+        const eng = this._SQLEngine;
+        return !!(eng && typeof eng.inTransaction === 'function' && eng.inTransaction());
+    }
+
+    /**
+     * Tests: make the next matching statement on this context's connection fail
+     * (1.43.0), without replacing internals. See faults.js for the options:
+     *   ctx.injectFault({ op: 'addColumn', table: 'T', when: 'after', error: { message, code } })
+     *   ctx.injectFault({ op: 'write', times: Infinity, error: 'must not write' })
+     * Returns { hits, remaining, remove() }. ctx.clearFaults() removes them all.
+     */
+    injectFault(spec) {
+        const fault = normalizeFault(spec);
+        if (this._SQLEngine) return addFault(this._SQLEngine, fault);
+        // Not connected yet: attach when the engine is up (see _ensureReady).
+        let handle = null;
+        let removed = false;
+        (this.__pendingFaults ||= []).push({ attach: (eng) => { if (!removed) handle = addFault(eng, fault); } });
+        return {
+            get hits() { return fault.hits; },
+            get remaining() { return fault.remaining; },
+            remove: () => { removed = true; if (handle) handle.remove(); },
+        };
+    }
+
+    /** Remove every fault injected on this context's connection. */
+    clearFaults() {
+        this.__pendingFaults = [];
+        clearFaults(this._SQLEngine);
+    }
 
     /**
      * Run `fn(ctx)` inside a transaction: begin, run, commit — or roll back if

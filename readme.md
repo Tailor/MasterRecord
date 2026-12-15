@@ -773,6 +773,10 @@ const docs = await db.MemoryDoc
 for (const d of docs) console.log(d.__rank, d.title);
 ```
 
+A table that already held rows when the index was made: `await this.rebuildFullTextIndex({ tableName: 'MemoryDoc',
+columns: ['title', 'body'] })` indexes them (SQLite FTS5 `rebuild`; PostgreSQL recomputes the tsvector; MySQL no-op,
+1.43.0).
+
 `.search()` composes with `.where()`, `.take()`, `.skip()`, and `.orderBy()`. Engine-specific query syntax (FTS5's `NEAR` / prefix, Postgres `to_tsquery` operators, MySQL boolean mode), ranking semantics, and engine caveats are documented in [docs/FULL_TEXT_SEARCH.md](./docs/FULL_TEXT_SEARCH.md).
 
 ## Migrations
@@ -1042,6 +1046,32 @@ A SQLite connection stays pooled after the last context closes (`MR_POOL_IDLE_MS
 still names the same file, so a file deleted and created again at the same path gets a new connection (before 1.42 the
 first write failed "attempt to write a readonly database" for up to a minute). `await context.closeDatabase(file)` closes
 a file's pooled connection at once; it throws while a context is still open on the file.
+
+### Locks, transaction state and test faults (1.43.0)
+
+```javascript
+await db.transaction(async () => {
+    // PostgreSQL LOCK TABLE … IN SHARE ROW EXCLUSIVE MODE; SQLite: the write lock now; MySQL throws.
+    await db.database.lockTable(['Proof', 'ProofVersion'], { mode: 'share row exclusive' });
+    // …
+});
+
+other.inTransaction;            // false: other did not begin it
+other.connectionInTransaction;  // true when other shares the engine (PostgreSQL/MySQL, same settings) of a context in a transaction
+
+// Tests: the next ADD COLUMN on T runs and then fails, as a lost acknowledgement would.
+const fault = db.injectFault({ op: 'addColumn', table: 'T', when: 'after', error: { message: 'lost', code: 'ETIMEDOUT' } });
+db.injectFault({ op: 'write', times: Infinity, error: 'must not write' });   // every write fails until clearFaults()
+db.clearFaults();
+```
+
+### Reading the schema (1.43.0)
+
+`ctx.database.listRelations()` (`[{ name, kind }]`: table, view, materialized view, foreign table), `listViews()`,
+`relationKind(name)`, `listRoutines()`, `listTypes()`; `tableExists` answers base tables. `getColumns(t)` reports
+`primaryKey`, `default` (a literal's value as text), `rawDefault` and `maxLength`; `listIndexes(t)` reports per-key
+`order`/`collation`/`prefixLength`, `partial` + `predicate`, PostgreSQL `valid`/`ready` and `origin` (`'constraint'`
+for a UNIQUE constraint's index), and lists an inline `.unique()` on SQLite too. `db.string(n)` is VARCHAR(n).
 
 ### Query Result Caching
 
@@ -3145,7 +3175,9 @@ schema.addColumn({ tableName, name, type })
 schema.dropColumn({ tableName, name })
 schema.alterColumn({ tableName, table: { name, type, nullable, default } })
 schema.dropNotNull({ tableName, name })        // name may be a list; only NOT NULL changes (1.41.0)
-schema.createGuard({ tableName, name, on, refuseWhen, message })   // refuse writes declaratively (1.42.0)
+schema.createGuard({ tableName, name, on, refuseWhen, message })   // refuse writes declaratively (1.42.0); on: ['delete'] (1.43.0)
+schema.createIndex({ tableName, columnName, indexName, unique, where: { column, isNull: false } })   // partial index (1.43.0)
+schema.rebuildFullTextIndex({ tableName, columns })   // index rows the table already held (1.43.0)
 schema.dropGuard({ tableName, name })
 schema.renameColumn({ tableName, name, newName })
 schema.seed(tableName, data)

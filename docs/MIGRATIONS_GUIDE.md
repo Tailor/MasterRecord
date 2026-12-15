@@ -242,7 +242,8 @@ database configured, is an error.
 
 ### Row guards: refusing writes declaratively (`createGuard` / `dropGuard`)
 
-A row guard refuses an insert or update with an error, decided by a small declarative condition on the new row. It is
+A row guard refuses an insert, update or delete (1.43.0) with an error, decided by a small declarative condition on
+the row: the new row of an insert or update, the old row of a delete. It is
 compiled to each engine's trigger; no SQL text is accepted from you (names are checked identifiers, values are quoted
 literals).
 
@@ -271,20 +272,58 @@ await schema.createGuard({ tableName: 'WorkspaceMessage', name: 'no_inserts', on
 | `{ exists: { tableName, match: { theirColumn: 'newRowColumn' } } }` | a row of `tableName` matches on every pair; `notExists` for none |
 | `{ all: [...] }` / `{ any: [...] }` / `{ not: cond }` | AND / OR / NOT |
 
-`on` is `['insert', 'update']` by default. The message (at most 128 characters, MySQL's limit) is the message of the
+`on` is `['insert', 'update']` by default; add `'delete'` to refuse deletes (1.43.0). In a delete the condition reads
+the old row (`OLD`): `createGuard({ tableName: 'Proof', name: 'proof_keep_decided', on: ['delete'], refuseWhen:
+{ column: 'status', equals: 'approved' }, message: 'An approved proof stays' })`. The message (at most 128 characters, MySQL's limit) is the message of the
 error the refused statement throws, through `insert()`, `add()` + `saveChanges()`, `executeUpdate()` and tracked updates
 alike: SQLite `SQLITE_CONSTRAINT_TRIGGER`, MySQL errno 1644 / SQLSTATE 45000, PostgreSQL `P0001`.
 
 | Engine | What `createGuard` makes |
 |---|---|
-| SQLite | triggers `<name>_insert`, `<name>_update`: `BEFORE … WHEN <cond> BEGIN SELECT RAISE(ABORT, <message>); END` |
-| MySQL | triggers `<name>_insert`, `<name>_update`: `BEFORE … FOR EACH ROW BEGIN IF <cond> THEN SIGNAL SQLSTATE '45000' …; END IF; END` (sent over the text protocol: MySQL refuses trigger DDL as a prepared statement) |
-| PostgreSQL | function `<name>()` and trigger `<name>`: `BEFORE INSERT OR UPDATE … FOR EACH ROW`, `RAISE EXCEPTION USING MESSAGE = …` |
+| SQLite | triggers `<name>_insert`, `<name>_update`, `<name>_delete`: `BEFORE … WHEN <cond> BEGIN SELECT RAISE(ABORT, <message>); END` |
+| MySQL | triggers `<name>_insert`, `<name>_update`, `<name>_delete`: `BEFORE … FOR EACH ROW BEGIN IF <cond> THEN SIGNAL SQLSTATE '45000' …; END IF; END` (sent over the text protocol: MySQL refuses trigger DDL as a prepared statement) |
+| PostgreSQL | function `<name>()` and trigger `<name>`: `BEFORE INSERT OR UPDATE OR DELETE … FOR EACH ROW` (the events named), the condition over `NEW` or, for a delete, `OLD` (`TG_OP`), `RAISE EXCEPTION USING MESSAGE = …` |
 
 `createGuard` replaces a guard of the same name (its triggers are dropped first, so a changed `on` leaves nothing behind)
 and refuses a table that does not exist. `dropGuard` drops what `createGuard` made and does nothing when it is not there.
 Triggers written by hand with these names are replaced or dropped the same way: SQLite trigger names ignore case, so a
 guard named `g` also replaces `g_INSERT`.
+
+### Partial indexes: a declarative `where` (1.43.0)
+
+`createIndex` and `createCompositeIndex` take `where` as a condition over the indexed row, in the row-guard language
+without `exists`/`notExists`. masterrecord checks the names and quotes the values; SQLite and PostgreSQL get a partial
+index, MySQL (which has none) throws.
+
+```javascript
+await this.createIndex({ tableName: 'OrgCredit', columnName: 'idempotency_key', indexName: 'idx_org_credit_idem',
+    unique: true, where: { column: 'idempotency_key', isNull: false } });
+await this.createCompositeIndex({ tableName: 'Run', indexName: 'ix_run_open', columns: ['organization_id'],
+    where: { all: [{ column: 'status', notEquals: 'done' }, { not: { column: 'archived', equals: true } }] } });
+```
+
+A composite index's columns may name a sort order and a collation per key:
+`columns: ['room_id', { column: 'updated_at', order: 'desc' }, { column: 'title', collation: 'NOCASE' }]` (collation on
+SQLite and PostgreSQL; MySQL indexes use the column's collation and refuse one).
+
+`ctx.database.listIndexes()` then reports `partial: true` and the engine's normalized `predicate` text
+(`(idempotency_key IS NOT NULL)` on PostgreSQL, the WHERE as written on SQLite). A string `where` is still passed on
+unchanged for older migrations; it is SQL text, so new code uses the condition.
+
+### Reading the schema (`ctx.database`)
+
+| Call | Answer |
+|---|---|
+| `listTables()` | base tables, sorted |
+| `listRelations()` / `listViews()` / `relationKind(name)` (1.43.0) | `[{ name, kind }]` with kind `table`, `view`, `materialized view`, `foreign table`; view names; one kind or null |
+| `listRoutines()` / `listTypes()` (1.43.0) | stored functions and procedures; PostgreSQL enums, domains, ranges (extension members left out) |
+| `tableExists(name)` | a base table of that name (a view is not one, 1.43.0) |
+| `getColumns(table)` | `[{ name, type, nullable, primaryKey, default, rawDefault, maxLength }]` (the last four 1.43.0) |
+| `listIndexes(table?)` | `[{ name, table, unique, columns, keys, partial, predicate, valid, ready, origin }]` (primary keys left out; `keys` and later 1.43.0) |
+
+An inline `.unique()` is listed on every engine, under a different name on each (SQLite `sqlite_autoindex_<table>_<n>`,
+PostgreSQL `<table>_<column>_key`, MySQL the column's name): match it by table and columns, and `origin: 'constraint'`
+on SQLite and PostgreSQL. `keys[i]` is `{ column, order: 'asc' | 'desc', collation, prefixLength }`.
 
 ### Full-text search indexes
 
@@ -318,6 +357,17 @@ export default AddMemoryDocFts;
 - `columns` (string[], required) — columns to index
 - `indexName` (string, optional) — overrides the generated name (`idx_<table>_fts`)
 - `config` (string, optional) — Postgres-only `to_tsvector` config (defaults to `'english'`)
+
+**Rows that were there before the index (1.43.0).** On SQLite the FTS5 index made on a table that already holds rows
+finds only rows written afterwards. `rebuildFullTextIndex` indexes what the table holds, idempotently:
+
+```javascript
+await this.createFullTextIndex({ tableName: 'Document', columns: ['title', 'content'] });
+await this.rebuildFullTextIndex({ tableName: 'Document', columns: ['title', 'content'] });
+```
+
+SQLite runs FTS5 `'rebuild'`; PostgreSQL recomputes the tsvector column from `columns` (required there) and `config`,
+as creation does; MySQL needs nothing (a FULLTEXT index covers existing rows) and does nothing.
 
 Runtime querying uses the matching `.search({ in, query })` dbset method — see [FULL_TEXT_SEARCH.md](FULL_TEXT_SEARCH.md) for engine-specific query syntax and ranking caveats.
 

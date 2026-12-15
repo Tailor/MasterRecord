@@ -6,6 +6,7 @@ import { aggregateSql } from './QueryLanguage/aggregateSql.js';
 import tools from './Tools.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
 import { logCommand } from './logging.js';
+import { checkFault } from './faults.js';
 
 class SQLLiteEngine {
 
@@ -1568,7 +1569,9 @@ class SQLLiteEngine {
     _observed(sql, params, exec, extra){
         const start = process.hrtime.bigint();
         try {
+            if (this.__mrFaults && this.__mrFaults.length) checkFault(this, sql, 'before');
             const out = exec();
+            if (this.__mrFaults && this.__mrFaults.length) checkFault(this, sql, 'after');
             this._notifyCommand({ sql, params, durationMs: Number(process.hrtime.bigint() - start) / 1e6, engine: 'sqlite', ...(extra || {}) });
             return out;
         } catch (error) {

@@ -4,16 +4,18 @@
  * names are checked identifiers, values are literals masterrecord quotes, and
  * the condition is a small tree of objects.
  *
- *   createGuard({ tableName, name, on: ['insert', 'update'], refuseWhen, message })
+ *   createGuard({ tableName, name, on: ['insert', 'update', 'delete'], refuseWhen, message })
  *   dropGuard({ tableName, name })
  *
- * refuseWhen (the row is the new row of the insert or update, NEW in SQL):
+ * refuseWhen is a condition over "the row": the new row of an insert or
+ * update (NEW in SQL), the old row of a delete (OLD; 1.43.0). One guard may
+ * name all three events; each event reads its own row.
  *   true                                         always refuse
  *   { column, equals: value }                    NEW.column = value
  *   { column, notEquals: value }                 NEW.column <> value
  *   { column, isNull: true|false }               NEW.column IS [NOT] NULL
  *   { exists: { tableName, match: { theirColumn: 'newColumn', ... } } }
- *                                                a row of tableName whose theirColumn = NEW.newColumn (all pairs)
+ *                                                a row of tableName whose theirColumn = the row's newColumn (all pairs)
  *   { notExists: { tableName, match } }          no such row
  *   { all: [cond, ...] }                         every condition holds
  *   { any: [cond, ...] }                         at least one holds
@@ -22,12 +24,18 @@
  * (use isNull). value is a string, a finite number or a boolean.
  *
  * What is created, per engine (name is the guard's name):
- *   SQLite      one trigger per event: <name>_insert, <name>_update
+ *   SQLite      one trigger per event: <name>_insert, <name>_update, <name>_delete
  *               BEFORE <event> ON table [WHEN cond] BEGIN SELECT RAISE(ABORT, message); END
- *   MySQL       one trigger per event: <name>_insert, <name>_update
+ *   MySQL       one trigger per event: <name>_insert, <name>_update, <name>_delete
  *               BEFORE <event> ... FOR EACH ROW [IF cond THEN] SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = message
  *   PostgreSQL  a function <name>() and a trigger <name> on the table
- *               BEFORE INSERT OR UPDATE ... FOR EACH ROW: IF cond THEN RAISE EXCEPTION USING MESSAGE = message
+ *               BEFORE INSERT OR UPDATE OR DELETE ... FOR EACH ROW: the condition
+ *               over NEW (insert, update) or OLD (delete, chosen by TG_OP), then
+ *               RAISE EXCEPTION USING MESSAGE = message
+ *
+ * The same condition language, without exists/notExists, is the `where` of a
+ * partial index (schema.createIndex / createCompositeIndex, 1.43.0): see
+ * normalizeIndexPredicate and predicateSql.
  * The refused statement fails with an error whose message is the guard's
  * message on every engine (SQLite SQLITE_CONSTRAINT_TRIGGER, MySQL 1644 /
  * SQLSTATE 45000, PostgreSQL P0001).
@@ -37,7 +45,7 @@
  * either created and is a no-op when nothing is there.
  */
 
-const EVENTS = ['insert', 'update'];
+const EVENTS = ['insert', 'update', 'delete'];
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]{0,59}$/;
 const MESSAGE_MAX = 128;   // MySQL's MESSAGE_TEXT limit, applied on every engine
 
@@ -56,11 +64,11 @@ export function normalizeGuardSpec(spec, op) {
     if (op === 'dropGuard') return { tableName, name };
 
     const on = spec.on === undefined ? EVENTS : (Array.isArray(spec.on) ? spec.on : [spec.on]);
-    if (!on.length) throw new Error('masterrecord: createGuard on must name at least one of insert, update.');
+    if (!on.length) throw new Error('masterrecord: createGuard on must name at least one of insert, update, delete.');
     const events = [];
     for (const e of on) {
         const ev = typeof e === 'string' ? e.toLowerCase() : e;
-        if (!EVENTS.includes(ev)) throw new Error(`masterrecord: createGuard on accepts 'insert' and 'update', got ${JSON.stringify(e)}.`);
+        if (!EVENTS.includes(ev)) throw new Error(`masterrecord: createGuard on accepts 'insert', 'update' and 'delete', got ${JSON.stringify(e)}.`);
         if (!events.includes(ev)) events.push(ev);
     }
     if (typeof spec.message !== 'string' || !spec.message.trim()) throw new Error('masterrecord: createGuard requires a message (the error a refused write raises).');
@@ -85,8 +93,9 @@ function checkValue(v) {
     throw new Error(`masterrecord: guard values are strings, finite numbers or booleans (use isNull for NULL), got ${JSON.stringify(v)}.`);
 }
 
-function checkCondition(c) {
-    if (c === true) return;
+function checkCondition(c, opts = {}) {
+    const what = opts.what || 'guard';
+    if (c === true) { if (opts.noTrue) throw new Error(`masterrecord: an index where takes a condition, not true (leave where out for a full index).`); return; }
     if (!c || typeof c !== 'object' || Array.isArray(c)) {
         throw new Error(`masterrecord: guard condition must be true or an object, got ${JSON.stringify(c)}.`);
     }
@@ -104,6 +113,7 @@ function checkCondition(c) {
     if (keys.length !== 1) throw new Error(`masterrecord: a guard condition has one key (column, exists, notExists, all, any, not): ${JSON.stringify(c)}.`);
     const [k] = keys;
     if (k === 'exists' || k === 'notExists') {
+        if (opts.noExists) throw new Error(`masterrecord: an index where cannot use ${k} (a partial index reads its own row only): use column, all, any, not.`);
         const e = c[k];
         if (!e || typeof e !== 'object') throw new Error(`masterrecord: guard ${k} takes { tableName, match }.`);
         ident(e.tableName, `${k}.tableName`);
@@ -115,11 +125,11 @@ function checkCondition(c) {
     }
     if (k === 'all' || k === 'any') {
         if (!Array.isArray(c[k]) || !c[k].length) throw new Error(`masterrecord: guard ${k} takes a non-empty array of conditions.`);
-        c[k].forEach(checkCondition);
+        c[k].forEach(x => checkCondition(x, { ...opts, noTrue: false }));
         return;
     }
-    if (k === 'not') { checkCondition(c.not); return; }
-    throw new Error(`masterrecord: unknown guard condition '${k}' (column, exists, notExists, all, any, not).`);
+    if (k === 'not') { checkCondition(c.not, { ...opts, noTrue: false }); return; }
+    throw new Error(`masterrecord: unknown ${what} condition '${k}' (column, ${opts.noExists ? '' : 'exists, notExists, '}all, any, not).`);
 }
 
 const DIALECTS = {
@@ -146,14 +156,18 @@ function literal(d, v) {
     return String(v);
 }
 
-/** The condition as SQL over NEW, or null for `true` (always). */
-export function conditionSql(c, dialect) {
+/**
+ * The condition as SQL over `row` ('NEW', 'OLD', or '' for the row itself, as
+ * in an index predicate), or null for `true` (always).
+ */
+export function conditionSql(c, dialect, row = 'NEW') {
     const d = DIALECTS[dialect];
+    const ref = (col) => (row ? `${row}.${d.q(col)}` : d.q(col));
     if (c === true) return null;
     const walk = (x) => {
         if (x === true) return '1=1';
         if ('column' in x) {
-            const col = `NEW.${d.q(x.column)}`;
+            const col = ref(x.column);
             if ('isNull' in x) return `${col} IS ${x.isNull ? '' : 'NOT '}NULL`;
             if ('equals' in x) return `${col} = ${literal(d, x.equals)}`;
             return `${col} <> ${literal(d, x.notEquals)}`;
@@ -161,7 +175,7 @@ export function conditionSql(c, dialect) {
         if (x.exists || x.notExists) {
             const e = x.exists || x.notExists;
             const t = d.q(e.tableName);
-            const where = Object.entries(e.match).map(([theirs, mine]) => `${t}.${d.q(theirs)} = NEW.${d.q(mine)}`).join(' AND ');
+            const where = Object.entries(e.match).map(([theirs, mine]) => `${t}.${d.q(theirs)} = ${ref(mine)}`).join(' AND ');
             return `${x.notExists ? 'NOT ' : ''}EXISTS (SELECT 1 FROM ${t} WHERE ${where})`;
         }
         if (x.all) return `(${x.all.map(walk).join(' AND ')})`;
@@ -186,21 +200,48 @@ export function dropGuardStatements(spec, dialect) {
 /** Statements that create a guard (after dropGuardStatements). */
 export function createGuardStatements(spec, dialect) {
     const d = DIALECTS[dialect];
-    const cond = conditionSql(spec.refuseWhen, dialect);
+    const rowOf = (ev) => (ev === 'delete' ? 'OLD' : 'NEW');
+    const condFor = (ev) => conditionSql(spec.refuseWhen, dialect, rowOf(ev));
     const msg = literal(d, spec.message);
     const table = d.q(spec.tableName);
     if (dialect === 'postgres') {
         const fn = d.q(spec.name);
         const raise = `RAISE EXCEPTION USING MESSAGE = ${msg};`;
-        const body = cond ? `IF ${cond} THEN ${raise} END IF;` : raise;
+        const check = (cond) => (cond ? `IF ${cond} THEN ${raise} END IF;` : raise);
+        const writes = spec.events.filter(e => e !== 'delete');
+        const deletes = spec.events.includes('delete');
+        let body;
+        if (!deletes) body = `${check(condFor('insert'))} RETURN NEW;`;
+        else if (!writes.length) body = `${check(condFor('delete'))} RETURN OLD;`;
+        // A BEFORE DELETE trigger must return OLD (NULL would skip the delete), and NEW is NULL there.
+        else body = `IF TG_OP = 'DELETE' THEN ${check(condFor('delete'))} RETURN OLD; END IF; ${check(condFor('insert'))} RETURN NEW;`;
         return [
-            `CREATE OR REPLACE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS ${PG_TAG} BEGIN ${body} RETURN NEW; END; ${PG_TAG}`,
+            `CREATE OR REPLACE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS ${PG_TAG} BEGIN ${body} END; ${PG_TAG}`,
             `CREATE TRIGGER ${fn} BEFORE ${spec.events.map(e => e.toUpperCase()).join(' OR ')} ON ${table} FOR EACH ROW EXECUTE FUNCTION ${fn}()`,
         ];
     }
     if (dialect === 'mysql') {
         const signal = `SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = ${msg};`;
-        return spec.events.map(ev => `CREATE TRIGGER ${d.q(`${spec.name}_${ev}`)} BEFORE ${ev.toUpperCase()} ON ${table} FOR EACH ROW BEGIN ${cond ? `IF ${cond} THEN ${signal} END IF;` : signal} END`);
+        return spec.events.map(ev => { const cond = condFor(ev); return `CREATE TRIGGER ${d.q(`${spec.name}_${ev}`)} BEFORE ${ev.toUpperCase()} ON ${table} FOR EACH ROW BEGIN ${cond ? `IF ${cond} THEN ${signal} END IF;` : signal} END`; });
     }
-    return spec.events.map(ev => `CREATE TRIGGER ${d.q(`${spec.name}_${ev}`)} BEFORE ${ev.toUpperCase()} ON ${table}${cond ? ` WHEN ${cond}` : ''} BEGIN SELECT RAISE(ABORT, ${msg}); END`);
+    return spec.events.map(ev => { const cond = condFor(ev); return `CREATE TRIGGER ${d.q(`${spec.name}_${ev}`)} BEFORE ${ev.toUpperCase()} ON ${table}${cond ? ` WHEN ${cond}` : ''} BEGIN SELECT RAISE(ABORT, ${msg}); END`; });
+}
+
+/**
+ * Check a partial-index condition (1.43.0): the guard condition language
+ * without exists/notExists, over the indexed row's own columns.
+ *   { column, equals | notEquals: value } | { column, isNull: bool } | { all | any: [...] } | { not: cond }
+ */
+export function normalizeIndexPredicate(where, indexName) {
+    if (where === true) throw new Error(`masterrecord: index '${indexName}' where takes a condition, not true (leave where out for a full index).`);
+    if (!where || typeof where !== 'object' || Array.isArray(where)) {
+        throw new Error(`masterrecord: index '${indexName}' where must be a condition object such as { column: 'key', isNull: false }.`);
+    }
+    checkCondition(where, { what: 'index where', noExists: true, noTrue: true });
+    return where;
+}
+
+/** A checked partial-index condition as the dialect's predicate (columns unqualified). */
+export function predicateSql(where, dialect) {
+    return conditionSql(where, dialect, '');
 }
