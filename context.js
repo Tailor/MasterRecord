@@ -14,6 +14,7 @@
  */
 
 // Core dependencies
+import { AsyncLocalStorage } from 'node:async_hooks';
 import modelBuilder from './Entity/entityModelBuilder.js';
 import query from './QueryLanguage/queryMethods.js';
 import tools from './Tools.js';
@@ -28,6 +29,13 @@ import { ConcurrencyError } from './errors.js';
 import { withRetry } from './resilience.js';
 import { log } from './logging.js';
 import { normalizeFault, addFault, clearFaults } from './faults.js';
+
+// The transaction(fn) scopes the running code is inside, innermost first:
+// { engine, isolation, open, queue, pending, parent }. Contexts made from the same settings
+// share one connection (engine), so work another context does inside fn has to
+// join that transaction: waiting for it would wait forever (1.45.0).
+const _transactionScopes = new AsyncLocalStorage();
+
 import { globSync } from 'glob';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -2440,7 +2448,7 @@ class context {
     /** Run `fn` under the active retry policy (none -> once; in a user transaction -> once). */
     _execWithRetry(fn) {
         const cfg = (this.__retry !== undefined) ? this.__retry : context._defaultRetry;
-        if (!cfg || this.__userTx) return fn();
+        if (!cfg || this.__userTx || this._surroundingTransaction()) return fn();
         return withRetry(fn, {
             ...cfg,
             engine: this._engineName(),
@@ -2872,8 +2880,7 @@ class context {
             }
         }
 
-        this.__savepointSeq = (this.__savepointSeq || 0) + 1;
-        const sp = `mr_sp_${this.__savepointSeq}`;
+        const sp = this._nextSavepoint('mr_sp');
         await eng.savepoint(sp);
         try {
             const result = await attemptFn();
@@ -3249,15 +3256,13 @@ class context {
         // concurrent to serialize against yet.
         // If THIS context currently holds the engine lock (we're inside
         // ctx.transaction(fn) or between beginTransaction()/commit()), run the
-        // flush directly — re-entering the mutex would deadlock. The flush uses
-        // a SAVEPOINT in that case (see _saveChangesExclusive).
-        if (this.__engineLockDepth > 0) {
-            return this._saveChangesExclusive();
-        }
+        // flush directly — re-entering the mutex would deadlock. The same when
+        // another context's transaction(fn) is what we are inside. The flush uses
+        // a SAVEPOINT in those cases (see _unitOfWork, _saveChangesExclusive).
         // Retry policy (EF EnableRetryOnFailure) wraps the whole unit of work:
         // a failed attempt rolled back and left entities dirty, so re-running
         // the flush is safe.
-        return this._withEngineLock(() => this._execWithRetry(() => this._saveChangesExclusive()));
+        return this._unitOfWork(() => this._execWithRetry(() => this._saveChangesExclusive()));
     }
 
     /**
@@ -3279,6 +3284,62 @@ class context {
             async () => { try { return await fn(); } finally { release(); } }
         );
         return run;
+    }
+
+    /**
+     * Run one unit of work on this context's connection: directly when this
+     * context holds the engine lock, inside the transaction(fn) the caller is
+     * in when another context on the same connection opened it, and otherwise
+     * after the units of work queued before it.
+     */
+    _unitOfWork(fn) {
+        if (this.__engineLockDepth > 0) return fn();
+        const scope = this._surroundingTransaction();
+        return scope ? this._joinScope(scope, fn) : this._withEngineLock(fn);
+    }
+
+    /**
+     * The innermost open transaction(fn) on this context's connection that the
+     * running code is inside, whichever context opened it; null when none.
+     * Follows the async call chain, so a transaction another request has open
+     * on the same connection is never found (that one is waited for).
+     */
+    _surroundingTransaction() {
+        for (let scope = _transactionScopes.getStore(); scope; scope = scope.parent) {
+            if (scope.open && scope.engine === this._SQLEngine) return scope;
+        }
+        return null;
+    }
+
+    /**
+     * Run `fn` inside another context's open transaction. Joined work runs one
+     * at a time (savepoints nest, so two at once would release each other's),
+     * and the transaction waits for it before it ends. `fn` gets a scope of its
+     * own, so work it starts does not queue behind it.
+     */
+    _joinScope(scope, fn) {
+        const inner = { engine: scope.engine, isolation: scope.isolation, open: true, queue: Promise.resolve(), pending: new Set(), parent: scope };
+        const run = scope.queue.then(async () => {
+            try { return await _transactionScopes.run(inner, fn); } finally { await this._closeScope(inner); }
+        });
+        const settled = run.then(() => {}, () => {});
+        scope.queue = settled;
+        scope.pending.add(settled);
+        settled.then(() => scope.pending.delete(settled));
+        return run;
+    }
+
+    /** Let the work that joined a scope finish, then take no more. */
+    async _closeScope(scope) {
+        while (scope.pending.size) await Promise.all([...scope.pending]);
+        scope.open = false;
+    }
+
+    /** A savepoint name no other context on this connection is using. */
+    _nextSavepoint(prefix) {
+        const host = this._SQLEngine || this;
+        host.__savepointSeq = (host.__savepointSeq || 0) + 1;
+        return `${prefix}_${host.__savepointSeq}`;
     }
 
     // ---- Explicit transactions (EF Core: Database.BeginTransaction / savepoints) ----
@@ -3307,6 +3368,10 @@ class context {
         // lock SYNCHRONOUSLY below so a save issued right after this call (but
         // before the transaction began) cannot slip in ahead of it.
         if (!this._SQLEngine) await this._ensureReady();
+        // Inside another context's transaction(fn) on the same connection: join
+        // it. A connection has one transaction, so this one is a savepoint in it.
+        const surrounding = this._surroundingTransaction();
+        if (surrounding) return this._beginJoined(surrounding, txOptions);
         // Acquire the engine lock and keep it until commit/rollback.
         let acquired;
         const gate = new Promise(resolve => { acquired = resolve; });
@@ -3322,7 +3387,34 @@ class context {
             releaseLock();
             throw e;
         }
-        this.__userTx = { releaseLock, savepoints: 0 };
+        this.__userTx = { releaseLock, isolation: txOptions.isolation };
+        return this;
+    }
+
+    /**
+     * beginTransaction() inside another context's transaction(fn): a savepoint.
+     * commit() releases it and rollback() undoes back to it; the rows become
+     * permanent when the surrounding transaction commits.
+     */
+    async _beginJoined(scope, txOptions) {
+        if (txOptions.isolation && !this.isSQLite && txOptions.isolation !== scope.isolation) {
+            throw new Error(`masterrecord: cannot begin a '${txOptions.isolation}' transaction inside another context's transaction on the same connection — its isolation is set when it begins. Pass { isolation: '${txOptions.isolation}' } to the surrounding transaction.`);
+        }
+        let begun, releaseLock;
+        const gate = new Promise(resolve => { begun = resolve; });
+        const holding = new Promise(resolve => { releaseLock = resolve; });
+        this._joinScope(scope, () => { begun(); return holding; }).catch(() => {});
+        await gate;
+        const savepoint = this._nextSavepoint('mr_tx');
+        this.__engineLockDepth = (this.__engineLockDepth || 0) + 1;
+        try {
+            await this._SQLEngine.savepoint(savepoint);
+        } catch (e) {
+            this.__engineLockDepth--;
+            releaseLock();
+            throw e;
+        }
+        this.__userTx = { releaseLock, savepoint, isolation: scope.isolation };
         return this;
     }
 
@@ -3380,7 +3472,8 @@ class context {
         if (!this.__userTx) throw new Error('masterrecord: commit() called with no open transaction.');
         const tx = this.__userTx;
         try {
-            await this._SQLEngine.endTransaction();
+            if (tx.savepoint) await this._SQLEngine.releaseSavepoint(tx.savepoint);
+            else await this._SQLEngine.endTransaction();
         } finally {
             this.__userTx = null;
             this.__engineLockDepth--;
@@ -3394,7 +3487,8 @@ class context {
         if (!this.__userTx) throw new Error('masterrecord: rollback() called with no open transaction.');
         const tx = this.__userTx;
         try {
-            await this._SQLEngine.errorTransaction();
+            if (tx.savepoint) await this._SQLEngine.rollbackToSavepoint(tx.savepoint);
+            else await this._SQLEngine.errorTransaction();
         } finally {
             this.__userTx = null;
             this.__engineLockDepth--;
@@ -3459,6 +3553,11 @@ class context {
      *   await db.transaction(async () => { ... }, { isolation: 'repeatable read' });
      *   await fileDb.transaction(async () => { ... }, { lock: 'immediate' });   // SQLite
      *
+     * Other contexts on the same connection join it: what `fn` does through
+     * them (saves, insert, executeUpdate, their own transaction()) is part of
+     * this transaction and is undone with it. Only code called from `fn`
+     * joins; another request using the connection waits for this to end.
+     *
      * @example
      * await db.transaction(async (tx) => {
      *   tx.Account.add(a); await tx.saveChanges();
@@ -3468,8 +3567,13 @@ class context {
     async transaction(fn, options) {
         if (typeof fn !== 'function') throw new TypeError('masterrecord: transaction(fn) expects a function.');
         await this.beginTransaction(options);
+        const scope = {
+            engine: this._SQLEngine, isolation: this.__userTx.isolation, open: true,
+            queue: Promise.resolve(), pending: new Set(), parent: _transactionScopes.getStore() || null,
+        };
         try {
-            const result = await fn(this);
+            let result;
+            try { result = await _transactionScopes.run(scope, () => fn(this)); } finally { await this._closeScope(scope); }
             await this.commit();
             return result;
         } catch (error) {
@@ -3585,12 +3689,12 @@ class context {
             // Atomicity: wrap the change set in a single transaction so a partial
             // failure rolls it back.
             if (this.isSQLite || this.isMySQL || this.isPostgres) {
-                if (this.__userTx) {
-                    // Inside a user transaction (beginTransaction/transaction(fn)):
+                if (this.__userTx || this._surroundingTransaction()) {
+                    // Inside a user transaction (beginTransaction/transaction(fn), ours or the one we joined):
                     // do NOT begin/commit our own. Protect this flush with a
                     // SAVEPOINT so a failure rolls back only this save and
                     // leaves the outer transaction usable (EF semantics).
-                    const sp = `mr_save_${++this.__userTx.savepoints}`;
+                    const sp = this._nextSavepoint('mr_save');
                     await this._SQLEngine.savepoint(sp);
                     try {
                         await this._processTrackedEntities(changeSet);
@@ -4090,8 +4194,7 @@ class context {
             this._queryCache.invalidateTable(tableName);
             return (typeof this._SQLEngine.affectedRows === 'function') ? this._SQLEngine.affectedRows(result) : ids.length;
         };
-        const affected = (this.__engineLockDepth > 0) ? await run() : await this._withEngineLock(run);
-        return affected;
+        return this._unitOfWork(run);
     }
 
     /**

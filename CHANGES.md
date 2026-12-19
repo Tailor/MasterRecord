@@ -1,8 +1,29 @@
 # MasterRecord Changelog
 
+## v1.45.0 — contexts on one connection share its transaction; the database's clock
+
+**Fixed: a write of one context inside another context's `transaction(fn)` hung forever.**
+- **Before:** contexts made from the same settings share one connection and one queue for writes. In
+  `a.transaction(async () => { await b.Audit.insert(row) })`, `b` waited for `a`'s transaction to end and `a` waited for
+  `b`. No error, no timeout. Reads and `ctx.query()` did not wait, so raw SQL was the only way to write there.
+- **Now:** work that `fn` does through another context on the same connection joins the transaction: `insert`,
+  `upsert`, `saveChanges`, `executeUpdate`, `executeDelete`, `bulkDelete`. It commits or rolls back with it, and a
+  joined write that fails is undone alone.
+- **Nested transactions:** `b.transaction(fn)` or `b.beginTransaction()` in there becomes a savepoint: its rollback undoes
+  only its own work. Asking for another `isolation` than the surrounding transaction has throws.
+- **Who joins:** only code called from `fn` (it follows the async calls). Another request using the same connection waits
+  for the transaction to end, as before.
+- **Not awaited:** a write that `fn` starts without awaiting also joins when the transaction is still open, and the commit
+  waits for it. Before, it ran after the commit. Start work that must outlive a rollback after the transaction.
+- `beginTransaction()` without a function has no code to follow, so writes of other contexts between it and `commit()`
+  still wait. Use `transaction(fn)`.
+
+**New: `ctx.database.now()`**, the database server's clock in milliseconds, for leases and due times that hosts with
+different clocks share. It is the time of the call, also inside a transaction.
+
 ## v1.44.0 — a required text column that may be empty; lambdas in aggregates
 
-**New: `notNullable({ allowEmpty: true })`** (EF Core's `[Required(AllowEmptyStrings = true)]`).
+**New: `notNullable({ allowEmpty: true })`** (.NET's `[Required(AllowEmptyStrings = true)]`; EF Core itself never refuses a blank string on save).
 - **Before:** a `notNullable()` string column refused `''` and a string of spaces on `insert()`, `add()` +
   `saveChanges()` and tracked updates ("column body is a required Field"), with no way to say that an empty text is a
   real value. `upsert()` and `executeUpdate()` accepted it.
