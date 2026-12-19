@@ -425,6 +425,13 @@ class queryMethods{
     async max(field){ return this.__aggregate('MAX', field, null); }
 
     async __aggregate(fn, field, emptyValue){
+        // a column name, or a lambda naming one column: e => e.amount (1.44.0)
+        if (typeof field === 'function' || (typeof field === 'string' && field.includes('=>'))) {
+            const text = field.toString();
+            const single = /^\s*\(?\s*([A-Za-z_$][\w$]*)\s*\)?\s*=>\s*([A-Za-z_$][\w$]*)\s*\.\s*([A-Za-z_$][\w$]*)\s*;?\s*$/.exec(text);
+            if (!single || single[1] !== single[2]) throw new TypeError(`masterrecord: ${fn === 'SUM_LENGTH' ? 'sumLength' : fn.toLowerCase()}(${text}) takes a lambda that names one column, such as e => e.amount.`);
+            field = single[3];
+        }
         if (!field || typeof field !== 'string') throw new TypeError(`masterrecord: ${fn === 'SUM_LENGTH' ? 'sumLength' : fn.toLowerCase()}(field) requires a column name.`);
         const def = this.__entity[field];
         if (!def || typeof def !== 'object' || def.type === 'hasOne' || def.type === 'hasMany' || def.type === 'hasManyThrough') {

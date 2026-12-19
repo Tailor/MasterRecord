@@ -338,9 +338,25 @@ class EntityModel {
         return this; 
     }
 
-    notNullable(){
+    /**
+     * The column must have a value. A blank string ('' or only spaces) counts
+     * as missing, so a save refuses it; `notNullable({ allowEmpty: true })`
+     * (1.44.0, EF Core's `[Required(AllowEmptyStrings = true)]`) accepts it in
+     * a string or text column and still refuses null and undefined. The column
+     * is NOT NULL either way: the option changes no table and needs no migration.
+     */
+    notNullable(options){
+        if (options !== undefined) {
+            const isObject = options !== null && typeof options === 'object' && !Array.isArray(options);
+            const unknown = isObject ? Object.keys(options).filter((k) => k !== 'allowEmpty') : [];
+            if (!isObject || unknown.length || typeof options.allowEmpty !== 'boolean') {
+                throw new Error(`masterrecord: notNullable() on '${this.obj.name}' takes { allowEmpty: true | false }${unknown.length ? `, not '${unknown.join("', '")}'` : ''}.`);
+            }
+        }
         this.obj.nullable = false; // no
-        return this; 
+        if (options?.allowEmpty) this.obj.allowEmpty = true;
+        else delete this.obj.allowEmpty;
+        return this;
     }
 
     //allows you to stop lazy loading because lazy loading is added by default

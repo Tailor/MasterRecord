@@ -565,11 +565,9 @@ class InsertManager {
                             let hasValue = (realVal !== undefined && realVal !== null) ||
                                 (cleanVal !== undefined && cleanVal !== null);
 
-                            // For strings, empty string should be considered invalid for notNullable
+                            // A blank string is no value, unless the column says allowEmpty
                             const candidate = (realVal !== undefined && realVal !== null) ? realVal : cleanVal;
-                            if (typeof candidate === 'string' && candidate.trim() === '') {
-                                hasValue = false;
-                            }
+                            if (hasValue && tools.isMissingValue(currentEntity, candidate)) hasValue = false;
 
                             // Fallback: check backing field on tracked model if both reads were undefined/null
                             if (!hasValue && currentRealModel) {

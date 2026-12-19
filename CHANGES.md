@@ -1,5 +1,22 @@
 # MasterRecord Changelog
 
+## v1.44.0 — a required text column that may be empty; lambdas in aggregates
+
+**New: `notNullable({ allowEmpty: true })`** (EF Core's `[Required(AllowEmptyStrings = true)]`).
+- **Before:** a `notNullable()` string column refused `''` and a string of spaces on `insert()`, `add()` +
+  `saveChanges()` and tracked updates ("column body is a required Field"), with no way to say that an empty text is a
+  real value. `upsert()` and `executeUpdate()` accepted it.
+- **Now:** a string or text column declared `db.text().notNullable({ allowEmpty: true })` accepts a blank string on
+  every write path and stores it as written. `null` and `undefined` are still refused. Columns without the option
+  behave as before, and it has no effect on other column types.
+- **No migration:** the column is NOT NULL either way. The option is left out of the model snapshot, so adding or
+  removing it is not a schema change.
+- Any other option, or a value that is not a boolean, throws when the model is read.
+
+**New: `sum`, `avg`, `min`, `max`, `countDistinct` and `sumLength` take a lambda**, `countDistinct(e => e.job_id)`, like
+every other query method. Before, they took only the column's name and threw "requires a column name". A lambda that does
+anything but name one column throws.
+
 ## v1.43.0 — catalog reads, partial indexes, delete guards, string length, table locks, fault injection
 
 Each is declarative: none of these APIs accepts SQL text.
