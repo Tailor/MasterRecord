@@ -136,7 +136,9 @@ context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 | `ctx.dbset(Cat, { extends: Animal, discriminator?, value? })` | TPH (`HasDiscriminator().HasValue()`) | One table + discriminator; `ctx.Cat` filtered by type; `ctx.Animal` materializes derived types |
 | `(await post.tags).add(tag)` / `.remove(tag)`; `entry(e).collection(nav).add/remove/load`; `entry(e).reference(nav).load` | `Collection(n).Add/Remove/Load`, `Reference(n).Load` | Tracked; persisted by `saveChanges()` |
 
-Not yet supported: `groupBy()` over a join, joins on more than one column pair, `a || (b && c)` (`&&` binds first when parsing; write two queries).
+Not yet supported: `groupBy()` over a join, joins on more than one column pair.
+
+Conditions may nest to any depth: `a && (b || (c && !(d || e)))` (1.46.0). Precedence is JavaScript's: `!`, then `&&`, then `||`. As in SQL, a comparison with a `null` column is neither true nor false, so `!(u.age == $$)` leaves out rows whose `age` is null, like `u.age != $$`.
 
 ### Lambda Expression Functions
 

@@ -1,5 +1,26 @@
 # MasterRecord Changelog
 
+## v1.46.0 — conditions nest to any depth; misread conditions fixed
+
+**New: groups inside groups, as deep as you like**: `a || (b && (c || !(d && e)))`, in `where()`, `and()`, joins,
+subqueries, `executeUpdate()` and `executeDelete()`, the same on SQLite, MySQL and PostgreSQL. Before, a third level threw
+"nests groups too deeply", and only when the query ran.
+
+**Fixed, all silent before.** Check your conditions for these shapes when you upgrade:
+- **`!(a == 1)` ignored the `!`** and matched the rows where a IS 1. It is now `NOT (a = 1)`. `!(a || b)` and `!(a && b)`
+  work too, and `!!a` means `a`.
+- **`a && b || c` was read as `a && (b || c)`.** Precedence is now JavaScript's: `(a && b) || c`. This can match more rows
+  than before. Parentheses you wrote keep their meaning.
+- **A condition that could not be read was left out**, so `x => x.a == 1 && other` matched every row where a is 1, also
+  in `executeDelete()`. It now throws "cannot read the condition", as does an empty side of `&&` or `||`, and `!x.a == 1`,
+  which in JavaScript compares `!x.a`. `x => true` matches every row and `x => false` none (it matched every row).
+- **`!x.team || x.team.any($$)`** gave the `.any()` to the first condition on that column. Each `.any()` and `.like()`
+  now belongs to the condition it is written in.
+- A quoted value such as `'R && D'` or `'a || b'` is compared as written; its operator was turned into a word.
+
+As in SQL, a comparison with a null column is neither true nor false: `!(u.age == 1)` leaves out rows whose age is null,
+like `u.age != 1`.
+
 ## v1.45.0 — contexts on one connection share its transaction; the database's clock
 
 **Fixed: a write of one context inside another context's `transaction(fn)` hung forever.**

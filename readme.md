@@ -720,6 +720,11 @@ const results = await db.User
     .orderBy(u => u.name)
     .toList();
 
+// Groups nest to any depth, and ! negates a comparison or a whole group (1.46.0)
+const due = await db.Job
+    .where(j => j.overdue == 1 || (j.sent == 0 && (j.reason == null || !j.reason.any($$)) && !(j.paused == 1 || j.tries > $$)), ['waiting'], 5)
+    .toList();
+
 // Nullable checks (requires await)
 const usersWithoutEmail = await db.User
     .where(u => u.email == null)
