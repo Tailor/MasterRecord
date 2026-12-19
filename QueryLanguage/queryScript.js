@@ -3,6 +3,7 @@
 import tools from '../Tools.js';
 import QueryParameters from './queryParameters.js';
 import { parseArithmetic } from './arithSql.js';
+import { spellOperators, collapseSpaces, readConditions } from './conditionTree.js';
 
 // Escape special regex characters so user-supplied names can be safely
 // interpolated into RegExp constructors (prevents "Unmatched ')'" etc.)
@@ -158,7 +159,7 @@ class queryScript{
             };
         }
 
-        this.describeExpressionParts(cachedExpr[entityName]);
+        this.describeExpressionParts(cachedExpr[entityName], type === "where" || type === "and");
         this.describeExpressionPartsFunctions(cachedExpr[entityName], querySections.functions);
         if(type === "include" || type === "and"){
             obj[type].push(cachedExpr);
@@ -172,17 +173,13 @@ class queryScript{
                 const existingExprs = existingQuery.expressions || [];
                 const incomingExprs = (incomingQuery.expressions || []).map(e => ({...e}));
 
-                // Avoid OR-group id collisions across separate where calls by offsetting
-                // incoming group ids by the max existing group id.
+                // Group ids are counted per call: move the incoming ones past the existing ones.
                 let maxGroup = 0;
-                for(let i = 0; i < existingExprs.length; i++){
-                    const g = existingExprs[i] && existingExprs[i].group;
-                    if(typeof g === 'number' && g > maxGroup){ maxGroup = g; }
+                for(const e of existingExprs){
+                    for(const g of e.path || []){ if(g.id > maxGroup){ maxGroup = g.id; } }
                 }
-                for(let i = 0; i < incomingExprs.length; i++){
-                    if(typeof incomingExprs[i].group === 'number'){
-                        incomingExprs[i].group = incomingExprs[i].group + maxGroup;
-                    }
+                for(const e of incomingExprs){
+                    if(e.path){ e.path = e.path.map(g => ({ ...g, id: g.id + maxGroup })); }
                 }
 
                 existingQuery.expressions = existingExprs.concat(incomingExprs);
@@ -245,7 +242,7 @@ class queryScript{
     OPERATORS_REGEX(entityName){
         // Prefer longest operators first to avoid partially matching '>' in '>=' and leaving '=' in the argument
         return  new RegExp("(?:^|[^\\w\\d])" + escapeRegExp(entityName)
-        + "\\.((?:\\.?[\\w\\d_\\$]+)+)(?:\\((.*?)\\))?(?:\\s*((?:===)|(?:!==)|(?:<=)|(?:>=)|(?:==)|(?:!=)|(?:in)|>|<|(?:=))\\s*(.*))?")
+        + "\\.((?:\\.?[\\w\\d_\\$]+)+)(?:\\((.*?)\\))?(?:\\s*((?:===)|(?:!==)|(?:<=)|(?:>=)|(?:==)|(?:!=)|(?:in)|>|<|(?:=))\\s*(.*))?", "s")
     }
 
 
@@ -264,10 +261,8 @@ class queryScript{
             parts[part.name] = part;
         }
         // Normalize logical operators and add spacing so we can safely split by tokens
-        part.inside = part.inside.replaceAll("&&", " and ");
-        part.query = part.query.replaceAll("&&", " and ");
-        part.inside = part.inside.replaceAll("||", " or ");
-        part.query = part.query.replaceAll("||", " or ");
+        part.inside = spellOperators(part.inside);
+        part.query = spellOperators(part.query);
 
         return parts;
     }
@@ -321,28 +316,14 @@ class queryScript{
     }
 
     findExpression(fieldName, expression){
-        // loop through and find expression
-        // The first condition on this column that no function (.any, .like)
-        // has claimed yet: functions are applied in the order they appear, so
-        // `c.board_id.any($$) && !c.board_id.any($$)` gives each its own.
-        // `x == null || !x.any($$)`: the call left a bare `x` atom (func 'exists');
-        // that atom is the one to claim, not an earlier comparison on x.
-        for (const key in expression) {
-           const e = expression[key];
-           if(e.field === fieldName && !e.isFunction && e.func === 'exists' && e.arg === undefined){
-            return e
-           }
+        // The calls (.any, .like) were taken out of the text in the order written
+        // and left a marked condition each: the first one still unclaimed is this call's.
+        // By mark, not by column: in `!r.team || r.team.any($$)` the first
+        // condition on team is no call.
+        for (const e of expression) {
+           if(e.call && !e.isFunction && e.field === fieldName) return e;
         }
-        for (const key in expression) {
-           if(expression[key].field === fieldName && !expression[key].isFunction){
-            return expression[key]
-           }
-        }
-        for (const key in expression) {
-           if(expression[key].field === fieldName){
-            return expression[key]
-           }
-        }
+        return expression.find(e => e.field === fieldName && !e.isFunction) || expression.find(e => e.field === fieldName);
     }
 
     describeExpressionPartsFunctions(cachedExpr, functions){
@@ -445,164 +426,79 @@ class queryScript{
         
     }
 
-    describeExpressionParts(parts) {
-        if(parts.query) {
-            let  match, fields, func, arg;
-            const part = {};
-            part.inside = parts.query.query;
-            part.expressions = [];
-            const partQuery = part.inside;
-            const entity =  this.getEntity(partQuery);
-            const exprPartRegExp = this.OPERATORS_REGEX(entity);
-            // check if query contains an AND.
-            // Drop the lambda head (`r =>` or `(r) =>`) so a first segment
-            // like `(a or b)` starts with its parenthesis.
-            const normalized = partQuery.replace(/\s+/g, ' ').trim().replace(/^(?:\([^)]*\)|[\w$]+)\s*=>\s*/, '');
-            // Split on AND, then each AND segment on OR, only at the top level
-            // (outside parentheses and quotes). An OR term may itself be a
-            // parenthesised AND (`a || (b && c)`): its atoms share a `sub` id
-            // and the engines write them as one `(b and c)` term.
-            const splitByAnd = this.splitTopLevel(normalized, 'and');
-            let groupId = 0;
-            let subId = 0;
-            for (const splitAnds in splitByAnd) {
-                // `a && (b || c)`: the AND segment is `(b or c)`. Strip the
-                // parentheses that wrap the whole segment before splitting it on OR.
-                const token = this.stripWrappingParens(splitByAnd[splitAnds]);
-                const orTerms = this.splitTopLevel(token, 'or');
-                const hasOrGroup = orTerms.length > 1;
-                const currentGroup = hasOrGroup ? (++groupId) : null;
-                const orParts = [];
-                for (const term of orTerms){
-                    const inner = this.stripWrappingParens(term);
-                    const ands = this.splitTopLevel(inner, 'and');
-                    // `(a && b)` on its own is just two AND conditions; inside an
-                    // OR group its atoms share a `sub` id.
-                    const sub = hasOrGroup && ands.length > 1 ? ++subId : null;
-                    for (const atom of ands){
-                        const bare = this.stripWrappingParens(atom);
-                        if (this.splitTopLevel(bare, 'or').length > 1 || this.splitTopLevel(bare, 'and').length > 1) {
-                            throw new Error(`masterrecord: the condition '${partQuery.trim()}' nests groups too deeply. One level is supported: a && (b || c) and a || (b && c). Split it into two where()/and() calls.`);
-                        }
-                        orParts.push({ text: bare, sub });
-                    }
-                }
-                for (const idx in orParts){
-                    let segment = orParts[idx].text;
-                    const segSub = orParts[idx].sub;
-                    // strip wrapping parentheses pairs repeatedly
-                    segment = segment.trim();
-                    while(segment.startsWith('(') && segment.endsWith(')')){
-                        segment = segment.slice(1, -1).trim();
-                    }
-                    // detect unary negation like '!r.field'
-                    let isNegated = false;
-                    const negationMatch = segment.match(/^\s*!+\s*/);
-                    if(negationMatch){
-                        isNegated = true;
-                        segment = segment.replace(/^\s*!+\s*/, '');
-                        // `!(a + b >= c)`: the parentheses follow the `!`.
-                        if (segment.startsWith('(')) segment = this.stripWrappingParens(segment).trim();
-                    }
-                    // Arithmetic (`b.used + b.held + $$ <= b.limit`) or a value on the
-                    // left (`$$ > b.used`). Throws for a condition it cannot read,
-                    // which the pattern below would otherwise cut short silently.
-                    const arith = parseArithmetic(segment, entity);
-                    if (arith) {
-                        if (isNegated) arith.negate = true;
-                        part.entity = entity;
-                        const col = arith.left.concat(arith.right).find(t => t.column);
-                        const exprObj = { field: col ? col.column : 'id', func: 'arith', arg: undefined, arith };
-                        if(currentGroup){ exprObj.group = currentGroup; }
-                        if(currentGroup && segSub){ exprObj.sub = segSub; }
-                        part.expressions.push(exprObj);
-                        parts.query = part;
-                        continue;
-                    }
-                    if ((match = segment.match(exprPartRegExp))) {
-                        fields = match[1].split(".");
-                        func = (match[2] ? fields[fields.length - 1] : (match[3] || "exists"));
-                        if (func === "==" || func === "===") {
-                            func = "=";
-                        }
-                        else if (func === "!==") {
-                            func = "!=";
-                        }
-                        arg = match[2] || match[4];
-                        // `r.used < r.limit`: the right side is another column of the same row.
-                        let argColumn = null;
-                        if (!match[2] && typeof arg === 'string') {
-                            const cm = arg.trim().match(new RegExp('^' + escapeRegExp(entity) + '\\.([A-Za-z_][A-Za-z0-9_]*)$'));
-                            if (cm) argColumn = cm[1];
-                        }
-                        if (arg === "true" || arg === "false") {
-                            arg = arg === "true";
-                        }
-                        else if (arg && arg.charAt(0) === arg.charAt(arg.length - 1) && (arg.charAt(0) === "'" || arg.charAt(0) === '"')) {
-                            arg = arg.slice(1, -1);
-                        }
-                        part.entity = entity;
-                        const exprObj = {
-                            field: fields[0],
-                            func : func.toLowerCase(),
-                            arg : arg
-                        };
-                        // For bare field checks (exists) without explicit arg, carry negation forward
-                        if(exprObj.func === 'exists' && typeof exprObj.arg === 'undefined' && isNegated){
-                            exprObj.negate = true;
-                        }
-                        if(argColumn){ exprObj.argColumn = argColumn; }
-                        if(currentGroup){ exprObj.group = currentGroup; }
-                        if(currentGroup && segSub){ exprObj.sub = segSub; }
-                        part.expressions.push(exprObj);
-                        parts.query =  part;
-                    }
-                }
+    /**
+     * The conditions of a where()/and(), each with the groups it stands in (see
+     * conditionTree.js). `isCondition` is false for select/include/orderBy, whose
+     * lambda names columns: there a part that is no condition is passed over. In a
+     * condition it throws, for leaving it out would match more rows than written.
+     */
+    describeExpressionParts(parts, isCondition = false) {
+        if(!parts.query) return parts;
+        const part = { inside: parts.query.query, expressions: [] };
+        const entity = this.getEntity(part.inside);
+        const exprPartRegExp = this.OPERATORS_REGEX(entity);
+        // Drop the lambda head (`r =>` or `(r) =>`).
+        const normalized = collapseSpaces(part.inside).replace(/^(?:\([^)]*\)|[\w$]+)\s*=>\s*/, '');
+        for(const { text: segment, negate, path } of readConditions(normalized, part.inside)){
+            const exprObj = this.describeCondition(segment, negate, entity, exprPartRegExp);
+            if(!exprObj){
+                if(isCondition) throw new Error(`masterrecord: cannot read the condition '${segment}' in '${part.inside.trim()}'. It must name a column of '${entity}'.`);
+                continue;
             }
+            if(path.length){ exprObj.path = path; }
+            part.entity = entity;
+            part.expressions.push(exprObj);
+            parts.query = part;
         }
-
         return parts;
     }
 
-    /**
-     * Split `text` on the word `and` / `or` where it stands outside any
-     * parentheses and quotes: 'a and (b or c)' on 'or' -> ['a and (b or c)'].
-     */
-    splitTopLevel(text, word){
-        const out = [];
-        const t = String(text);
-        const needle = ` ${word} `;
-        let depth = 0, quote = null, start = 0;
-        for(let i = 0; i < t.length; i++){
-            const ch = t[i];
-            if(quote){ if(ch === quote && t[i - 1] !== '\\') quote = null; continue; }
-            if(ch === "'" || ch === '"' || ch === '`'){ quote = ch; continue; }
-            if(ch === '(') depth++;
-            else if(ch === ')') depth--;
-            else if(depth === 0 && t.startsWith(needle, i)){
-                out.push(t.slice(start, i));
-                start = i + needle.length;
-                i = start - 1;
-            }
+    /** One condition (no && or ||, its `!` already taken off into `negate`), or null when it is none. */
+    describeCondition(segment, negate, entity, exprPartRegExp) {
+        // `r => true` is every row, `r => false` is none.
+        if(segment === 'true' || segment === 'false'){
+            const all = (segment === 'true') !== negate;
+            return { field: 'id', func: 'arith', arg: undefined, arith: { op: '==', left: [{ number: '1' }], right: [{ number: all ? '1' : '0' }] } };
         }
-        out.push(t.slice(start));
-        return out.map(s => s.trim()).filter(s => s.length);
-    }
-
-    /** `(x)` -> `x`, repeatedly, only when the first parenthesis closes at the end. */
-    stripWrappingParens(text){
-        let t = String(text).trim();
-        while(t.startsWith('(') && t.endsWith(')')){
-            let depth = 0, wrapsAll = true;
-            for(let i = 0; i < t.length; i++){
-                if(t[i] === '(') depth++;
-                else if(t[i] === ')') depth--;
-                if(depth === 0 && i < t.length - 1){ wrapsAll = false; break; }
-            }
-            if(!wrapsAll) break;
-            t = t.slice(1, -1).trim();
+        // Arithmetic (`b.used + b.held + $$ <= b.limit`) or a value on the
+        // left (`$$ > b.used`). Throws for a condition it cannot read,
+        // which the pattern below would otherwise cut short silently.
+        const arith = parseArithmetic(segment, entity);
+        if(arith){
+            if(negate) arith.negate = true;
+            const col = arith.left.concat(arith.right).find(t => t.column);
+            return { field: col ? col.column : 'id', func: 'arith', arg: undefined, arith };
         }
-        return t;
+        const match = segment.match(exprPartRegExp);
+        if(!match) return null;
+        const fields = match[1].split(".");
+        let func = (match[2] ? fields[fields.length - 1] : (match[3] || "exists"));
+        if(func === "==" || func === "==="){ func = "="; }
+        else if(func === "!=="){ func = "!="; }
+        let arg = match[2] || match[4];
+        // `r.used < r.limit`: the right side is another column of the same row.
+        let argColumn = null;
+        if(!match[2] && typeof arg === 'string'){
+            const cm = arg.trim().match(new RegExp('^' + escapeRegExp(entity) + '\\.([A-Za-z_][A-Za-z0-9_]*)$'));
+            if(cm) argColumn = cm[1];
+        }
+        if(arg === "true" || arg === "false"){
+            arg = arg === "true";
+        }
+        else if(arg && arg.charAt(0) === arg.charAt(arg.length - 1) && (arg.charAt(0) === "'" || arg.charAt(0) === '"')){
+            arg = arg.slice(1, -1);
+        }
+        const exprObj = { field: fields[0], func: func.toLowerCase(), arg };
+        if(argColumn){ exprObj.argColumn = argColumn; }
+        // getFunctionsInQuery() wrote a call such as r.team.any(…) as r.team.func.
+        if(fields.length > 1 && fields[fields.length - 1] === 'func'){ exprObj.call = true; }
+        if(negate){
+            // `!r.x` is IS NULL, and the .any()/.like() applied to it later turns into NOT IN / NOT LIKE.
+            // `!(r.x == 1)` is NOT (…).
+            if(exprObj.func === 'exists' && exprObj.arg === undefined) exprObj.negate = true;
+            else exprObj.not = true;
+        }
+        return exprObj;
     }
 
     getEntity(str){

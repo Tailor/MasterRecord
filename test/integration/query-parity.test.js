@@ -133,11 +133,6 @@ for (const eng of ENGINES) {
         assert.equal(m, 2);
     });
 
-    test(`[${eng.name}] a group nested two levels deep is refused with a clear error`, { skip }, async () => {
-        const c = await ready();
-        await assert.rejects(async () => c.Item.where('r => r.value == $$ || (r.value == $$ && (r.id == $$ || r.id == $$))', 1, 2, 3, 4).toList(), /nests groups too deeply/);
-    });
-
     test(`[${eng.name}] an || group in and() matches either side`, { skip }, async () => {
         assert.deepEqual(values(await (await scoped()).and('r => r.metric == $$ || r.metric == $$', 'a', 'c').toList()), [1, 4]);
     });
