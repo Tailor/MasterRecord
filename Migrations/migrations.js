@@ -477,6 +477,13 @@ class Migrations{
                         //     entity[key].name = entity[key].foreignKey;
                         // }
                         newObj[key] = entity[key];
+                        // allowEmpty is a rule for saves, not part of the table: in the
+                        // snapshot it would read as a changed column
+                        if (entity[key] && entity[key].allowEmpty !== undefined) {
+                            const { allowEmpty, ...column } = entity[key];
+                            void allowEmpty;
+                            newObj[key] = column;
+                        }
                     }
                 }
             }

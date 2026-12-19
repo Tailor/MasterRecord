@@ -935,8 +935,7 @@ class SQLLiteEngine {
 					default:
 						persistedValue = (model.__entity[fieldName] && model.__entity[fieldName].relationshipType === "belongsTo") ? tools.foreignKeyValue(model, fieldName) : model[fieldName];
 				}
-				const isEmptyString = (typeof persistedValue === 'string') && (persistedValue.trim() === '');
-				if(persistedValue === undefined || persistedValue === null || isEmptyString){
+				if(tools.isMissingValue(entityDef, persistedValue)){
 					throw `Entity ${model.__entity.__name} column ${fieldName} is a required Field`;
 				}
 			}
@@ -1051,8 +1050,7 @@ class SQLLiteEngine {
                 if(persistedValue === undefined){
                     persistedValue = (model.__entity[fieldName] && model.__entity[fieldName].relationshipType === "belongsTo") ? tools.foreignKeyValue(model, fieldName) : model[fieldName];
                 }
-                const isEmptyString = (typeof persistedValue === 'string') && (persistedValue.trim() === '');
-                if(persistedValue === undefined || persistedValue === null || isEmptyString){
+                if(tools.isMissingValue(entityDef, persistedValue)){
                     throw `Entity ${model.__entity.__name} column ${fieldName} is a required Field`;
                 }
             }

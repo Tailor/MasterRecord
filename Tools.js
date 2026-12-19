@@ -107,6 +107,17 @@ class Tools{
         return {};
     }
 
+    /**
+     * Whether `value` leaves a required (notNullable) column without a value:
+     * null, undefined, or a blank string unless the string/text column was
+     * declared `notNullable({ allowEmpty: true })`.
+     */
+    static isMissingValue(columnDef, value) {
+        if (value === undefined || value === null) return true;
+        if (typeof value !== 'string' || value.trim() !== '') return false;
+        return !(columnDef && columnDef.allowEmpty === true && /^(string|text|mediumtext|longtext)$/.test(columnDef.type));
+    }
+
     static clearAllProto(proto){
 
         const newproto = {}

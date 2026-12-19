@@ -1956,7 +1956,8 @@ class User {
 
 ### Available Constraint Methods
 
-- `.notNullable()` - Column cannot be NULL
+- `.notNullable()` - Column cannot be NULL; a save also refuses a blank string
+- `.notNullable({ allowEmpty: true })` - Column cannot be NULL, but a string or text column may hold `''` (1.44.0)
 - `.nullable()` - Column can be NULL (default)
 - `.unique()` - Unique constraint (enforces uniqueness at DB level)
 - `.index()` - Creates performance index (auto-generated name: `idx_tablename_columnname`)

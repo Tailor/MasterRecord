@@ -68,6 +68,12 @@ for (const eng of ENGINES) {
         const c = await ready();
         assert.equal(await c.LkJob.countDistinct('user_ref'), 2);
         assert.equal(await c.LkJob.where('j => j.state == $$', 'ready').countDistinct('team'), 1);
+        assert.equal(await c.LkJob.countDistinct((j) => j.user_ref), 2, 'a lambda names the column too');
+        assert.equal(await c.LkJob.where('j => j.state == $$', 'ready').sum('j => j.id'), 6);
+        assert.deepEqual([await c.LkJob.min((j) => j.id), await c.LkJob.max((j) => j.id), await c.LkJob.avg((j) => j.id)], [1, 4, 2.5]);
+        assert.equal(await c.LkJob.sumLength((j) => j.user_ref), 9);
+        await assert.rejects(() => c.LkJob.sum((j) => j.id + 1), /names one column/);
+        await assert.rejects(() => c.LkJob.countDistinct((j) => j.nope), /'nope' is not a column of LkJob/);
         const groups = await c.LkJob.groupBy('j => j.team')
             .aggregate({ people: ['countDistinct', 'j => j.user_ref'], n: 'count' }, { orderBy: [['team', 'asc']], having: { n: ['>=', 1] } });
         assert.deepEqual(groups.map((g) => [g.team, Number(g.people), Number(g.n)]), [['a', 2, 3], ['b', 0, 1]]);
