@@ -4,6 +4,9 @@ import entityTrackerModel from '../Entity/entityTrackerModel.js';
 import tools from '../Tools.js';
 import queryScript from './queryScript.js';
 import JoinQuery from './joinQuery.js';
+import MySQLEngine from '../mySQLEngine.js';
+import { readPicks, checkPart, pickSql, pickValue, readColumn } from './pickColumns.js';
+import { keepSubquery, moveParameters } from './pendingSubqueries.js';
 import { operationOf, upsertSql, SET_OPS } from './setterOps.js';
 import FieldTransformer from '../Entity/fieldTransformer.js';
 import insertManager from '../insertManager.js';
@@ -557,6 +560,21 @@ class queryMethods{
         return this.__runExecute(eng => eng.executeUpdate(this.__queryObject.script, this.__entity, list));
     }
 
+    /**
+     * One UPDATE that gives each row its own values: rows is [[key, { column: value }], ...], every row with the
+     * same plain-value columns, the keys distinct and already in this query's where(). See context.bulkUpdate().
+     */
+    async __updateByKey(keyField, rows){
+        this.__guardExecuteQuery('bulkUpdate');
+        const key = this.__writableColumn(keyField, 'bulkUpdate').column;
+        const list = Object.keys(rows[0][1]).map(col => {
+            const { f, column } = this.__writableColumn(col, 'bulkUpdate');
+            if (f.primary) throw new Error(`masterrecord: bulkUpdate — cannot update the primary key '${col}'.`);
+            return { column, byKey: { column: key, values: rows.map(([id, values]) => [id, this.__toDbValue(f, col, values[col])]) } };
+        });
+        return this.__runExecute(eng => eng.executeUpdate(this.__queryObject.script, this.__entity, list));
+    }
+
     /** { f, column } for a field name that is a real column of this entity, else a named error. */
     __writableColumn(col, method){
         const def = this.__entity;
@@ -980,6 +998,7 @@ class queryMethods{
         this.__splitQuery = false;
         this.__lastSqlIncludeNav = null;
         this.__groupBy = null;
+        this.__picks = null;
     }
 
 
@@ -1096,7 +1115,7 @@ class queryMethods{
 
     /** { field, column } for a lambda ('o => o.status') or bare column name; validates it is a scalar column. */
     __columnNameFrom(query, method){
-        const field = this.__navNameFrom(query);
+        const field = /=>/.test(String(query)) ? readColumn(query, method).field : this.__navNameFrom(query);
         const def = field ? this.__entity[field] : null;
         if (!def || typeof def !== 'object' || def.type === 'hasOne' || def.type === 'hasMany' || def.type === 'hasManyThrough') {
             throw new Error(`masterrecord: ${method}('${field}') — '${field}' is not a column of ${this.__entity.__name}.`);
@@ -1104,6 +1123,48 @@ class queryMethods{
         const column = (def.relationshipType === 'belongsTo' && def.foreignKey) ? def.foreignKey : (def.name || field);
         if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(column)) throw new Error(`masterrecord: ${method} — invalid column '${column}'.`);
         return { field, column };
+    }
+
+    /**
+     * The columns of each row as plain objects, not tracked: lambdas
+     * ('c => c.title') or an object naming them. Of a text column it can take
+     * the first characters or the length, worked out by the database, so a
+     * list never loads whole texts:
+     *
+     *   await ctx.Card.where('c => c.board_id == $$', id).orderBy('c => c.position').take(50)
+     *       .pick('c => c.id', 'c => c.title', { preview: 'c => c.story.slice(0, 300)', size: 'c => c.story.length' })
+     *       .toList();
+     *
+     * Ends in toList(), single() or first(). After join() it takes columns of every table.
+     */
+    pick(...specs){
+        this.__picks = readPicks(specs).map(p => {
+            const { column } = this.__columnNameFrom(p.field, 'pick');
+            checkPart(p.part, this.__entity[p.field], p.field);
+            return { ...p, column };
+        });
+        return this;
+    }
+
+    /** The rows of a query with pick(). */
+    async __pickedRows(){
+        const ctx = this.__context, script = this.__queryObject.script;
+        try {
+            if (script.raw || script.select || (script.include && script.include.length) || this.__postIncludes.length || this.__useCache) {
+                throw new Error('masterrecord: pick() cannot be combined with raw(), select(), include() or cache().');
+            }
+            await ctx._ensureReady();
+            const engine = ctx._SQLEngine;
+            const db = ctx.isSQLite ? 'sqlite' : ctx.isMySQL ? 'mysql' : 'postgres';
+            const quote = (n) => (db === 'postgres' ? `"${n}"` : db === 'mysql' ? `\`${n}\`` : `[${n}]`);
+            const alias = engine.getEntity(this.__entity.__name, script.entityMap);
+            script.pick = this.__picks.map(p => `${pickSql(`${alias}.${quote(p.column)}`, p.part, db)} AS ${quote(p.name)}`).join(', ');
+            const { query, params } = engine.buildQuery(script, this.__entity, ctx);
+            const rows = await ctx._execWithRetry(() => engine.selectRows(query, params || script.parameters.getParams()));
+            return rows.map(r => Object.fromEntries(this.__picks.map(p => [p.name, pickValue(r[p.name], p.part, this.__entity[p.field], this.__entity.__name, p.field)])));
+        } finally {
+            this.__reset();
+        }
     }
 
     /** LEFT JOIN: like join(), keeping rows with no match (the joined columns are null). */
@@ -1275,6 +1336,8 @@ class queryMethods{
     // only takes a array of selected items
     select(query,  ...args){
         let str = query.toString();
+        const changed = /\.\s*[A-Za-z_$][\w$]*\s*\.\s*(length|slice|substring|substr)\b/.exec(str);
+        if(changed) throw new Error(`masterrecord: select() takes columns as they are; for .${changed[1]} use pick({ name: 'c => c.col.${changed[1] === 'length' ? 'length' : 'slice(0, 300)'}' }).`);
         str = this.__validateAndCollectParameters(str, args, 'select');
         this.__queryObject.select(str, this.__entity.__name);
         return this;
@@ -1487,6 +1550,9 @@ class queryMethods{
             sub.__queryObject.skipClause(sub.__entity.__name);
         }
         const fields = script.select && script.select.selectFields;
+        if(!fields && sub.__spent){
+            throw new Error(`Query argument error in ${methodName}: this subquery was already used. A query runs once; build it again for the next one.`);
+        }
         if(!fields || fields.length !== 1){
             throw new Error(`Query argument error in ${methodName}: a subquery must select exactly one column, e.g. ctx.${sub.__entity.__name}.where(...).select('x => x.id').`);
         }
@@ -1494,14 +1560,23 @@ class queryMethods{
         if(subDb !== dbType){
             throw new Error(`Query argument error in ${methodName}: the subquery's context is ${subDb}, this query's is ${dbType}; both must be on the same database.`);
         }
-        const built = sub.__context._SQLEngine.buildQuery(script, sub.__entity, sub.__context);
-        let sql = String(built.query).replace(/\s+/g, ' ').trim();
-        const innerParams = script.parameters ? [...script.parameters.getParams()] : [];
+        // The SQL is text only, so any engine of the right kind can write it. The
+        // PostgreSQL one is loaded with the first connection: before that the
+        // subquery is kept and written when this context is ready.
+        const engine = sub.__context._SQLEngine || this.__context._SQLEngine || (dbType === 'mysql' ? new MySQLEngine() : null);
+        sub.__spent = true;
+        if(!engine){
+            sub.__queryObject.parameters = new script.parameters.constructor();   // the kept script keeps its own values
+            sub.__reset();
+            return { script, entity: sub.__entity, context: sub.__context };
+        }
+        const { query } = engine.buildQuery(script, sub.__entity, sub.__context);
+        let sql;
         if(dbType === 'postgres'){
-            const placeholders = innerParams.map(v => this.__queryObject.parameters.addParam(v, dbType));
-            sql = sql.replace(/\$(\d+)\b/g, (m, n) => (placeholders[Number(n) - 1] !== undefined ? placeholders[Number(n) - 1] : m));
+            sql = moveParameters(query, script, this.__queryObject.parameters);
         } else {
-            for(const v of innerParams){ this.__queryObject.parameters.addParam(v, dbType); }
+            sql = String(query).replace(/\s+/g, ' ').trim();
+            for(const v of script.parameters ? script.parameters.getParams() : []){ this.__queryObject.parameters.addParam(v, dbType); }
         }
         sub.__reset();
         return sql;
@@ -1577,7 +1652,13 @@ class queryMethods{
                     }
                     const subqueries = this.__queryObject.script.subqueries || (this.__queryObject.script.subqueries = {});
                     const token = `__mrsub${Object.keys(subqueries).length}__`;
-                    subqueries[token] = this.__subquerySql(item, methodName, dbType);
+                    const written = this.__subquerySql(item, methodName, dbType);
+                    if(typeof written === 'string') subqueries[token] = written;
+                    else {
+                        subqueries[token] = '';
+                        keepSubquery(this.__queryObject.script, token, written);
+                        this.__context.__whenReady(this.__queryObject.script);
+                    }
                     if(str.includes('$$')){
                         str = str.replace(/\$\$/, token);
                     } else {
@@ -1673,10 +1754,15 @@ class queryMethods{
 
     async single(){
         this.__applyQueryFilters();   // global query filters (soft delete / tenant)
+        if(!this.__context._SQLEngine) await this.__context._ensureReady();   // the cache key needs the SQL of every subquery
         // If no clauses were used before single(), seed defaults so SQL is valid
         if(this.__queryObject.script.entityMap.length === 0){
             this.__queryObject.skipClause(this.__entity.__name);
             this.__queryObject.script.take = 1;
+        }
+        if(this.__picks){
+            this.__queryObject.script.take = 1;
+            return (await this.__pickedRows())[0] ?? null;
         }
 
         // Generate cache key
@@ -1737,9 +1823,11 @@ class queryMethods{
 
     async toList(){
         this.__applyQueryFilters();   // global query filters (soft delete / tenant)
+        if(!this.__context._SQLEngine) await this.__context._ensureReady();   // the cache key needs the SQL of every subquery
         if(this.__queryObject.script.entityMap.length === 0){
             this.__queryObject.skipClause( this.__entity.__name);
         }
+        if(this.__picks) return this.__pickedRows();
 
         // Detached reads skip entity construction: toObjectList() ('object'),
         // and a select() projection under asNoTracking() ('rows').

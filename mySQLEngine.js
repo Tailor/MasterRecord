@@ -3,6 +3,7 @@ import { setClause } from './QueryLanguage/setterOps.js';
 import { isLikeFunc, likeSql } from './QueryLanguage/likeSql.js';
 import { arithSql } from './QueryLanguage/arithSql.js';
 import { groupSql } from './QueryLanguage/conditionTree.js';
+import { hasTake } from './QueryLanguage/queryScript.js';
 import { aggregateSql } from './QueryLanguage/aggregateSql.js';
 import tools from './Tools.js';
 import crypto from 'node:crypto';
@@ -520,7 +521,7 @@ class MySQLEngine {
     }
 
     buildTake(query) {
-        if (query.take) {
+        if (hasTake(query)) {
             // LIMIT cannot be parameterized; coerce to an integer or throw.
             return `LIMIT ${this._safeRowCount(query.take, 'take')}`;
         }
@@ -535,7 +536,7 @@ class MySQLEngine {
             // SQL instead of a syntax error. Now that .toList() no longer injects
             // a default LIMIT 1000, this is the path a bare .skip() takes.
             const skip = this._safeRowCount(query.skip, 'skip');
-            return query.take
+            return hasTake(query)
                 ? `OFFSET ${skip}`
                 : `LIMIT 18446744073709551615 OFFSET ${skip}`;
         }
@@ -605,6 +606,7 @@ class MySQLEngine {
 
     buildSelect(query, entity) {
         const select = query.distinct ? "SELECT DISTINCT" : "SELECT";
+        if(query.pick) return `${select} ${query.pick} `;   // pick(), written by queryMethods
         const arr = [];
         const $that = this;
 

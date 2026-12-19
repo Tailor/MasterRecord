@@ -3089,7 +3089,9 @@ await db.bulkCreate('User', users);  // One database call
 
 ### bulkUpdate(entityName, updates)
 
-Update multiple entities by their primary keys.
+Update multiple entities by their primary keys. Each row can have its own values: rows that set the same columns share one
+`UPDATE` per 500, all in one transaction. A row that is not there throws and nothing is changed; pass `{ missing: 'skip' }` as
+the third argument to leave it out.
 
 **Example:**
 
