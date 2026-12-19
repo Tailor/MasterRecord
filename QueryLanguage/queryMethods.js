@@ -718,8 +718,7 @@ class queryMethods{
             let sp = null;
             let ownTx = false;
             if (inTx && typeof eng.savepoint === 'function') {
-                ctx.__savepointSeq = (ctx.__savepointSeq || 0) + 1;
-                sp = `mr_sp_${ctx.__savepointSeq}`;
+                sp = ctx._nextSavepoint('mr_sp');
                 await eng.savepoint(sp);
             } else if (!inTx && carriers.length > 1) {
                 await eng.startTransaction();
@@ -883,10 +882,10 @@ class queryMethods{
             return affected;
         };
         try {
-            // Inside a user transaction this context already holds the engine
-            // lock; otherwise serialize with other units of work on the shared
-            // connection.
-            return (ctx.__engineLockDepth > 0) ? await run() : await ctx._withEngineLock(() => ctx._execWithRetry(run));
+            // Inside a user transaction (this context's, or the one another context
+            // on the connection opened around us) it runs there; otherwise it waits
+            // for the other units of work on the shared connection.
+            return await ctx._unitOfWork(() => ctx._execWithRetry(run));
         } finally {
             this.__reset();
         }

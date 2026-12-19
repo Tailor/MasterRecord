@@ -555,6 +555,28 @@ class DatabaseFacade {
     }
 
     /**
+     * The database server's clock, in milliseconds since 1970 (1.45.0). Hosts
+     * sharing a database can disagree about the time by seconds; a lease or a
+     * due time compared with this one clock means the same on all of them.
+     *
+     *   const now = await ctx.database.now();
+     *   const mine = await ctx.Lease.where('l => l.id == $$ && l.until <= $$', 1, now)
+     *       .executeUpdate({ owner, until: now + 60000 });   // 1 for one caller, 0 for the others
+     *
+     * The time of this call, not of the open transaction's start: PostgreSQL
+     * clock_timestamp(), MySQL SYSDATE(3), SQLite's clock (the host's).
+     */
+    async now() {
+        await this._ready();
+        const db = this.__dbType();
+        const sql = db === 'postgres' ? 'SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) AS now_ms'
+            : db === 'mysql' ? 'SELECT CAST(UNIX_TIMESTAMP(SYSDATE(3)) * 1000 AS SIGNED) AS now_ms'
+            : "SELECT CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER) AS now_ms";
+        const rows = await this.context.query(sql);
+        return Number(rows[0].now_ms);
+    }
+
+    /**
      * Hold a named lock until the current transaction ends, so two requests
      * cannot run the same critical section at once, even when there is no row
      * to lock yet (PostgreSQL pg_advisory_xact_lock). Call it inside

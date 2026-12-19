@@ -1029,6 +1029,29 @@ await fileDb.transaction(async () => { /* read, decide, write */ }, { lock: 'imm
 
 `beginTransaction(options)` takes the same. Unknown keys and values throw before anything starts.
 
+### Several contexts in one transaction (1.45.0)
+
+Contexts made from the same settings share one connection, so a transaction of one is the transaction of all of them:
+
+```javascript
+await orders.transaction(async () => {
+    await orders.Order.insert(order);
+    await audit.AuditEvent.insert(event);       // another context: same transaction, undone with it
+    await stock.transaction(async () => { … }); // a savepoint: its rollback undoes only its own work
+});
+```
+
+Only code called from the function joins. Another request on the same connection waits for the transaction to end. A
+write the function starts without awaiting joins too, and the commit waits for it. Contexts on different databases have
+separate transactions. `beginTransaction()` without a function does not let other contexts join: use `transaction(fn)`.
+
+### The database's clock (1.45.0)
+
+```javascript
+const now = await db.database.now();   // milliseconds, the server's clock: the same for every host
+const mine = await db.Lease.where('l => l.id == $$ && l.until <= $$', 1, now).executeUpdate({ owner, until: now + 60000 });
+```
+
 ### Binary columns (1.42.0)
 
 A `binary()` column takes a `Buffer` or `Uint8Array` in `insert()`, `add()` + `saveChanges()`, `upsert()` and
