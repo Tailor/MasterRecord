@@ -1,5 +1,32 @@
 # MasterRecord Changelog
 
+## v1.47.0 — previews and lengths of text columns; many rows updated at once
+
+**New: `pick()` on one table.** The columns of each row as plain objects, not tracked, under the names you give, like
+`pick()` after a join: `ctx.Card.where(...).orderBy(...).take(50).pick('c => c.id', { name: 'c => c.title' }).toList()`.
+It ends in `toList()`, `single()` or `first()`.
+
+**New: the first characters, or the length, of a text column**, worked out by the database, so a list can show a preview
+without loading whole texts. In `pick()`, on one table and after a join:
+`{ preview: 'c => c.story.slice(0, 300)', size: 'c => c.story.length' }`. Positions are whole numbers written in the lambda;
+the database counts characters where JavaScript counts UTF-16 units, so an emoji is one. NULL stays null.
+
+**Faster: `bulkUpdate()` sends one UPDATE for 500 rows**, each row with its own values, where it sent one per row. Rows
+next to each other that set the same columns go together. What it does is unchanged: one transaction, a missing row throws
+and nothing is changed, the last wins when a row is given twice. New: `{ missing: 'skip' }` leaves missing rows out.
+
+**Fixed:**
+- **`take(0)` read every row**, so `take(max - rows.length)` returned everything once the list was full. It now reads none.
+- **PostgreSQL: a subquery in a process's first query threw** "Cannot read properties of null (reading 'buildQuery')". So
+  did a join.
+- `.length` or `.slice()` after a column in `select()`, `groupBy()`, `pick()` and a join's keys and order was ignored and
+  the whole column came back. It now throws, or works in `pick()`.
+- `orderBy()`, `take()`, `skip()`, `select()` or `distinct()` written before `join()` was ignored. It now throws: put it after.
+- **`bulkUpdate()` inside `transaction(fn)` of the same context threw** "a transaction is already open". It now runs in it, and
+  a refused call undoes only its own work.
+- A subquery used a second time says that it was already used.
+- `pick()` runs a column's `transform`, as other reads do.
+
 ## v1.46.0 — conditions nest to any depth; misread conditions fixed
 
 **New: groups inside groups, as deep as you like**: `a || (b && (c || !(d && e)))`, in `where()`, `and()`, joins,

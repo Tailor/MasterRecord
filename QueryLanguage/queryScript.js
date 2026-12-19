@@ -11,6 +11,9 @@ function escapeRegExp(str) {
     return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/** Is there a take() on this script? take(0) is one: it reads no rows. */
+export const hasTake = (script) => script.take !== null && script.take !== undefined && script.take !== false;
+
 class queryScript{
 
     constructor(){
@@ -27,7 +30,7 @@ class queryScript{
         raw: false,
         entity : "",
         entityMap : [],
-        take : 0,
+        take : null,   // null: no limit; 0: no rows
         skip: 0,
         orderBy : false,
         orderByDesc : false,
@@ -54,7 +57,7 @@ class queryScript{
             raw: false,
             entity : "",
             entityMap : [],
-            take : 0,
+            take : null,   // null: no limit; 0: no rows
             skip: 0,
             orderBy : false,
             orderByDesc : false,
@@ -348,7 +351,7 @@ class queryScript{
                         raw: false,
                         entity : "",
                         entityMap : [],
-                        take : 0,
+                        take : null,   // null: no limit; 0: no rows
                         skip: 0,
                         orderBy : false,
                         orderByDesc : false

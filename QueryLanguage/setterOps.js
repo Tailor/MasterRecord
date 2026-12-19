@@ -43,7 +43,9 @@ export function operationOf(val){
 
 /**
  * The SET list of an UPDATE from executeUpdate()'s setters
- * ({ column, raw } | { column, value } | { column, op, value }).
+ * ({ column, raw } | { column, value } | { column, op, value } | { column, byKey: { column, values: [[key, value]] } }).
+ * byKey gives each row the value of its own key (bulkUpdate); ELSE keeps the
+ * column's type known, which PostgreSQL needs for the parameters.
  * @param {(c: string) => string} quote   quotes a column name
  * @param {(v: any) => string} place      adds a parameter, returns its placeholder
  */
@@ -51,9 +53,13 @@ export function setClause(setters, quote, place){
     return setters.map(s => {
         const col = quote(s.column);
         if(s.raw !== undefined) return `${col} = ${s.raw}`;
+        if(s.byKey) return `${col} = CASE ${quote(s.byKey.column)} ${s.byKey.values.map(([key, v]) => `WHEN ${literal(key, place)} THEN ${literal(v, place)}`).join(' ')} ELSE ${col} END`;
         return `${col} = ${setterSql(col, s.op || 'set', () => place(s.value))}`;
     }).join(', ');
 }
+
+/** A whole number as itself, anything else as a parameter: thousands of rows stay under the drivers' parameter limits. */
+const literal = (v, place) => (Number.isSafeInteger(v) ? String(v) : place(v));
 
 /**
  * INSERT … ON CONFLICT DO UPDATE / DO NOTHING (SQLite 3.24+, PostgreSQL) or

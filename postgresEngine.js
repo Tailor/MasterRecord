@@ -3,6 +3,7 @@ import { setClause } from './QueryLanguage/setterOps.js';
 import { isLikeFunc, likeSql } from './QueryLanguage/likeSql.js';
 import { arithSql } from './QueryLanguage/arithSql.js';
 import { groupSql } from './QueryLanguage/conditionTree.js';
+import { hasTake } from './QueryLanguage/queryScript.js';
 import { aggregateSql } from './QueryLanguage/aggregateSql.js';
 import tools from './Tools.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
@@ -590,6 +591,7 @@ class postgresEngine {
      * stringified to "[object Object]" and broke the query.
      */
     buildSelectString(query, entity) {
+        if (query.pick) return query.pick;   // pick(), written by queryMethods
         if (query.select && query.select.selectFields && query.select.selectFields.length > 0) {
             const alias = this.getEntity(query.parentName || entity.__name, query.entityMap);
             // Alias is a generated short string (e.g. "a", "p") so does not need quoting,
@@ -764,7 +766,7 @@ class postgresEngine {
     }
 
     buildLimit(query) {
-        if (query.take) {
+        if (hasTake(query)) {
             // Defense-in-depth: LIMIT cannot be parameterized, so coerce to an
             // integer at the SQL boundary (matches MySQL; SQLite does the same).
             return `LIMIT ${this._safeRowCount(query.take, 'take')}`;

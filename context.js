@@ -17,6 +17,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import modelBuilder from './Entity/entityModelBuilder.js';
 import query from './QueryLanguage/queryMethods.js';
+import { writeSubqueries } from './QueryLanguage/pendingSubqueries.js';
 import tools from './Tools.js';
 import DatabaseFacade from './Migrations/DatabaseFacade.js';
 import SQLLiteEngine from './SQLLiteEngine.js';
@@ -543,12 +544,19 @@ class context {
             );
         }
         this._ready = true;
+        // Subqueries of queries written before the engine was up.
+        if (this.__waitingScripts) for (const script of this.__waitingScripts.splice(0)) writeSubqueries(script, this._SQLEngine);
         // 'command' listeners registered before the engine was up attach now.
         if (this._hasListeners('command')) this._attachCommandObserver();
         // Faults injected before the engine was up attach now, too.
         if (this.__pendingFaults && this.__pendingFaults.length) {
             for (const p of this.__pendingFaults.splice(0)) p.attach(this._SQLEngine);
         }
+    }
+
+    /** Write the subqueries kept for this query's script once the engine is up. */
+    __whenReady(script) {
+        (this.__waitingScripts ||= []).push(script);
     }
 
     /**
@@ -3582,6 +3590,21 @@ class context {
         }
     }
 
+    /** `fn` in a transaction of its own, or in a savepoint of the one already open here: what it did is undone if it throws. */
+    async _allOrNothing(fn) {
+        if (!this.__userTx) return this.transaction(fn);
+        const name = `all_or_nothing_${this.__savepoints = (this.__savepoints || 0) + 1}`;
+        await this.createSavepoint(name);
+        try {
+            const result = await fn(this);
+            await this.releaseSavepoint(name);
+            return result;
+        } catch (error) {
+            try { await this.rollbackToSavepoint(name); } catch (_) { /* keep original error */ }
+            throw error;
+        }
+    }
+
     /** Create a named savepoint inside the open transaction (EF CreateSavepoint). */
     async createSavepoint(name) {
         const sp = this._savepointName(name);   // validate first (fail fast)
@@ -4112,11 +4135,16 @@ class context {
     /**
      * Bulk update multiple entities at once
      *
-     * Updates multiple existing entities in a single batch operation.
-     * Entities must already be tracked in the context.
+     * Each row gets its own values, in one transaction (the one already open,
+     * if there is one) and without reading or
+     * tracking a row. Rows that set the same columns share one UPDATE per 500;
+     * a row given twice, or with an operation such as { increment: 1 }, has its
+     * own. A row that is not there throws, and nothing is changed; with
+     * { missing: 'skip' } it is left out.
      *
      * @param {string} entityName - Name of the entity class (e.g., 'User')
      * @param {Array<Object>} updates - Array of objects with id and properties to update
+     * @param {Object} [options] - { missing: 'throw' | 'skip' }
      * @returns {Promise<boolean>} True if updates were successful
      *
      * @example
@@ -4126,7 +4154,9 @@ class context {
      *   { id: 3, status: 'inactive' }
      * ]);
      */
-    async bulkUpdate(entityName, updates) {
+    async bulkUpdate(entityName, updates, { missing = 'throw' } = {}) {
+        if (missing !== 'throw' && missing !== 'skip') throw new Error("bulkUpdate: missing is 'throw' or 'skip'");
+        const skip = missing === 'skip';
         if (!Array.isArray(updates) || updates.length === 0) {
             throw new Error('bulkUpdate requires a non-empty array of updates');
         }
@@ -4141,20 +4171,19 @@ class context {
             throw new Error('All update objects must have an id property');
         }
 
-        // Set-based: one UPDATE per item by primary key, all in one transaction,
-        // with NO per-row SELECT and no change-tracker round trip (this used to
-        // findById each row then saveChanges — N SELECTs + tracking). Each
-        // UPDATE's rows-affected is checked so a missing id still fails loudly.
         const pk = tools.getPrimaryKeyObject(EntityClass.__entity) || 'id';
-        await this.transaction(async () => {
-            for (const update of updates) {
-                const changes = {};
-                for (const key in update) {
-                    if (Object.prototype.hasOwnProperty.call(update, key) && key !== 'id') changes[key] = update[key];
+        await this._allOrNothing(async () => {
+            for (const rows of updateBatches(updates)) {
+                if (rows.length === 1) {
+                    const [[id, changes]] = rows;
+                    if (await this[entityName].where(`r => r.${pk} == $$`, id).executeUpdate(changes) === 0 && !skip) throw new Error(`${entityName} with id ${id} not found`);
+                    continue;
                 }
-                if (Object.keys(changes).length === 0) continue;
-                const affected = await this[entityName].where(`r => r.${pk} == $$`, update.id).executeUpdate(changes);
-                if (affected === 0) throw new Error(`${entityName} with id ${update.id} not found`);
+                const ids = rows.map(([id]) => id);
+                if (await this[entityName].where(`r => r.${pk}.any($$)`, ids).__updateByKey(pk, rows) === ids.length || skip) continue;
+                const there = new Set((await this[entityName].where(`r => r.${pk}.any($$)`, ids).pluck(pk)).map(String));
+                const gone = ids.find(id => !there.has(String(id)));
+                if (gone !== undefined) throw new Error(`${entityName} with id ${gone} not found`);
             }
         });
         return true;
@@ -5000,3 +5029,23 @@ export {
     _poolKey
 };
 export default context;
+
+/**
+ * bulkUpdate()'s rows as [[id, changes], ...] in the order given: rows next to each other that set the same columns to
+ * plain values go together, up to 500, each id once.
+ */
+function* updateBatches(updates) {
+    let batch = [], columns = null, ids = new Set();
+    const plain = (v) => v === null || typeof v !== 'object' || v instanceof Date || ArrayBuffer.isView(v);
+    for (const { id, ...changes } of updates) {
+        const names = Object.keys(changes);
+        if (!names.length) continue;
+        const key = Object.values(changes).every(plain) ? JSON.stringify(names.sort()) : null;
+        if (batch.length && (key === null || key !== columns || ids.has(String(id)) || batch.length === 500)) {
+            yield batch;
+            batch = []; ids = new Set();
+        }
+        batch.push([id, changes]); ids.add(String(id)); columns = key;
+    }
+    if (batch.length) yield batch;
+}

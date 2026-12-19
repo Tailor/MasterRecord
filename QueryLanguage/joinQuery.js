@@ -17,8 +17,10 @@
 // pick({ name: 'x => x.col' })); integer, float, decimal and bigint columns
 // come back as numbers and booleans as true/false on every engine.
 
+import { writeSubqueries } from './pendingSubqueries.js';
+import { readColumn, readPicks, checkPart, pickSql, pickValue } from './pickColumns.js';
+
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const NUMERIC_TYPES = new Set(['integer', 'bigint', 'float', 'decimal']);
 
 /** The parameter of a lambda string or function: 'c => c.id' -> 'c'. */
 function aliasOf(lambda, method){
@@ -44,6 +46,10 @@ function freshQuery(q){
 
 export default class JoinQuery {
     constructor(main){
+        const s = main.__queryObject.script;
+        if(main.__picks || s.orderBy || s.orderByDesc || s.take || s.skip || s.select || s.distinct){
+            throw new Error('masterrecord: in a join, orderBy(), take(), skip(), pick(), select() and distinct() go after join(); before it they would be ignored.');
+        }
         this.__context = main.__context;
         // parts[0] is the main table; each join adds one. A part's `query`
         // holds the conditions given before the join (WHERE for the main
@@ -73,10 +79,13 @@ export default class JoinQuery {
 
     /** { alias, column } for 'b => b.room_id', checked against that table's columns. */
     __columnOf(lambda, method){
-        const alias = aliasOf(lambda, method);
+        return this.__resolve(readColumn(lambda, method), method);
+    }
+
+    __resolve({ alias, field }, method){
         const part = this.__partOf(alias, method);
-        const { column } = part.query.__columnNameFrom(String(lambda), method);
-        return { alias, column, part, field: part.query.__navNameFrom(String(lambda)) };
+        const { column } = part.query.__columnNameFrom(field, method);
+        return { alias, column, part, field };
     }
 
     __add(kind, other, leftKey, rightKey){
@@ -129,27 +138,16 @@ export default class JoinQuery {
 
     /**
      * The columns of each row: lambdas ('b => b.name'), or an object naming
-     * them ({ room: 'r => r.name' }). Without pick() a row has every column of
-     * the main table.
+     * them ({ room: 'r => r.name' }). Of a text column it can take the first
+     * characters or the length (see pickColumns.js). Without pick() a row has
+     * every column of the main table.
      */
     pick(...specs){
-        const picks = [];
-        for(const spec of specs.flat()){
-            if(spec && typeof spec === 'object'){
-                for(const [name, lambda] of Object.entries(spec)){
-                    if(!IDENT.test(name)) throw new Error(`masterrecord: pick() — '${name}' is not a valid name.`);
-                    picks.push({ name, ...this.__columnOf(lambda, 'pick') });
-                }
-            } else {
-                const col = this.__columnOf(spec, 'pick');
-                picks.push({ name: col.field, ...col });
-            }
-        }
-        const seen = new Set();
-        for(const p of picks){
-            if(seen.has(p.name)) throw new Error(`masterrecord: pick() — two columns are named '${p.name}'; name one: pick({ other_${p.name}: '${p.alias} => ${p.alias}.${p.field}' }).`);
-            seen.add(p.name);
-        }
+        const picks = readPicks(specs).map(p => {
+            const column = this.__resolve(p, 'pick');
+            checkPart(p.part, column.part.query.__entity[p.field], p.field);
+            return { name: p.name, ...column, text: p.part };
+        });
         this.__picks = picks;
         return this;
     }
@@ -189,6 +187,7 @@ export default class JoinQuery {
         if(!script.where && !(script.and && script.and.length)) return { sql: '', params: [] };
         if(script.entityMap.length === 0) q.__queryObject.skipClause(q.__entity.__name);
         const engine = this.__context._SQLEngine;
+        writeSubqueries(script, engine);
         const where = String(engine.buildWhere(script, q.__entity) || '').trim().replace(/^WHERE\s+/i, '');
         const and = String(engine.buildAnd(script, q.__entity) || '').trim().replace(/^AND\s+/i, '');
         const sql = [where, and].filter(Boolean).map(s => `(${s})`).join(' AND ');
@@ -281,20 +280,16 @@ export default class JoinQuery {
     /** The rows, as plain objects. */
     async toList(){
         try {
+            await this.__context._ensureReady();   // the conditions are written by the engine
             const picks = this.__picks || this.__columnsOf(this.__parts[0]);
-            const select = picks.map(p => `${p.alias}.${this.__q(p.column)} AS ${this.__q(p.name)}`).join(', ');
+            const select = picks.map(p => `${pickSql(`${p.alias}.${this.__q(p.column)}`, p.text, this.__dbType())} AS ${this.__q(p.name)}`).join(', ');
             const { sql, params } = this.__build(select);
             const rows = await this.__rows(this.__finish(sql), params);
             return rows.map(r => {
                 const o = {};
                 for(const p of picks){
-                    const def = p.part.query.__entity[p.field];
-                    let v = r[p.name];
-                    if(v !== null && v !== undefined && def){
-                        if(NUMERIC_TYPES.has(def.type) && typeof v !== 'number') { const n = Number(v); if(!Number.isNaN(n)) v = n; }
-                        else if(def.type === 'boolean') v = (v === true || v === 1 || v === '1' || v === 't' || v === 'true');
-                    }
-                    o[p.name] = v === undefined ? null : v;
+                    const entity = p.part.query.__entity;
+                    o[p.name] = pickValue(r[p.name], p.text, entity[p.field], entity.__name, p.field);
                 }
                 return o;
             });
@@ -315,6 +310,7 @@ export default class JoinQuery {
     /** How many joined rows match (take/skip ignored). */
     async count(){
         try {
+            await this.__context._ensureReady();
             const { sql, params } = this.__build('COUNT(*) AS n');
             const rows = await this.__rows(sql, params);
             return rows.length ? Number(rows[0].n) : 0;

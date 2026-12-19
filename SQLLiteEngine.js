@@ -3,6 +3,7 @@ import { setClause } from './QueryLanguage/setterOps.js';
 import { isLikeFunc, likeSql } from './QueryLanguage/likeSql.js';
 import { arithSql } from './QueryLanguage/arithSql.js';
 import { groupSql } from './QueryLanguage/conditionTree.js';
+import { hasTake } from './QueryLanguage/queryScript.js';
 import { aggregateSql } from './QueryLanguage/aggregateSql.js';
 import tools from './Tools.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
@@ -499,7 +500,7 @@ class SQLLiteEngine {
     }
 
     buildTake(query){
-        if(query.take){
+        if(hasTake(query)){
             // Defense-in-depth: coerce to an integer at the SQL boundary. The
             // `.take()` setter already validates, but LIMIT cannot be
             // parameterized, so we never interpolate anything but a number.
@@ -518,7 +519,7 @@ class SQLLiteEngine {
             // error. Now that .toList() no longer injects a default LIMIT 1000,
             // this is the path a bare .skip() takes.
             const skip = this._safeRowCount(query.skip, 'skip');
-            return query.take ? `OFFSET ${skip}` : `LIMIT -1 OFFSET ${skip}`;
+            return hasTake(query) ? `OFFSET ${skip}` : `LIMIT -1 OFFSET ${skip}`;
         }
         else{
             return "";
@@ -705,6 +706,7 @@ class SQLLiteEngine {
     buildSelect(query, entity){
         // this means that there is a select statement
         const select = query.distinct ? "SELECT DISTINCT" : "SELECT";
+        if(query.pick) return `${select} ${query.pick} `;   // pick(), written by queryMethods
         const arr = [];
         const $that = this;
         if(query.select){
