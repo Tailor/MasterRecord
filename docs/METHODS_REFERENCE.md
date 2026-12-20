@@ -101,6 +101,9 @@ context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 | `ctx.database.lockTable(tables, { mode })` | `LOCK TABLE` (raw SQL in EF) | Inside a transaction: PostgreSQL `LOCK TABLE … IN <MODE> MODE` (`'access share'` … `'access exclusive'`, the default); SQLite takes the database write lock now; MySQL throws (LOCK TABLES commits the transaction) (1.43.0) |
 | `ctx.connectionInTransaction` | `Database.CurrentTransaction != null` | True while the connection (engine) this context uses has a transaction open, whoever began it; `ctx.inTransaction` is this context's own (1.43.0) |
 | `a.transaction(async () => { await b.X.insert(…) })` | `b.Database.UseTransaction(tx)` | Another context on the same connection joins the transaction by itself; its own `transaction()` there is a savepoint (1.45.0) |
+| `await ctx.database.explain(() => reads)` | `ToQueryString` + `EXPLAIN` | How the database runs each read the function sends: `[{ sql, params, plan }]`, the plan in the engine's own words; takes no SQL text (1.48.0) |
+| `await ctx.database.analyze('Card')` | — | `ANALYZE`: refresh the planner's statistics after loading many rows (1.48.0) |
+| `await ctx.database.pragma(name, value?)` | connection string keywords | Read or set a SQLite pragma on this connection; throws on other engines (1.48.0) |
 | `await ctx.database.now()` | `DateTime.UtcNow` inside a query | The database server's clock in milliseconds (1.45.0) |
 | `ctx.injectFault({ op, table, column, when, error, times })` / `ctx.clearFaults()` | `IDbCommandInterceptor` throwing | Tests: fail the next matching statement `before` it runs or `after` it ran, without touching internals; returns `{ hits, remaining, remove() }` (1.43.0) |
 | `ctx.database.listRelations()` / `listViews()` / `relationKind(name)` | `DatabaseModel` | Tables and views with their kind (`table`, `view`, `materialized view`, `foreign table`); `tableExists` is base tables only (1.43.0) |
