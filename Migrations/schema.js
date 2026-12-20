@@ -785,10 +785,9 @@ class schema{
         }
     }
 
-    // EnsureCreated equivalent for MySQL: create DB if missing
-    // Delegates to _createDatabaseFromConfig which uses stored config
+    /** Create the database the context names, when the server does not have it. SQLite has nothing to create: its file is made on open. */
     async createDatabase(){
-        return this._createDatabaseFromConfig();
+        return this.context && this.context.isPostgres ? this._createPostgresDatabaseFromConfig() : this._createDatabaseFromConfig();
     }
 
     // Alias for consistency with user expectation

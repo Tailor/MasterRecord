@@ -10,6 +10,13 @@
   row of that order, `thenBy()` included. With no order it is still the highest primary key. After `search()` it needs an `orderBy()`.
 - **`orderByDescending('x => [x.a, x.b]')` sorted only the last column downwards**; every column now goes down.
 - PostgreSQL and MySQL: `thenBy()` without an `orderBy()` was ignored. It now sorts, as on SQLite.
+- **`schema.createDatabase()` on PostgreSQL created nothing.** It always spoke MySQL, so it waited 10 seconds for that connection
+  to time out and logged an error. `masterrecord ensure-database` had the same fault.
+
+**New:**
+- `ctx.database.explain(() => reads)` gives the plan of every read the function sends, so a test can prove that an index is used.
+- `ctx.database.analyze(table)` refreshes the planner's statistics after a large load.
+- `ctx.database.pragma(name, value)` reads or sets a SQLite pragma.
 
 ## v1.47.0 — previews and lengths of text columns; many rows updated at once
 

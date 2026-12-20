@@ -667,6 +667,89 @@ class DatabaseFacade {
         throw new Error('masterrecord: lockTable() is supported on PostgreSQL and SQLite.');
     }
 
+    /**
+     * How the database would run the reads `fn` sends through this context
+     * (1.48.0): one entry per SELECT, in the order they were sent.
+     *
+     *   const [page] = await ctx.database.explain(() => ctx.Card.where(c => c.column_id == $$, 7).take(50).toList());
+     *   page.plan   // the engine's own words, one line per step; names the index it uses, if any
+     *
+     * The reads run once, as usual; explaining them runs nothing more. The plan
+     * is the engine's text (PostgreSQL EXPLAIN, SQLite EXPLAIN QUERY PLAN, MySQL
+     * EXPLAIN FORMAT=TREE), so it differs between engines and versions.
+     *
+     * @param {() => any} fn
+     * @returns {Promise<Array<{ sql: string, params: any[], plan: string }>>}
+     */
+    async explain(fn) {
+        if (typeof fn !== 'function') throw new TypeError('masterrecord: explain(fn) takes a function that reads through this context.');
+        await this._ready();
+        const db = this.__dbType();
+        const sent = [];
+        const stop = this.context.on('command', ({ sql, params, error }) => {
+            if (!error && /^\s*(SELECT|WITH)\b/i.test(sql)) sent.push({ sql: String(sql), params: [...(params || [])] });
+        });
+        try { await fn(); } finally { stop(); }
+        const prefix = db === 'postgres' ? 'EXPLAIN ' : db === 'mysql' ? 'EXPLAIN FORMAT=TREE ' : 'EXPLAIN QUERY PLAN ';
+        const out = [];
+        for (const { sql, params } of sent) {
+            const rows = await this.__rows(prefix + sql, params);
+            out.push({ sql, params, plan: rows.map(r => String(r['QUERY PLAN'] ?? r.EXPLAIN ?? r.detail)).join('\n') });
+        }
+        return out;
+    }
+
+    /**
+     * Refresh what the query planner knows about a table's contents (1.48.0):
+     * ANALYZE, after loading many rows at once. Every engine also does this by
+     * itself sooner or later.
+     *
+     * @param {string|string[]} tables
+     */
+    async analyze(tables) {
+        await this._ready();
+        const list = Array.isArray(tables) ? tables : [tables];
+        for (const t of list) {
+            if (typeof t !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(t)) {
+                throw new TypeError(`masterrecord: analyze table names are identifiers (letters, digits, underscore), got ${JSON.stringify(t)}.`);
+            }
+            if (!(await this.tableExists(t))) throw new Error(`masterrecord: analyze — table '${t}' does not exist.`);
+        }
+        const db = this.__dbType();
+        for (const t of list) {
+            if (db === 'sqlite') this.context._SQLEngine.db.exec(`ANALYZE "${t}"`);
+            else await this.__rows(db === 'mysql' ? `ANALYZE TABLE \`${t}\`` : `ANALYZE "${t}"`);
+        }
+    }
+
+    /**
+     * Read or set a SQLite pragma on this context's connection (1.48.0).
+     *
+     *   await ctx.database.pragma('cache_size');                         // read
+     *   await ctx.database.pragma('reverse_unordered_selects', true);    // set
+     *
+     * A connection is shared by every context open on the same file, and so is
+     * the pragma. Other engines have none: throws there.
+     *
+     * @param {string} name
+     * @param {boolean|number|string} [value] a word or a number
+     * @returns {Promise<any>} the value now in force, null for a pragma that reports none
+     */
+    async pragma(name, value) {
+        await this._ready();
+        if (this.__dbType() !== 'sqlite') throw new Error('masterrecord: pragma() is a SQLite setting; this context uses another engine.');
+        if (typeof name !== 'string' || !/^[A-Za-z_]+$/.test(name)) throw new TypeError(`masterrecord: a pragma's name is letters and underscores, got ${JSON.stringify(name)}.`);
+        const driver = this.context._SQLEngine.db;
+        if (value !== undefined) {
+            const set = typeof value === 'boolean' ? (value ? 'ON' : 'OFF') : value;
+            if (!(Number.isFinite(set) || (typeof set === 'string' && /^[A-Za-z_]+$/.test(set)))) {
+                throw new TypeError(`masterrecord: a pragma's value is true, false, a number or one word, got ${JSON.stringify(value)}.`);
+            }
+            driver.pragma(`${name} = ${set}`);
+        }
+        return driver.pragma(name, { simple: true }) ?? null;
+    }
+
     /** Migration ids recorded as applied, oldest first (EF: GetAppliedMigrations). */
     async getAppliedMigrations() {
         await this._ready();
