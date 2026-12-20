@@ -1046,7 +1046,8 @@ await orders.transaction(async () => {
 });
 ```
 
-Only code called from the function joins. Another request on the same connection waits for the transaction to end. A
+Only code called from the function joins. Beside it, another request's reads take a connection of their own and see only
+committed rows (1.49.0), and its writes wait for the transaction to end. A
 write the function starts without awaiting joins too, and the commit waits for it. Contexts on different databases have
 separate transactions. `beginTransaction()` without a function does not let other contexts join: use `transaction(fn)`.
 
@@ -1085,7 +1086,7 @@ await db.transaction(async () => {
 });
 
 other.inTransaction;            // false: other did not begin it
-other.connectionInTransaction;  // true when other shares the engine (PostgreSQL/MySQL, same settings) of a context in a transaction
+other.connectionInTransaction;  // true when this code was called from inside another context's transaction(fn), so other joins it
 
 // Tests: the next ADD COLUMN on T runs and then fails, as a lost acknowledgement would.
 const fault = db.injectFault({ op: 'addColumn', table: 'T', when: 'after', error: { message: 'lost', code: 'ETIMEDOUT' } });

@@ -30,6 +30,7 @@ import { ConcurrencyError } from './errors.js';
 import { withRetry } from './resilience.js';
 import { log } from './logging.js';
 import { normalizeFault, addFault, clearFaults } from './faults.js';
+import { runAs, knownInside } from './transactionFlow.js';
 
 // The transaction(fn) scopes the running code is inside, innermost first:
 // { engine, isolation, open, queue, pending, parent }. Contexts made from the same settings
@@ -2456,8 +2457,8 @@ class context {
     /** Run `fn` under the active retry policy (none -> once; in a user transaction -> once). */
     _execWithRetry(fn) {
         const cfg = (this.__retry !== undefined) ? this.__retry : context._defaultRetry;
-        if (!cfg || this.__userTx || this._surroundingTransaction()) return fn();
-        return withRetry(fn, {
+        if (!cfg || this.__userTx || this._surroundingTransaction()) return this._asItself(fn);
+        return withRetry(() => this._asItself(fn), {
             ...cfg,
             engine: this._engineName(),
             onRetry: (info) => {
@@ -2465,6 +2466,40 @@ class context {
                 if (cfg.onRetry) cfg.onRetry(info);
             },
         });
+    }
+
+    /**
+     * Run statements as this context's own: in the transaction open on its
+     * engine when this context began it or the running code was called from
+     * inside it, and beside it, on another connection, when it is another
+     * request's. (SQLite has one connection, so there is nothing to choose.)
+     */
+    _asItself(fn) {
+        const txn = this._SQLEngine && this._SQLEngine._txn;
+        return txn ? runAs(txn, this._isInside(txn), fn) : fn();
+    }
+
+    _isInside(txn) {
+        return !!this.__userTx || knownInside(txn) === true;
+    }
+
+    /**
+     * One transaction around `work`, which nobody else's statement gets into:
+     * committed when it resolves, rolled back when it throws. The caller holds
+     * the engine lock.
+     */
+    async _inOwnTransaction(work) {
+        const eng = this._SQLEngine;
+        await eng.startTransaction();
+        if (eng._txn) eng._txn.followed = true;
+        try {
+            const result = await runAs(eng._txn, true, work);
+            await eng.endTransaction();
+            return result;
+        } catch (error) {
+            try { await eng.errorTransaction(); } catch (_) { /* keep the original error */ }
+            throw error;
+        }
     }
 
     // For each column of `entity` with relationshipType === 'belongsTo', copy the
@@ -3234,7 +3269,7 @@ class context {
      */
     async saveChanges() {
         // Concurrent saveChanges() calls on a shared context are serialized.
-        // The engines hold ONE transaction client (`_txnClient`) and the
+        // The engines hold ONE open transaction (`_txn`) and the
         // tracked-entity list is shared context state, so two overlapping
         // calls used to ride the same BEGIN..COMMIT: whichever finished first
         // committed (or rolled back) BOTH callers' writes, and the other
@@ -3246,7 +3281,7 @@ class context {
         // The queue must live on whatever object owns the transaction client,
         // NOT on the context instance. MySQL/Postgres context instances built
         // from the same pooled connection all reuse ONE engine object
-        // (`this._SQLEngine = cached.engine`) with a single `_txnClient`, so a
+        // (`this._SQLEngine = cached.engine`) with a single `_txn`, so a
         // per-instance queue lets two DIFFERENT instances still ride the same
         // BEGIN..COMMIT — the exact cross-instance data loss 1.5.4 only fixed
         // for a single instance. Chaining on the engine serializes every save
@@ -3301,7 +3336,7 @@ class context {
      * after the units of work queued before it.
      */
     _unitOfWork(fn) {
-        if (this.__engineLockDepth > 0) return fn();
+        if (this.__engineLockDepth > 0) return this._asItself(fn);
         const scope = this._surroundingTransaction();
         return scope ? this._joinScope(scope, fn) : this._withEngineLock(fn);
     }
@@ -3513,17 +3548,17 @@ class context {
     get inTransaction() { return !!this.__userTx; }
 
     /**
-     * True while the connection this context uses has a transaction open,
-     * whoever opened it (1.43.0). PostgreSQL and MySQL contexts built from the
-     * same connection settings share one engine: a statement of context B runs
-     * inside a transaction that context A opened, while B's own
-     * `inTransaction` is false. On SQLite each context has its own connection,
-     * so this is also true while a transaction this context's connection began
-     * is open. False before the context has connected.
+     * True while a statement of this context, sent now, would run in an open
+     * transaction, whoever opened it (1.43.0): its own, or another context's
+     * transaction(fn) or save that this code was called from. False beside a
+     * transaction of another request (1.49.0). SQLite contexts of one class
+     * share one connection, so there it is true whenever that connection has a
+     * transaction open. False before the context has connected.
      */
     get connectionInTransaction() {
         const eng = this._SQLEngine;
-        return !!(eng && typeof eng.inTransaction === 'function' && eng.inTransaction());
+        if (!eng) return false;
+        return eng._txn ? this._isInside(eng._txn) : eng.inTransaction();
     }
 
     /**
@@ -3579,9 +3614,12 @@ class context {
             engine: this._SQLEngine, isolation: this.__userTx.isolation, open: true,
             queue: Promise.resolve(), pending: new Set(), parent: _transactionScopes.getStore() || null,
         };
+        // Only what `fn` calls is in this transaction, so it can be followed.
+        const txn = this._SQLEngine._txn;
+        if (txn) txn.followed = true;
         try {
             let result;
-            try { result = await _transactionScopes.run(scope, () => fn(this)); } finally { await this._closeScope(scope); }
+            try { result = await runAs(txn, true, () => _transactionScopes.run(scope, () => fn(this))); } finally { await this._closeScope(scope); }
             await this.commit();
             return result;
         } catch (error) {
@@ -3728,15 +3766,10 @@ class context {
                         throw error;
                     }
                 } else {
-                    await this._SQLEngine.startTransaction();
-                    try {
+                    await this._inOwnTransaction(async () => {
                         await this._processTrackedEntities(changeSet);
                         this.__clearErrorHandler();
-                        await this._SQLEngine.endTransaction();
-                    } catch (error) {
-                        await this._SQLEngine.errorTransaction();
-                        throw error;
-                    }
+                    });
                 }
             }
 
@@ -3978,9 +4011,9 @@ class context {
             );
         }
         if (params && params.length > 0) {
-            return this._SQLEngine._execute(query, params);
+            return this._asItself(() => this._SQLEngine._execute(query, params));
         }
-        return this._SQLEngine._execute(query);
+        return this._asItself(() => this._SQLEngine._execute(query));
     }
 
     /**
@@ -4020,7 +4053,7 @@ class context {
                 this.isMySQL ? 'MySQL' : this.isPostgres ? 'PostgreSQL' : 'SQLite'
             );
         }
-        return this._SQLEngine.query(sql, params || []);
+        return this._asItself(() => this._SQLEngine.query(sql, params || []));
     }
 
     /**
