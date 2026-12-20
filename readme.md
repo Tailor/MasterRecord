@@ -1746,7 +1746,7 @@ console.log(duplicate.id);  // ✅ New ID (different from original)
 
 ### .first()
 
-Get the first record ordered by primary key.
+Get the first record in the query's own order, or by primary key when it has none.
 
 **Example:**
 
@@ -1767,15 +1767,15 @@ const firstActive = await db.User
 
 ### .last()
 
-Get the last record ordered by primary key (descending).
+Get the last record in the query's own order, or by primary key when it has none.
 
 **Example:**
 
 ```javascript
 const lastUser = await db.User.last();
 
-// With custom order
-const oldestUser = await db.User
+// With custom order: the last row of that order
+const newestUser = await db.User
     .orderBy(u => u.created_at)
     .last();
 ```

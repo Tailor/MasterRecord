@@ -1,5 +1,16 @@
 # MasterRecord Changelog
 
+## v1.48.0 — first() and last() keep the query's order
+
+**Fixed:**
+- **`orderByDescending(...).first()` returned the oldest row.** `first()` only looked for `orderBy()` and put the primary key
+  in place of any other sort, so "the newest one" was the first one ever added. It now keeps `orderByDescending()`, `thenBy()`
+  and a `search()`'s best match first; only a query with no order is sorted by primary key.
+- **`last()` ignored the order it was given.** `orderBy('created_at').last()` returned the first row. It now returns the last
+  row of that order, `thenBy()` included. With no order it is still the highest primary key. After `search()` it needs an `orderBy()`.
+- **`orderByDescending('x => [x.a, x.b]')` sorted only the last column downwards**; every column now goes down.
+- PostgreSQL and MySQL: `thenBy()` without an `orderBy()` was ignored. It now sorts, as on SQLite.
+
 ## v1.47.0 — previews and lengths of text columns; many rows updated at once
 
 **New: `pick()` on one table.** The columns of each row as plain objects, not tracked, under the names you give, like

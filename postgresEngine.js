@@ -808,10 +808,9 @@ class postgresEngine {
             orderByType = "DESC";
             orderByEntity = query.orderByDesc;
         }
-        if (!orderByEntity) return "";
 
         // Security: Validate field exists in entity before interpolating into SQL.
-        if (entity && orderByEntity.selectFields) {
+        if (entity && orderByEntity && orderByEntity.selectFields) {
             for (const item in orderByEntity.selectFields) {
                 const field = orderByEntity.selectFields[item];
                 if (!entity[field]) {
@@ -822,10 +821,10 @@ class postgresEngine {
 
         const entityStr = this.getEntity(query.parentName, query.entityMap);
         const fieldList = [];
-        for (const item in orderByEntity.selectFields) {
-            fieldList.push(`${entityStr}.${this._q(orderByEntity.selectFields[item])}`);
+        for (const item in (orderByEntity ? orderByEntity.selectFields : {})) {
+            fieldList.push(`${entityStr}.${this._q(orderByEntity.selectFields[item])} ${orderByType}`);
         }
-        let out = fieldList.length ? `ORDER BY ${fieldList.join(', ')} ${orderByType}` : "";
+        let out = fieldList.length ? `ORDER BY ${fieldList.join(', ')}` : "";
         // thenBy / thenByDescending (EF ThenBy)
         const thenBy = Array.isArray(query.thenBy) ? query.thenBy : [];
         if (thenBy.length) {
