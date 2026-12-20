@@ -1,5 +1,26 @@
 # MasterRecord Changelog
 
+## v1.49.0 — an open transaction belongs to the code that opened it
+
+**Fixed, PostgreSQL and MySQL.** Contexts with the same settings share one engine, and while a save or a transaction was
+open it sent every statement down that transaction, whoever asked. With two requests at once:
+- a read failed with "current transaction is aborted" because another request's save had failed (PostgreSQL);
+- a read returned rows that were then rolled back;
+- a `ctx.query()` write was undone by somebody else's rollback.
+
+A statement now runs in the open transaction only when it was called from inside it: from the function given to
+`transaction()`, from a hook of the save, or by the context that called `beginTransaction()`. Any other statement takes a
+connection of its own from the pool. Contexts used inside `transaction(fn)` join it as before.
+
+**Changed:**
+- After `a.beginTransaction()`, what another context `b` reads is no longer in that transaction, so it does not see `a`'s
+  uncommitted rows. Use `a.transaction(fn)` to have both in one.
+- `ctx.connectionInTransaction` is true when a statement of this context, sent now, would run in an open transaction. It
+  is false beside another request's.
+
+SQLite is unchanged: contexts of one class share its one connection. A context instance shared by several requests is
+still one unit of work: what they do through it while its own `transaction()` is open is part of that transaction.
+
 ## v1.48.0 — first() and last() keep the query's order
 
 **Fixed:**

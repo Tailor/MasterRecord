@@ -733,28 +733,23 @@ class queryMethods{
         const ctx = this.__context;
         return this.__runExecute(async eng => {
             const inTx = typeof eng.inTransaction === 'function' && eng.inTransaction();
-            let sp = null;
-            let ownTx = false;
-            if (inTx && typeof eng.savepoint === 'function') {
-                sp = ctx._nextSavepoint('mr_sp');
-                await eng.savepoint(sp);
-            } else if (!inTx && carriers.length > 1) {
-                await eng.startTransaction();
-                ownTx = true;
-            }
-            const out = [];
-            try {
+            const insertAll = async () => {
+                const out = [];
                 for (const c of carriers) out.push(await this.__insertCarrierRow(eng, c));
-                if (sp) await eng.releaseSavepoint(sp);
-                if (ownTx) await eng.endTransaction();
+                return many ? out : out[0];
+            };
+            if (!inTx) return carriers.length > 1 ? ctx._inOwnTransaction(insertAll) : insertAll();
+            if (typeof eng.savepoint !== 'function') return insertAll();
+            const sp = ctx._nextSavepoint('mr_sp');
+            await eng.savepoint(sp);
+            try {
+                const out = await insertAll();
+                await eng.releaseSavepoint(sp);
+                return out;
             } catch (error) {
-                try {
-                    if (sp) await eng.rollbackToSavepoint(sp);
-                    if (ownTx) await eng.errorTransaction();
-                } catch (_) { /* keep the original error */ }
+                try { await eng.rollbackToSavepoint(sp); } catch (_) { /* keep the original error */ }
                 throw error;
             }
-            return many ? out : out[0];
         });
     }
 

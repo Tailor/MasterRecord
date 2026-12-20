@@ -9,6 +9,7 @@ import tools from './Tools.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
 import { logCommand } from './logging.js';
 import { checkFault } from './faults.js';
+import { isInside } from './transactionFlow.js';
 import pg from 'pg';
 
 const { Pool } = pg;
@@ -20,9 +21,9 @@ class postgresEngine {
         this.db = null;
         this.dbType = 'postgres';
         this.unsupportedWords = ["order"];
-        // Holds a dedicated pooled client while a transaction is open so every
-        // statement in saveChanges() runs on the same client (BEGIN..COMMIT).
-        this._txnClient = null;
+        // The open transaction, or null: { client, followed, ended }. Its client
+        // runs every statement of the code inside it (see transactionFlow.js).
+        this._txn = null;
     }
 
     /**
@@ -1227,12 +1228,14 @@ class postgresEngine {
             // Inside a transaction, reuse the transaction's client so every
             // statement is part of the same BEGIN..COMMIT unit (and don't
             // release it — endTransaction/errorTransaction owns its lifecycle).
+            // Anybody else's statement takes a client of its own.
             const start = process.hrtime.bigint();
             const done = (error) => this._notifyCommand({ sql: query, params, durationMs: Number(process.hrtime.bigint() - start) / 1e6, engine: 'postgres', migration: isMigration, ...(error ? { error } : {}) });
-            if (this._txnClient) {
+            const inside = this._insideClient();
+            if (inside) {
                 try {
                     if (this.__mrFaults && this.__mrFaults.length) checkFault(this, query, 'before');
-                    const r = await this._txnClient.query(query, params);
+                    const r = await inside.query(query, params);
                     if (this.__mrFaults && this.__mrFaults.length) checkFault(this, query, 'after');
                     done(); return r;
                 }
@@ -1264,7 +1267,7 @@ class postgresEngine {
     // autocommitted per statement and a mid-batch error left partial data.
 
     async startTransaction(options = {}){
-        if(this._txnClient){ return; }
+        if(this._txn){ return; }
         // options.isolation is one of three checked words (context._transactionOptions).
         const levels = { 'read committed': 'READ COMMITTED', 'repeatable read': 'REPEATABLE READ', 'serializable': 'SERIALIZABLE' };
         const level = options && options.isolation ? levels[options.isolation] : null;
@@ -1276,13 +1279,14 @@ class postgresEngine {
             client.release();
             throw e;
         }
-        this._txnClient = client;
+        this._txn = { client, followed: false, ended: false };
     }
 
     async endTransaction(){
-        if(!this._txnClient){ return; }
-        const client = this._txnClient;
-        this._txnClient = null;
+        if(!this._txn){ return; }
+        const { client } = this._txn;
+        this._txn.ended = true;
+        this._txn = null;
         try {
             await client.query('COMMIT');
         } finally {
@@ -1291,9 +1295,10 @@ class postgresEngine {
     }
 
     async errorTransaction(){
-        if(!this._txnClient){ return; }
-        const client = this._txnClient;
-        this._txnClient = null;
+        if(!this._txn){ return; }
+        const { client } = this._txn;
+        this._txn.ended = true;
+        this._txn = null;
         try {
             await client.query('ROLLBACK');
         } finally {
@@ -1301,23 +1306,29 @@ class postgresEngine {
         }
     }
 
+    /** Is the calling code inside the open transaction? */
     inTransaction(){
-        return !!this._txnClient;
+        return isInside(this._txn);
+    }
+
+    /** The transaction's client when the calling code is inside it, or null. */
+    _insideClient(){
+        return isInside(this._txn) ? this._txn.client : null;
     }
 
     // Nested rollback points so a failed bulk write can be undone without
     // aborting (Postgres marks a transaction "aborted" after any statement
     // error) the enclosing transaction. `name` is an internal identifier.
     async savepoint(name){
-        return this._txnClient.query(`SAVEPOINT ${name}`);
+        return this._txn.client.query(`SAVEPOINT ${name}`);
     }
 
     async releaseSavepoint(name){
-        return this._txnClient.query(`RELEASE SAVEPOINT ${name}`);
+        return this._txn.client.query(`RELEASE SAVEPOINT ${name}`);
     }
 
     async rollbackToSavepoint(name){
-        return this._txnClient.query(`ROLLBACK TO SAVEPOINT ${name}`);
+        return this._txn.client.query(`ROLLBACK TO SAVEPOINT ${name}`);
     }
 
     /**

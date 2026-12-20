@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import FieldTransformer from './Entity/fieldTransformer.js';
 import { logCommand } from './logging.js';
 import { checkFault } from './faults.js';
+import { isInside } from './transactionFlow.js';
 
 class MySQLEngine {
 
@@ -18,9 +19,9 @@ class MySQLEngine {
         this.db = null;
         this.dbType = 'mysql';
         this.unsupportedWords = ["order"];
-        // Holds a dedicated pooled connection while a transaction is open so
-        // every statement in saveChanges() runs on the same connection.
-        this._txnConn = null;
+        // The open transaction, or null: { conn, followed, ended }. Its connection
+        // runs every statement of the code inside it (see transactionFlow.js).
+        this._txn = null;
     }
 
     // Quote a MySQL identifier, escaping any embedded backtick by doubling it
@@ -1194,7 +1195,7 @@ class MySQLEngine {
      * quoted literals (row guards); never for caller SQL.
      */
     async _executeUnprepared(query) {
-        const runner = this._txnConn || this.pool;
+        const runner = this._runner();
         const start = process.hrtime.bigint();
         try {
             if (this.__mrFaults && this.__mrFaults.length) checkFault(this, query, 'before');
@@ -1220,10 +1221,10 @@ class MySQLEngine {
             // Logging (redacted params, slow-query warnings, migration DDL) is
             // handled centrally by logging.js via _notifyCommand below.
 
-            // When a transaction is open, run on its dedicated connection so
-            // every statement is part of the same atomic unit; otherwise use
-            // the pool (which grabs any free connection).
-            const runner = this._txnConn || this.pool;
+            // Inside a transaction, run on its connection so every statement is
+            // part of the same atomic unit; anybody else's statement uses the
+            // pool (which grabs any free connection).
+            const runner = this._runner();
             const start = process.hrtime.bigint();
             try {
                 if (this.__mrFaults && this.__mrFaults.length) checkFault(this, query, 'before');
@@ -1258,7 +1259,7 @@ class MySQLEngine {
     // one statement at a time and a mid-batch error left partial data.
 
     async startTransaction(options = {}){
-        if(this._txnConn){ return; } // already inside a transaction
+        if(this._txn){ return; } // already inside a transaction
         // options.isolation is one of three checked words (context._transactionOptions).
         // SET TRANSACTION (no SESSION) applies to the next transaction on this
         // connection only, so the pooled connection goes back unchanged.
@@ -1273,13 +1274,14 @@ class MySQLEngine {
             conn.release();
             throw e;
         }
-        this._txnConn = conn;
+        this._txn = { conn, followed: false, ended: false };
     }
 
     async endTransaction(){
-        if(!this._txnConn){ return; }
-        const conn = this._txnConn;
-        this._txnConn = null;
+        if(!this._txn){ return; }
+        const { conn } = this._txn;
+        this._txn.ended = true;
+        this._txn = null;
         try {
             await conn.commit();
         } finally {
@@ -1289,9 +1291,10 @@ class MySQLEngine {
     }
 
     async errorTransaction(){
-        if(!this._txnConn){ return; }
-        const conn = this._txnConn;
-        this._txnConn = null;
+        if(!this._txn){ return; }
+        const { conn } = this._txn;
+        this._txn.ended = true;
+        this._txn = null;
         try {
             await conn.rollback();
         } finally {
@@ -1307,14 +1310,15 @@ class MySQLEngine {
      * `timeoutSeconds`, then throws.
      */
     async advisoryLock(name, timeoutSeconds = 60){
-        if(!this._txnConn){ throw new Error('masterrecord: advisoryLock() holds the lock until the transaction ends; call it inside ctx.transaction(...).'); }
+        if(!this.inTransaction()){ throw new Error('masterrecord: advisoryLock() holds the lock until the transaction ends; call it inside ctx.transaction(...).'); }
         // MySQL lock names are at most 64 characters: hash longer ones.
         const key = name.length <= 64 ? name : 'mr:' + crypto.createHash('sha256').update(name).digest('hex').slice(0, 60);
-        const [rows] = await this._txnConn.query('SELECT GET_LOCK(?, ?) AS got', [key, timeoutSeconds]);
+        const { conn } = this._txn;
+        const [rows] = await conn.query('SELECT GET_LOCK(?, ?) AS got', [key, timeoutSeconds]);
         if(!rows || !rows[0] || Number(rows[0].got) !== 1){
             throw new Error(`masterrecord: advisoryLock('${name}') timed out after ${timeoutSeconds}s.`);
         }
-        (this._txnConn.__mrAdvisoryLocks ||= []).push(key);
+        (conn.__mrAdvisoryLocks ||= []).push(key);
     }
 
     async _releaseAdvisoryLocks(conn){
@@ -1325,22 +1329,28 @@ class MySQLEngine {
         }
     }
 
+    /** Is the calling code inside the open transaction? */
     inTransaction(){
-        return !!this._txnConn;
+        return isInside(this._txn);
+    }
+
+    /** What runs the calling code's statements: its transaction's connection, or the pool. */
+    _runner(){
+        return isInside(this._txn) ? this._txn.conn : this.pool;
     }
 
     // Nested rollback points so a failed bulk write can be undone without
     // aborting the enclosing transaction. `name` is an internal identifier.
     async savepoint(name){
-        return (this._txnConn || this.pool).query(`SAVEPOINT ${name}`);
+        return this._txn.conn.query(`SAVEPOINT ${name}`);
     }
 
     async releaseSavepoint(name){
-        return (this._txnConn || this.pool).query(`RELEASE SAVEPOINT ${name}`);
+        return this._txn.conn.query(`RELEASE SAVEPOINT ${name}`);
     }
 
     async rollbackToSavepoint(name){
-        return (this._txnConn || this.pool).query(`ROLLBACK TO SAVEPOINT ${name}`);
+        return this._txn.conn.query(`ROLLBACK TO SAVEPOINT ${name}`);
     }
 
     /**

@@ -593,7 +593,7 @@ class DatabaseFacade {
         const engine = this.context._SQLEngine;
         if (db === 'mysql') return engine.advisoryLock(key);
         if (db !== 'postgres') throw new Error('masterrecord: advisoryLock() is supported on PostgreSQL, MySQL and SQLite.');
-        if (!(typeof engine.inTransaction === 'function' ? engine.inTransaction() : engine._txnClient)) {
+        if (!engine.inTransaction()) {
             throw new Error('masterrecord: advisoryLock() holds the lock until the transaction ends; call it inside ctx.transaction(...).');
         }
         await engine._runWithParams('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [key]);
