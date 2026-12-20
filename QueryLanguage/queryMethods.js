@@ -1438,48 +1438,51 @@ class queryMethods{
         }
     }
 
+    /** The name of the entity's primary key column, or null. */
+    __primaryKeyName() {
+        for (const fieldName in this.__entity) {
+            if (this.__entity[fieldName]?.primary === true) return fieldName;
+        }
+        return null;
+    }
+
+    /** Whether the query says what order it wants: a sort, or a full-text search (best match first). */
+    __hasOrder() {
+        const s = this.__queryObject.script;
+        return Boolean(s.orderBy || s.orderByDesc || (s.thenBy && s.thenBy.length) || s.search);
+    }
+
     /**
-     * Get first record ordered by primary key
+     * The first row in the query's own order; by primary key when it has none.
      */
     async first() {
-        // Find primary key
-        let primaryKey = null;
-        for (const fieldName in this.__entity) {
-            if (this.__entity[fieldName]?.primary === true) {
-                primaryKey = fieldName;
-                break;
-            }
-        }
-
-        if (primaryKey && !this.__queryObject.script.orderBy) {
-            // Use proper orderBy syntax with lambda expression
-            const orderByExpr = `e => e.${primaryKey}`;
-            this.orderBy(orderByExpr);
-        }
-
+        const primaryKey = this.__primaryKeyName();
+        if (primaryKey && !this.__hasOrder()) this.orderBy(`e => e.${primaryKey}`);
         this.__queryObject.script.take = 1;
         return await this.single();
     }
 
     /**
-     * Get last record ordered by primary key descending
+     * The last row in the query's own order: the same sort, turned round. By primary key when it has none.
      */
     async last() {
-        let primaryKey = null;
-        for (const fieldName in this.__entity) {
-            if (this.__entity[fieldName]?.primary === true) {
-                primaryKey = fieldName;
-                break;
-            }
+        const s = this.__queryObject.script;
+        if (s.search && !(s.orderBy || s.orderByDesc || (s.thenBy && s.thenBy.length))) {
+            this.__reset();
+            throw new Error('masterrecord: last() after search() needs an orderBy(): a search has no last row of its own.');
         }
-
-        if (primaryKey && !this.__queryObject.script.orderBy) {
-            // Use proper orderByDescending syntax with lambda expression
-            const orderByExpr = `e => e.${primaryKey}`;
-            this.orderByDescending(orderByExpr);
+        if (this.__hasOrder()) {
+            // orderBy wins when both are set, as it does in the engines.
+            const ascending = s.orderBy || false;
+            const descending = ascending ? false : (s.orderByDesc || false);
+            s.orderBy = descending;
+            s.orderByDesc = ascending;
+            s.thenBy = (s.thenBy || []).map((key) => ({ ...key, dir: key.dir === 'DESC' ? 'ASC' : 'DESC' }));
+        } else {
+            const primaryKey = this.__primaryKeyName();
+            if (primaryKey) this.orderByDescending(`e => e.${primaryKey}`);
         }
-
-        this.__queryObject.script.take = 1;
+        s.take = 1;
         return await this.single();
     }
 

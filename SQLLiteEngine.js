@@ -480,10 +480,10 @@ class SQLLiteEngine {
             const entityAlias = this.getEntity(query.parentName, query.entityMap);
             const fieldList = [];
             for (const item in orderByEntity.selectFields) {
-                fieldList.push(`${entityAlias}.${orderByEntity.selectFields[item]}`);
+                fieldList.push(`${entityAlias}.${orderByEntity.selectFields[item]} ${orderByType}`);
             };
             strQuery = "ORDER BY";
-            strQuery += ` ${fieldList.join(', ')} ${orderByType}`;
+            strQuery += ` ${fieldList.join(', ')}`;
         }
         // thenBy / thenByDescending (EF ThenBy): secondary sort keys, each with
         // its own direction, appended after the primary ORDER BY.
