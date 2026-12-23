@@ -460,9 +460,9 @@ masterrecord remove-migration AppContext          # deletes the latest migration
 masterrecord remove-migration AppContext --force  # applied? revert it (down, transactional) first, then delete
 ```
 
-Like Entity Framework, a migration that has already been applied to the database is refused unless `--force`, which runs its `down()` in its own transaction (via the same atomic step as `update-database`), removes its tracking row, updates the snapshot's `latestMigration`, and then deletes the file.
+Like Entity Framework, a migration that has already been applied to the database is refused unless `--force`, which runs its `down()` in its own transaction (via the same atomic step as `update-database`), removes its tracking row, and then deletes the file.
 
-The rest of the snapshot keeps the changes of the removed migration, so the next `add-migration` does not see them and says "No changes detected". Put `<contextname>_contextSnapShot.json` back from version control before you generate the migration again.
+The snapshot goes back to what it was before the migration, so the next `add-migration` finds the changes again (1.58.0). For that, `add-migration` writes the difference in a comment on the last line of the migration's file: leave it there. A migration written by an older version has no such line. The command then says so; put `<contextname>_contextSnapShot.json` back from version control before you generate the migration again.
 
 ## Reliability & observability
 
@@ -605,9 +605,9 @@ Short names: `em` enable-migrations, `am` add-migration, `ud` update-database, `
 
 What to know before you use some of them:
 
-- `script` compares with the connected database, and its tables decide which statements it writes. Connect to a database in the same state as the one the SQL is for, and read the SQL first. On an empty database a script of more than one migration does not run as it is. `--idempotent` wraps each migration in a check; only PostgreSQL has it.
+- `script` starts from the tables of the connected database, and each migration continues from what the ones before it leave. Connect to a database in the same state as the one the SQL is for; for a new one that is an empty database (1.58.0). It changes nothing: what a migration writes with `seed()`, `this.context.execute()` or the model goes into the script, with its values in place (1.58.0; before, it was really written). A row added through the model without its key cannot be scripted, because only the database gives the key: use `seed()`. Statements that a migration sends through the raw driver, `this.context.db`, are not caught. `--idempotent` wraps each migration in a check; only PostgreSQL has it.
 - `update-database-target <migrationFileName>` (`udt`) only goes back: it reverts the newer migrations and their records, and applies nothing (1.55.0; before, it kept the records). [`ctx.database.migrate(name)`](#from-code) goes both ways.
-- `update-database-restart` (`udr`) runs `up()` of every migration again and records nothing. Do not use it to apply migrations.
+- `update-database-restart` (`udr`) takes every applied migration back, newest first, and applies them all again. The rows in their tables are gone, so it asks for `--force` (1.58.0; before, it ran every `up()` once more and recorded nothing).
 
 Each migration is applied **atomically** (its DDL and its tracking-table row commit or roll back together) on SQLite and PostgreSQL; MySQL DDL implicitly commits, so a failed MySQL migration may leave earlier statements of that migration applied — re-run after fixing. A generated migration for a removed+added column with the same definition carries a `// POSSIBLE RENAME` advisory with the `renameColumn(...)` call to use instead of the data-destroying drop+add (like EF, renames are never guessed).
 

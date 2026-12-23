@@ -105,3 +105,41 @@ for (const eng of engines('query-cache')) {
         assert.deepEqual(await names(other.QcItem.cache()), ['after']);
     });
 }
+
+// Until 1.56.0 the rows of a read that was still running when somebody else saved were cached after the save dropped the old ones.
+for (const eng of engines('query-cache-late')) {
+    for (const how of ['toList', 'single']) test(`[${eng.name}] ${how}(): rows read before a change are not cached after it`, eng.opts, async () => {
+        const { db, Context } = await eng.open([QcItem]);
+        await db.QcItem.insert({ name: 'before' });
+        const reader = new Context();
+        await reader._ensureReady();
+        const method = how === 'toList' ? 'all' : 'get';
+        const read = reader._SQLEngine[method];
+        reader._SQLEngine[method] = async function (...args) {
+            const rows = await read.apply(this, args);
+            reader._SQLEngine[method] = read;
+            await db.transaction(() => db.QcItem.where('i => i.id == $$', 1).executeUpdate({ name: 'after' }));
+            return rows;
+        };
+        const ask = async () => { const r = await reader.QcItem.where('i => i.id == $$', 1).cache()[how](); return (Array.isArray(r) ? r[0] : r).name; };
+        assert.equal(await ask(), 'before');
+        assert.equal(await ask(), 'after');
+    });
+
+    test(`[${eng.name}] rows read before clearQueryCache() are not cached after it`, eng.opts, async () => {
+        const { db, Context } = await eng.open([QcItem]);
+        await db.QcItem.insert({ name: 'before' });
+        const reader = new Context();
+        await reader._ensureReady();
+        const all = reader._SQLEngine.all;
+        reader._SQLEngine.all = async function (...args) {
+            const rows = await all.apply(this, args);
+            reader._SQLEngine.all = all;
+            await db.execute(`UPDATE ${eng.quote('QcItem')} SET ${eng.quote('name')} = 'after'`);
+            db.clearQueryCache();
+            return rows;
+        };
+        await reader.QcItem.cache().toList();
+        assert.deepEqual(await names(reader.QcItem.cache()), ['after']);
+    });
+}

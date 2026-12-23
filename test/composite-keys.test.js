@@ -43,8 +43,8 @@ test('DDL: table-level PRIMARY KEY (orderId, lineNo), NOT NULL key columns, no i
     const { ctx } = makeCtx();
     const def = entityDef(ctx, 'OrderLine');
     const sqlite = new SQLiteQuery().createTable(def);
-    assert.match(sqlite, /PRIMARY KEY \(orderId, lineNo\)/);
-    assert.match(sqlite, /orderId INTEGER NOT NULL/); assert.match(sqlite, /lineNo INTEGER NOT NULL/);
+    assert.match(sqlite, /PRIMARY KEY \(\[orderId\], \[lineNo\]\)/);
+    assert.match(sqlite, /\[orderId\] INTEGER NOT NULL/); assert.match(sqlite, /\[lineNo\] INTEGER NOT NULL/);
     assert.equal((sqlite.match(/PRIMARY KEY/g) || []).length, 1, 'no inline PRIMARY KEY');
     assert.ok(!/AUTOINCREMENT/.test(sqlite));
     assert.match(new MySQLQuery().createTable(def), /PRIMARY KEY \(`orderId`, `lineNo`\)/);

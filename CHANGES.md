@@ -1,5 +1,51 @@
 # MasterRecord Changelog
 
+## v1.58.0 — the older faults that were left
+
+All of it was tested on SQLite, PostgreSQL 16 and MySQL 8.4.
+
+**Fixed: saves and queries**
+
+| | Before | Now |
+|---|---|---|
+| A change to a new row between its INSERT and the end of the save, by a hook or by other code | lost, and the row looked saved | stays, and the next save writes it |
+| A new row whose only values are `null`, or that has none | the insert failed | saved |
+| `where(r => r.name == 'null')` | found the rows without a name | looks for the word. `== null` finds rows without a name, as before |
+| `where(r => r.id == $$, 5n)` | threw on the BigInt | works |
+| A column called `order`, `group` or `select` on SQLite, and one called `order` on MySQL | syntax error, or "unknown column" | works, also in migrations and full-text indexes |
+| `toObject({ depth: 0 })` | gave the relations too | gives the columns only |
+| `stopCascadeOnDelete()` on `hasMany()` or `hasOne()` | did nothing: the children went with their parent | they stay with an empty key. When their key is required, the parent cannot be deleted |
+
+**Fixed: `.cache()`**
+
+| | Before | Now |
+|---|---|---|
+| A row from Redis | a plain object, without `save()` and relations | a row like any other |
+| Rows read before a change of their table, arriving after it | cached, and given until the TTL was over | not kept |
+| Several processes on Redis with `ioredis` | did not hear of each other's changes, and gave old rows for up to 30 seconds | hear of them |
+
+**Fixed: databases and migrations**
+
+| | Before | Now |
+|---|---|---|
+| `script` for an empty database | wrote SQL that did not run, or failed | writes what `update-database` would run |
+| `script` with a migration that uses `this.context.execute()` or the model | really wrote to the database | puts it in the script |
+| `update-database-restart` | ran every `up()` again and recorded nothing | takes all migrations back, applies them again and records them. Needs `--force` |
+| `remove-migration` | left the changes in the snapshot, so the next `add-migration` found none | takes the snapshot back |
+| `generateCreateScript()` | left out the indexes | has them |
+| `ensureCreated()` after `ensureDeleted()` on one context, on SQLite | threw | works |
+
+**Changed: look at these before you update**
+- **A change made during a save is written by the next save.** That includes a change that `afterSave()` makes to its own new row. Before, it was dropped without a word.
+- **`stopCascadeOnDelete()` on `hasMany()` or `hasOne()`** changes the foreign key of tables made from now on. A table that exists keeps `ON DELETE CASCADE`, so its children still go. On PostgreSQL and MySQL change it in a migration, with `dropForeignKey()` and `addForeignKey()`.
+- `update-database-restart` stops without `--force`, because every row in the tables goes.
+- `add-migration` puts one comment line at the end of the migration. `remove-migration` needs it. For a migration without it, the command asks you to take the snapshot back from version control, as before.
+- `script` writes the SQL alone to stdout. Everything else it says goes to stderr. It stops at a migration that adds a row through the model without its key, because only the database gives that key: use `this.seed()` there.
+- A row without the key that it must bring itself, such as a `code`, fails with the message of the database and no longer with "No columns to insert".
+- On SQLite, column names stand in `[brackets]` in the SQL. That matters only to code that compares the text of statements.
+- `toObject({ depth: 0 })` and conditions with `'null'` in quotes give other results, as the table says.
+- An own cache in `_queryCache` works as before. With a method `stamp(table)`, its result comes back as the last argument of `get()` and `set()`.
+
 ## v1.56.0 — a query keeps its conditions when it is asked again, and `search({ in })` looks only where it says
 
 Both mistakes were silent. Everything here was tested on SQLite, PostgreSQL 16 and MySQL 8.4.

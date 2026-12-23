@@ -1,5 +1,6 @@
 // version 1.0.0 - FAANG-Level Refactored
 import tools from './Tools.js';
+import { linkToOwner } from './parentLinks.js';
 
 // Constants for relationship types
 const RELATIONSHIP_TYPES = {
@@ -72,36 +73,7 @@ class DeleteManager {
             throw new Error('Entity missing __entity metadata');
         }
 
-        const entityKeys = Object.keys(entity.__entity);
-
-        // Loop through all entity properties to find relationships
-        for (const property of entityKeys) {
-            const propertyConfig = entity.__entity[property];
-
-            // Check if this is a relationship that needs cascade deletion
-            if (this._isRelationshipType(propertyConfig.type)) {
-                // Read the backing field directly to avoid triggering lazy-loading
-                // getters, which can return Promises or error strings
-                const relatedModel = tools.getSlot(entity, "_" + property);
-
-                if (relatedModel === null || relatedModel === undefined) {
-                    // Unloaded relationships are safe to skip — the database
-                    // handles FK constraints; only cascade explicitly loaded data
-                    continue;
-                }
-
-                // Only cascade into values that are actual tracked entities
-                if (Array.isArray(relatedModel)) {
-                    for (const item of relatedModel) {
-                        if (item && item.__entity) {
-                            await this.cascadeDelete(item);
-                        }
-                    }
-                } else if (relatedModel && relatedModel.__entity) {
-                    await this.cascadeDelete(relatedModel);
-                }
-            }
-        }
+        await this._deleteLoadedChildren(entity);
 
         // Delete the entity itself after cascading. Carry the entity's
         // concurrency tokens (original values) into the DELETE's WHERE and
@@ -125,6 +97,7 @@ class DeleteManager {
         if (ctx && typeof ctx._assertAffected === 'function') {
             ctx._assertAffected(result, entity, 'delete');
         }
+        this._releaseKeptChildren(entity);
     }
 
     /**
@@ -150,35 +123,56 @@ class DeleteManager {
                 throw new Error(`Entity at index ${i} missing __entity metadata`);
             }
 
-            const entityKeys = Object.keys(entity.__entity);
-
-            // Loop through relationships for cascade
-            for (const property of entityKeys) {
-                const propertyConfig = entity.__entity[property];
-
-                if (this._isRelationshipType(propertyConfig.type)) {
-                    // Read backing field directly to avoid triggering lazy-loading getters
-                    const relatedModel = tools.getSlot(entity, "_" + property);
-
-                    if (relatedModel === null || relatedModel === undefined) {
-                        continue;
-                    }
-
-                    // Only cascade into actual tracked entities
-                    if (Array.isArray(relatedModel)) {
-                        for (const item of relatedModel) {
-                            if (item && item.__entity) {
-                                await this.cascadeDelete(item);
-                            }
-                        }
-                    } else if (relatedModel && relatedModel.__entity) {
-                        await this.cascadeDelete(relatedModel);
-                    }
-                }
-            }
+            await this._deleteLoadedChildren(entity);
 
             // Delete the entity
             await this._SQLEngine.delete(entity);
+            this._releaseKeptChildren(entity);
+        }
+    }
+
+    /**
+     * Delete the children that were loaded with a row. The others are the
+     * database's: its foreign keys say what becomes of them. The same goes for
+     * the children of a relation with stopCascadeOnDelete().
+     * @private
+     */
+    async _deleteLoadedChildren(entity) {
+        for (const property of Object.keys(entity.__entity)) {
+            const relation = entity.__entity[property];
+            if (!this._isRelationshipType(relation.type) || relation.cascadeOnDelete === false) continue;
+            for (const item of this._loadedChildren(entity, property)) await this.cascadeDelete(item);
+        }
+    }
+
+    /**
+     * The tracked rows of a relation that was loaded. Read from the backing
+     * field: a lazy-loading getter can answer with a Promise.
+     * @private
+     */
+    _loadedChildren(entity, property) {
+        const related = tools.getSlot(entity, '_' + property);
+        return (Array.isArray(related) ? related : [related]).filter(item => item && item.__entity);
+    }
+
+    /**
+     * The database emptied the foreign key of the children that stay
+     * (stopCascadeOnDelete(), nullable key). So do the loaded ones here.
+     * @private
+     */
+    _releaseKeptChildren(entity) {
+        for (const property of Object.keys(entity.__entity)) {
+            const relation = entity.__entity[property];
+            if (relation.cascadeOnDelete !== false || (relation.type !== RELATIONSHIP_TYPES.HAS_MANY && relation.type !== RELATIONSHIP_TYPES.HAS_ONE)) continue;
+            for (const child of this._loadedChildren(entity, property)) {
+                const link = linkToOwner(entity.__entity, child.__entity, relation);
+                const key = tools.dataValue(entity, tools.getPrimaryKeyObject(entity.__entity));
+                if (!link || String(tools.dataValue(child, link.column)) !== String(key)) continue;   // it has another parent by now
+                tools.setSlot(child, '_' + link.column, null);
+                tools.deleteSlot(child, '_' + link.field);
+                if (link.field === link.column) tools.setSlot(child, '_' + link.field, null);
+                if (child.__originalValues) child.__originalValues[link.column] = null;
+            }
         }
     }
 

@@ -433,6 +433,25 @@ class Tools{
         return friendly;
     }
 
+    // A value as it is shown in an error message. JSON.stringify alone throws on a BigInt and on an object with a circle.
+    static preview(value){
+        try { return JSON.stringify(value, (_key, v) => (typeof v === 'bigint' ? `${v}n` : v)); }
+        catch { return String(value); }
+    }
+
+    // JSON.stringify for the key of a cached query. A BigInt is written so that it is no other value.
+    static keyText(value){
+        return JSON.stringify(value, (_key, v) => (typeof v === 'bigint' ? { bigint: String(v) } : v));
+    }
+
+    // The column that stands for a row in which nothing is given: `INSERT INTO T (id) VALUES (DEFAULT)`.
+    static columnOfEmptyRow(entity){
+        const columns = Object.keys(entity).filter(k => !k.startsWith('__') && entity[k] && typeof entity[k] === 'object' && !entity[k].computedSql
+            && !entity[k].lifecycle && entity[k].type !== 'hasOne' && entity[k].type !== 'hasMany' && entity[k].type !== 'hasManyThrough');
+        const column = columns.find(k => entity[k].auto) || columns.find(k => entity[k].nullable) || columns[0];
+        return column && entity[column].relationshipType === 'belongsTo' ? entity[column].foreignKey : column;
+    }
+
     // Escape a value for safe interpolation inside a single-quoted SQL string
     // literal. Doubling the single quote is the ANSI-standard escape and is
     // correct on SQLite, MySQL, and Postgres (with standard_conforming_strings,

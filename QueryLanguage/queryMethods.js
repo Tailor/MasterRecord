@@ -1764,23 +1764,31 @@ class queryMethods extends QueryChain {
      * PostgreSQL schemas never answer each other. In an open transaction the
      * cache is left alone, both ways: the rows are not everybody's before the
      * commit. `extra` tells the shapes of a row apart.
+     *
+     * A cache in this process holds entities. One in Redis cannot: it holds the
+     * rows of the database (`keepsRows`), and the query makes entities of them as
+     * it does after a read.
      */
     async __cached(extra){
         const ctx = this.__context;
         const cache = ctx._queryCache;
         const script = this.__queryObject.script;
         const table = this.__entity.__name;
-        const key = cache.generateKey(`${ctx._databaseId()}|${JSON.stringify(script)}${this.__includesKey()}${extra}`,
+        const key = cache.generateKey(`${ctx._databaseId()}|${tools.keyText(script)}${this.__includesKey()}${extra}`,
             script.parameters ? script.parameters.getParams() : [], table);
         let shared = !ctx.connectionInTransaction;
+        // Asked for before the read: when the table changes while the read is under way, its rows are not kept.
+        const stamp = shared && typeof cache.stamp === 'function' ? await cache.stamp(table) : undefined;
+        const keepsRows = cache.keepsRows === true;
         return {
+            keepsRows,
             // `await` so an async cache (RedisQueryCache) works: without it a
             // Promise is always truthy and `.cache()` queries returned a
             // Promise-of-entity instead of the entity.
-            result: shared ? await cache.get(key) : null,
+            result: shared ? await cache.get(key, stamp) : null,
             // SQLite contexts share one connection: by now somebody else's transaction can be open on it.
             reading: () => { shared = shared && !ctx.connectionInTransaction; },
-            keep: (result) => { if (shared && !ctx.connectionInTransaction) cache.set(key, result, table); },
+            keep: (rows, result) => { if (shared && !ctx.connectionInTransaction) cache.set(key, keepsRows ? rows : result, table, stamp); },
         };
     }
 
@@ -1804,18 +1812,21 @@ class queryMethods extends QueryChain {
         // Check cache first (if enabled for this query)
         const cache = this.__useCache ? await this.__cached('') : null;
         if (cache && cache.result) {
-            // Cached entities already have methods - return directly
-            return cache.result;
+            if (!cache.keepsRows) return cache.result;
+            const cached = this.__singleEntityBuilder(cache.result);
+            await this.__loadIncludes(cached);
+            return cached;
         }
 
         // Cache miss - execute query
         let result = null;
+        let read = null;
         if(this.__context.isSQLite || this.__context.isMySQL || this.__context.isPostgres){
-            const entityValue = await this.__context._execWithRetry(() => {
+            read = await this.__context._execWithRetry(() => {
                 if (cache) cache.reading();
                 return this.__context._SQLEngine.get(this.__queryObject.script, this.__entity, this.__context);
             });
-            result = this.__singleEntityBuilder(entityValue);
+            result = this.__singleEntityBuilder(read);
         }
         else {
             throw new Error('No database type configured. Ensure context.env() or context.useMySql()/useSqlite() has been called and awaited.');
@@ -1830,7 +1841,7 @@ class queryMethods extends QueryChain {
         // this set, or on a different context instance's cache entirely). This
         // is the "claimed idempotency key reads back empty" bug — re-run the
         // cheap lookup against the database instead of trusting a cached miss.
-        if (cache && result) cache.keep(result);
+        if (cache && result) cache.keep(read, result);
 
         return result;
     }
@@ -1851,22 +1862,28 @@ class queryMethods extends QueryChain {
 
         // Check cache first (if enabled for this query)
         const cache = this.__useCache ? await this.__cached(plainMode ? `#plain:${plainMode}` : '') : null;
+        const build = (rows) => {
+            let plain;
+            if (plainMode === 'object') plain = plainObjects(rows, this.__entity);
+            else if (plainMode === 'rows') plain = plainRows(rows, this.__entity);
+            return plain !== undefined ? plain : this.__multipleEntityBuilder(rows);
+        };
         if (cache && cache.result) {
-            // Cached entities already have methods - return array directly
-            return cache.result;
+            if (!cache.keepsRows) return cache.result;
+            const cached = build(cache.result);
+            await this.__loadIncludes(cached);
+            return cached;
         }
 
         // Cache miss - execute query
         let result = [];
+        let read = [];
         if(this.__context.isSQLite || this.__context.isMySQL || this.__context.isPostgres){
-            const entityValue = await this.__context._execWithRetry(() => {
+            read = await this.__context._execWithRetry(() => {
                 if (cache) cache.reading();
                 return this.__context._SQLEngine.all(this.__queryObject.script, this.__entity, this.__context);
             });
-            let plain;
-            if (plainMode === 'object') plain = plainObjects(entityValue, this.__entity);
-            else if (plainMode === 'rows') plain = plainRows(entityValue, this.__entity);
-            result = plain !== undefined ? plain : this.__multipleEntityBuilder(entityValue);
+            result = build(read);
         }
         else {
             throw new Error('No database type configured. Ensure context.env() or context.useMySql()/useSqlite() has been called and awaited.');
@@ -1881,7 +1898,7 @@ class queryMethods extends QueryChain {
         // writer's commit (or on a different context instance, whose cache the
         // writer's invalidateTable never touches) keeps serving empty. Skipping
         // empty sets means a "no rows yet" lookup always re-checks the database.
-        if (cache && result && result.length > 0) cache.keep(result);
+        if (cache && result && result.length > 0) cache.keep(read, result);
 
         return result;
     }

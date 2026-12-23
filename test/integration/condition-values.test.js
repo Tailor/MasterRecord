@@ -21,6 +21,10 @@ class CvNote {
     row_id(db) { db.integer(); }
     pinned(db) { db.boolean(); }
 }
+class CvBig {
+    id(db) { db.integer().primary().auto(); }
+    size(db) { db.bigint(); }
+}
 const ROWS = [
     { level: 1, name: 'b', open: true },
     { level: 2, name: 'true', open: false },
@@ -135,5 +139,43 @@ for (const eng of engines('condition-values')) {
         const db = await start();
         assert.throws(() => db.CvRow.where(r => r.name.toLowerCase() == 'b'), (e) => e instanceof Error && /name\.toLowerCase/.test(e.message));
         assert.throws(() => db.CvRow.where('r => r.name.startsWith($$)', 'b'), (e) => e instanceof Error && /name\.startsWith/.test(e.message));
+    });
+
+    test(`[${eng.name}] a text in quotes is that text, also when it reads like null or like a placeholder`, eng.opts, async () => {
+        const { db } = await eng.open([CvRow]);
+        const texts = ['null', '?', '$1', 'true', 'a'];
+        await db.CvRow.insert(texts.map((name, i) => ({ level: i, name, open: true })));
+        const find = async (q, ...args) => (await db.CvRow.where(q, ...args).toList()).map(r => r.name);
+        for (const text of texts) {
+            for (const quote of ["'", '"']) {
+                assert.deepEqual(await find(`r => r.name == ${quote}${text}${quote}`), [text]);
+                assert.deepEqual((await find(`r => r.name != ${quote}${text}${quote}`)).sort(), texts.filter(t => t !== text).sort());
+                assert.deepEqual(await find(`r => r.name.like(${quote}${text}${quote})`), [text]);
+            }
+            assert.deepEqual(await find(`r => r.name.any('${text}')`), [text]);
+            assert.deepEqual(await find(`r => r.level >= $$ && r.name == '${text}'`, 0), [text], 'next to a value');
+        }
+        assert.deepEqual(await find('r => r.name == null'), []);
+        assert.equal((await find('r => r.name != null')).length, texts.length);
+        assert.deepEqual(await find("r => r.name == null || r.name == 'null'"), ['null']);
+    });
+
+    test(`[${eng.name}] a BigInt is a value like a number`, eng.opts, async () => {
+        const { db } = await eng.open([CvBig]);
+        const big = 9007199254740993n;          // no number of JavaScript is this one
+        await db.CvBig.insert([{ size: 5n }, { size: big }, { size: 7 }]);
+        const ids = async (query) => (await query.toList()).map(r => r.id).sort();
+        assert.deepEqual(await ids(db.CvBig.where('b => b.size == $$', 5n)), [1]);
+        assert.deepEqual(await ids(db.CvBig.where('b => b.size == $$', big)), [2]);
+        assert.deepEqual(await ids(db.CvBig.where('b => b.size > $$', big - 1n)), [2]);
+        assert.deepEqual(await ids(db.CvBig.where('b => b.size.any($$)', [5n, 7n])), [1, 3]);
+        assert.deepEqual(await ids(db.CvBig.where('b => b.size == $$', big).cache()), [2]);
+        assert.deepEqual(await ids(db.CvBig.where('b => b.size == $$', 5n).cache()), [1]);
+        assert.equal((await db.CvBig.findById(2n)).id, 2);
+        assert.equal(await db.CvBig.where('b => b.size == $$', big).executeUpdate({ size: { set: 8n } }), 1);
+        assert.deepEqual(await ids(db.CvBig.where('b => b.size == $$', 8)), [2]);
+        assert.equal((await db.query(`SELECT COUNT(*) AS n FROM ${eng.quote('CvBig')} WHERE ${eng.quote('size')} = ${eng.name === 'postgres' ? '$1' : '?'}`, [8n])).length, 1);
+        assert.throws(() => db.CvBig.where('b => b.size == $$', () => 1n), /Invalid parameter type: function/);
+        assert.throws(() => db.CvBig.where('b => b.size == $$', { size: 1n }), /Invalid parameter type: object/);
     });
 }

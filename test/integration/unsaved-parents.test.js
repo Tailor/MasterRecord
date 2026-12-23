@@ -418,6 +418,6 @@ for (const eng of ENGINES) {
             await refused({ [field]: [1] }, /UpNode\.up must be a UpNode or its key, not an Array/);
             await refused({ [field]: new Date() }, /not a Date/);
         }
-        await refused({ brand: new UpBrand() }, /key|columns/i, UpItem, 'UpItem');
+        await refused({ brand: new UpBrand() }, /key|code/i, UpItem, 'UpItem');
     });
 }
