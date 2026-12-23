@@ -351,17 +351,17 @@ program.hook('preAction', () => {
           return;
         }
         const cleanEntities = migration.cleanEntities(contextInstance.__entities);
-        const seedData = contextInstance.__contextSeedData || {};
+        const seedData = contextInstance.getOrderedSeedData();
         const seedConfig = contextInstance.__contextSeedConfig || {};
 
         // Skip if no changes between snapshot schema and current entities
-        const has = migration.hasChanges(contextSnapshot.schema || [], cleanEntities || [], seedData);
+        const has = migration.hasChanges(contextSnapshot.schema || [], cleanEntities || [], seedData, contextSnapshot.seedData);
         if(!has){
           console.log(`No changes detected for ${path.basename(contextAbs)}. Skipping.`);
           return;
         }
 
-        const newEntity = migration.template(name, contextSnapshot.schema, cleanEntities, seedData, seedConfig, null);
+        const newEntity = migration.template(name, contextSnapshot.schema, cleanEntities, seedData, seedConfig, null, contextSnapshot.seedData);
         if(!fs.existsSync(migBase)){
           try{ fs.mkdirSync(migBase, { recursive: true }); }catch(_){ /* ignore */ }
         }
@@ -855,8 +855,8 @@ program.hook('preAction', () => {
   // EF `dotnet ef migrations remove`: delete the LATEST migration file. Like EF
   // it refuses when that migration has been applied to the database, unless
   // `--force`, which reverts it (down, in its own transaction) first. The
-  // snapshot needs no rewrite for a pending migration: masterrecord's snapshot
-  // reflects the APPLIED database state (it is updated by update-database).
+  // snapshot moved on when the migration was written and there is no earlier copy
+  // to go back to, so the command says that the file has to be taken back.
   program
   .command('remove-migration <contextFileName>')
   .alias('rm')
@@ -910,6 +910,7 @@ program.hook('preAction', () => {
       }
       fs.unlinkSync(latest);
       console.log(`✓ Removed migration '${name}'`);
+      console.log(`⚠️  The snapshot still holds the changes of '${name}', so the next add-migration leaves them out. Take back ${plan.contextFileName}_contextSnapShot.json from version control as it was before that migration.`);
       await __cleanupAndExit(contextInstance, 0);
     } catch (e) {
       console.error(`❌ remove-migration failed: ${e.message}`);
@@ -1097,18 +1098,22 @@ program.hook('preAction', () => {
       const cleanEntities = migration.cleanEntities(contextInstance.__entities);
       const tableObj = migration.buildUpObject(contextSnapshot.schema, cleanEntities);
 
-      // Roll back (down) all migrations newer than the target (i.e., strictly after targetIndex)
-      for (let i = sorted.length - 1; i > targetIndex; i--) {
-        const migFile = path.resolve(migrationFolder, sorted[i]);
-        const MigCtor = await __loadUserModule(migFile);
-        const migInstance = new MigCtor(ContextCtor);
-        if(typeof migInstance.down === 'function'){
-          await migInstance.down(tableObj);
-         if (typeof migInstance.finalize === 'function') await migInstance.finalize();
-        } else {
-          console.log(`Warning - Migration '${path.basename(migFile)}' has no down method; skipping.`);
-        }
-      }
+      // Roll back the applied migrations that are newer than the target, and their
+      // records with them: update-database applies them again when they are wanted.
+      await contextInstance._ensureReady();
+      const migrator = new Migrator({
+        context: contextInstance,
+        contextCtor: ContextCtor,
+        snapshot: contextSnapshot,
+        tableObj,
+        migrationsAssembly: new MigrationsAssembly({ files: sorted.map(f => path.resolve(migrationFolder, f)) }),
+        historyRepository: contextInstance.database.historyRepository,
+        databaseCreator: contextInstance.database.databaseCreator,
+        loadMigration: __loadUserModule,
+        logger: { migrationReverted: (id) => console.log(`  ✓ reverted ${id}`) },
+      });
+      const reverted = await migrator.revertTo(path.basename(sorted[targetIndex]));
+      if(reverted.length === 0) console.log(`Nothing to roll back: no migration after '${targetName}' is applied.`);
 
       // EF: applying/reverting never rewrites the snapshot (see add-migration).
       console.log("✓ Database rolled back to target migration successfully");
@@ -1170,21 +1175,33 @@ program.hook('preAction', () => {
           }
           const migration = new Migration();
           const cleanEntities = migration.cleanEntities(contextInstance.__entities);
-          const seedData = contextInstance.__contextSeedData || {};
+          const seedData = contextInstance.getOrderedSeedData();
           const seedConfig = contextInstance.__contextSeedConfig || {};
           // If no changes, skip with message
-          const has = migration.hasChanges(cs.schema || [], cleanEntities || [], seedData);
+          const has = migration.hasChanges(cs.schema || [], cleanEntities || [], seedData, cs.seedData);
           if(!has){
             console.log(`No changes detected for ${path.basename(contextAbs)}. Skipping.`);
             continue;
           }
-          const newEntity = migration.template(name, cs.schema, cleanEntities, seedData, seedConfig, null);
+          const newEntity = migration.template(name, cs.schema, cleanEntities, seedData, seedConfig, null, cs.seedData);
           if(!fs.existsSync(migBase)){
             try{ fs.mkdirSync(migBase, { recursive: true }); }catch(_){ /* ignore */ }
           }
           const migrationDate = Date.now();
           const outputFile = path.join(migBase, `${migrationDate}_${name}_migration.js`);
           fs.writeFileSync(outputFile, newEntity, 'utf8');
+          // The snapshot moves on with the migration, as in add-migration: the
+          // next one starts from here instead of writing the same changes again.
+          migration.createSnapShot({
+            file: contextAbs,
+            executedLocation,
+            context: contextInstance,
+            contextEntities: cleanEntities,
+            contextSeedData: seedData,
+            contextSeedConfig: seedConfig,
+            contextFileName: path.basename(snapFile).replace(/_contextSnapShot\.json$/i, ''),
+            latestMigration: path.basename(outputFile),
+          });
           console.log(`Created migration '${path.basename(outputFile)}' for ${path.basename(contextAbs)}`);
           created++;
         }catch(err){
@@ -1419,7 +1436,7 @@ program.hook('preAction', () => {
           // Heuristic filter: file must look like a MasterRecord context
           let text = '';
           try{ text = fs.readFileSync(abs, 'utf8'); }catch(_){ continue; }
-          const looksLikeContext = /extends\s+masterrecord\.context/i.test(text) || /import\s+masterrecord\s+from\s+['"]masterrecord['"]/i.test(text);
+          const looksLikeContext = /extends\s+masterrecord\.context/i.test(text) || /import\s[^;'"]*\sfrom\s+['"]masterrecord(?:\/context(?:\.js)?)?['"]/i.test(text);
           if(!looksLikeContext){ continue; }
           const ctxName = path.basename(abs).replace(/\.js$/i,'');
           const key = ctxName.toLowerCase();

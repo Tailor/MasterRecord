@@ -789,6 +789,8 @@ class DatabaseFacade {
      * there. Existence checks and creation run over an admin connection instead.
      */
     async _ready() {
+        // ensureDeleted() closes the context, and what is asked here next needs no engine.
+        if (this.context && this.context.__closed && !this.context._SQLEngine) return;
         if (this.context && this.context._initPromise) {
             try { await this.context._initPromise; } catch (_) { /* reported by the first real query */ }
         }

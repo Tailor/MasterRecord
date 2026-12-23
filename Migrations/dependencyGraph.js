@@ -38,6 +38,8 @@ class DependencyGraph {
                     field.foreignTable) {
 
                     const foreignTable = field.foreignTable;
+                    // Rows that point at their own table say nothing about the order of tables.
+                    if (foreignTable === tableName) return;
 
                     // Ensure foreign table exists in graph
                     if (!this.graph.has(foreignTable)) {

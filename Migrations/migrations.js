@@ -1,6 +1,7 @@
 // version 0.0.11
 // learn more about seeding info -  https://www.pauric.blog/Database-Updates-and-Migrations-with-Entity-Framework/
 
+import DependencyGraph from './dependencyGraph.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -258,7 +259,7 @@ class Migrations{
     }
 
     // build table to build new migration snapshot
-    #buildMigrationObject(oldSchema, newSchema, newSeedData = {}){
+    #buildMigrationObject(oldSchema, newSchema, newSeedData = {}, oldSeedData = {}){
 
         let tables = this.#organizeSchemaByTables(oldSchema, newSchema);
 
@@ -271,7 +272,7 @@ class Migrations{
         tables = this.#findDeletedIndexes(tables);
         tables = this.#findNewCompositeIndexes(tables);
         tables = this.#findDeletedCompositeIndexes(tables);
-        tables = this.#findNewSeedData(tables, newSeedData);
+        tables = this.#findNewSeedData(tables, newSeedData, oldSeedData);
         return tables;
     }
 
@@ -421,13 +422,23 @@ class Migrations{
         return tables;
     }
 
-    #findNewSeedData(tables, newSeedData) {
-        // newSeedData is from schema snapshot: { tableName: [records] }
+    /**
+     * The seeds no migration holds yet: those of the context, { tableName: [records] },
+     * without the ones the snapshot has. A seed for one environment is always written
+     * again: the snapshot does not say where the last migration was generated.
+     */
+    #findNewSeedData(tables, newSeedData, oldSeedData) {
+        const written = ({ __rollback, ...record }) => JSON.stringify(record);
         tables.forEach(function(item) {
-            const tableSeedData = newSeedData[item.name];
-            if (tableSeedData && tableSeedData.length > 0) {
-                item.newSeedData = tableSeedData;
-            }
+            const known = ((oldSeedData || {})[item.name] || []).map(written);
+            const seeds = (newSeedData[item.name] || []).filter(record => {
+                if (record.__seedEnv && record.__seedEnv.strategy === 'generation-time') return true;
+                const at = known.indexOf(written(record));
+                if (at === -1) return true;
+                known.splice(at, 1);    // two equal rows are two seeds
+                return false;
+            });
+            if (seeds.length > 0) item.newSeedData = seeds;
         });
         return tables;
     }
@@ -623,8 +634,8 @@ class Migrations{
     }
 
     // Returns true if there are any changes between old and new schema
-    hasChanges(oldSchema, newSchema, newSeedData = {}){
-        const tables = this.#buildMigrationObject(oldSchema, newSchema, newSeedData);
+    hasChanges(oldSchema, newSchema, newSeedData = {}, oldSeedData = {}){
+        const tables = this.#buildMigrationObject(oldSchema, newSchema, newSeedData, oldSeedData);
         for(const t of tables){
             if(!t) continue;
             if((t.newTables && t.newTables.length) ||
@@ -641,6 +652,14 @@ class Migrations{
             }
         }
         return false;
+    }
+
+    /** The table names with every table after those it points at; as registered when they point at each other. */
+    #parentsFirst(entities){
+        const graph = new DependencyGraph(entities || []);
+        graph.buildFromEntities();
+        try { return graph.topologicalSort(); }
+        catch (_) { return (entities || []).map(entity => entity.__name); }
     }
 
     // Resolve a column's full, JSON-safe definition (for baking a
@@ -670,14 +689,24 @@ class Migrations{
         return spec;
     }
 
-    template(name, oldSchema, newSchema, newSeedData = {}, seedConfig = {}, currentEnv = null){
+    template(name, oldSchema, newSchema, newSeedData = {}, seedConfig = {}, currentEnv = null, oldSeedData = {}){
         const MT = new MigrationTemplate(name);
         // Determine current environment if not provided
         if (!currentEnv) {
             currentEnv = process.env.NODE_ENV || process.env.master || 'development';
         }
-        const tables = this.#buildMigrationObject(oldSchema, newSchema, newSeedData);
+        const tables = this.#buildMigrationObject(oldSchema, newSchema, newSeedData, oldSeedData);
         const self = this;
+        const isNew = (item) => !!(item.newTables && item.newTables.length);
+
+        // The tables with seeds, parents first: the caller gives them in that order.
+        const names = Object.keys(newSeedData);
+        const seeded = tables.filter(item => item.newSeedData && item.newSeedData.length > 0)
+            .sort((a, b) => names.indexOf(a.name) - names.indexOf(b.name));
+        // down() takes them out before anything else, children first. A new table goes with its rows.
+        [...seeded].reverse().forEach((item) => {
+            if (!isNew(item)) MT.seedDataDown("down", item.name, item.newSeedData, seedConfig);
+        });
 
         tables.forEach(function (item, _index) {
             // (Whole-table create/drop is handled below via item.newTables /
@@ -688,7 +717,6 @@ class Migrations{
 
             item.newTables.forEach(function (_column, _ind) {
                 MT.createTable("up", item.name);
-                MT.dropTable("down", item.name);
             });
 
             // Possible renames: like EF, emit drop + add (below) but flag the
@@ -698,6 +726,11 @@ class Migrations{
                 MT.renameAdvisory("up",   { tableName: item.name, name: r.from, newName: r.to });
                 MT.renameAdvisory("down", { tableName: item.name, name: r.to,   newName: r.from });
             });
+
+            // Going back, an index goes before the columns it names: SQLite refuses to drop
+            // a column that an index still uses. A new table takes its indexes along.
+            item.newIndexes.forEach((indexInfo) => MT.createIndex("down", indexInfo));
+            item.newCompositeIndexes.forEach((indexInfo) => MT.createCompositeIndex("down", indexInfo));
 
             // Add new columns. Bake the FULL column spec into the generated
             // migration (self-contained) instead of `table.<col>`, which was
@@ -745,13 +778,17 @@ class Migrations{
                 MT.dropCompositeIndex("up", indexInfo);
             });
 
-            // Generate seed data code
-            if (item.newSeedData && item.newSeedData.length > 0) {
-                MT.seedData("up", item.name, item.newSeedData, currentEnv);
-                MT.seedDataDown("down", item.name, item.newSeedData, seedConfig);
-            }
+            // ... and one that up() dropped comes back once its columns are there again.
+            item.deletedIndexes.forEach((indexInfo) => MT.dropIndex("down", indexInfo));
+            item.deletedCompositeIndexes.forEach((indexInfo) => MT.dropCompositeIndex("down", indexInfo));
 
         });
+
+        seeded.forEach((item) => MT.seedData("up", item.name, item.newSeedData, currentEnv));
+        // Children before parents: a table that others still point at cannot be dropped.
+        const order = this.#parentsFirst(newSchema);
+        tables.filter(isNew).sort((a, b) => order.indexOf(b.name) - order.indexOf(a.name))
+            .forEach((item) => MT.dropTable("down", item.name));
 
        return MT.get();
     }

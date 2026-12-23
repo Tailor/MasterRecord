@@ -462,6 +462,7 @@ class context {
 
     // Async readiness flag — set by _ensureReady() after _initPromise resolves
     _ready = false;
+    __closed = false;    // set by close()
 
     // Static shared cache - all context instances share the same cache
     static _sharedQueryCache = null;
@@ -557,6 +558,12 @@ class context {
         if (this._ready) return;
         if (this._initPromise) {
             await this._initPromise;
+        }
+        if (!this._SQLEngine && this.__closed) {
+            throw new DatabaseConnectionError(
+                `This context is closed (${this.constructor.name}). Make a new one for more work, or close it later.`,
+                this.isMySQL ? 'MySQL' : this.isPostgres ? 'PostgreSQL' : 'SQLite'
+            );
         }
         if (!this._SQLEngine) {
             const dbType = this.isMySQL ? 'MySQL' :
@@ -3417,6 +3424,11 @@ class context {
         // Retry policy (EF EnableRetryOnFailure) wraps the whole unit of work:
         // a failed attempt rolled back and left entities dirty, so re-running
         // the flush is safe.
+        if (!this._SQLEngine && this.__closed && this.__dirtyEntities.size === 0) {
+            // A closed context let go of its rows: there is nothing to write, which is no error.
+            this._warnForeignDirty('saveChanges()');
+            return true;
+        }
         if (!this._SQLEngine) await this._ensureReady();
         return this._unitOfWork(() => this._execWithRetry(() => this._saveChangesExclusive()));
     }
@@ -4536,6 +4548,9 @@ class context {
         // only when the context object itself is garbage-collected. This is what
         // makes scoped contexts the bounded-memory answer.
         this.__clearTracked();
+        // Whatever is asked of it from here on says that it is closed.
+        this._ready = false;
+        this.__closed = true;
 
         // Deregister from the live-context registry so it stops appearing in
         // cross-context checks and doesn't linger until GC.
