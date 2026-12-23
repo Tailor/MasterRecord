@@ -20,6 +20,13 @@ class MySQLAsyncClient {
         if (config.ssl !== undefined) {
             this.config.ssl = config.ssl;
         }
+
+        // Signing in with a password and no TLS can need the server's RSA key (MySQL 8's
+        // default, caching_sha2_password). mysql2 3.26.0 and later take it from the server
+        // only when told to, because somebody in between could send another key.
+        for (const option of ['serverPublicKey', 'allowPublicKeyRetrieval']) {
+            if (config[option] !== undefined) this.config[option] = config[option];
+        }
         this.pool = null;
     }
 

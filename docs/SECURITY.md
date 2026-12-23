@@ -78,6 +78,17 @@ await ctx.saveChanges();   // all-or-nothing
 
 MasterRecord never forces `rejectUnauthorized: false`; whatever you pass in `ssl` is handed to the underlying driver (`mysql2` / `pg`) unchanged. Do **not** disable certificate verification in production.
 
+### MySQL without TLS
+
+MySQL 8 encrypts a password with the server's RSA key the first time a user signs in (`caching_sha2_password`). Without TLS, `mysql2` 3.26.0 and later
+do not take that key from the server unless you allow it, and the sign-in fails with "needs the server's RSA public key". Use `ssl`, or one of these
+(MasterRecord 1.54.1 and later):
+
+| In the environment config | When |
+|---|---|
+| `"serverPublicKey": "<PEM>"` | you have the server's key, from the server itself (`SHOW STATUS LIKE 'Caching_sha2_password_rsa_public_key'`) |
+| `"allowPublicKeyRetrieval": true` | only for a database on the same computer or a private network: somebody between you and the server could send another key and read the password |
+
 SQLite is a local file — protect it with filesystem permissions and disk encryption.
 
 ## 6. Credentials

@@ -309,6 +309,14 @@ Until restart, the workaround is to set the field via the engine-agnostic raw es
 
 ---
 
+## `Server requested authentication using caching_sha2_password, which needs the server's RSA public key` (MySQL)
+
+A user with a password signs in without TLS, and `mysql2` 3.26.0 or later does not take the server's key by itself. It often shows after the MySQL
+server restarted, because the server then no longer remembers who signed in. Set `ssl`; for a database on your own computer,
+`"allowPublicKeyRetrieval": true` is enough. See [Security › MySQL without TLS](./SECURITY.md#mysql-without-tls).
+
+---
+
 ## `TypeError: ctx.db.prepare is not a function` (MySQL / Postgres)
 
 `ctx.db` is the **raw, engine-specific driver**. On SQLite it's a better-sqlite3 database (which has `.prepare()/.get()/.run()/.all()`); on MySQL it's a mysql2 pool and on Postgres a pg pool — neither has `.prepare()`. Code written against `ctx.db.prepare(...)` therefore works on SQLite and throws on MySQL/Postgres.
