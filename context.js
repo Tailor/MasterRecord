@@ -2984,20 +2984,22 @@ class context {
         const entities = [...toInsert];
         const carried = new Set();
         const seen = new Set();
-        const prepare = async (row) => {
-            seen.add(row);
-            await this._runHook('beforeSave', row);
-        };
         for (let i = 0; i < entities.length;) {
             for (; i < entities.length; i++) {
-                if (!seen.has(entities[i])) await prepare(entities[i]);
+                if (!seen.has(entities[i])) {
+                    seen.add(entities[i]);
+                    const hook = this._runHook('beforeSave', entities[i]);
+                    if (hook) await hook;
+                }
                 for (let more = true; more;) {
                     more = false;
                     for (const [row, def] of carriedRows(this, entities[i])) {
                         if (seen.has(row)) continue;
                         more = true;
+                        seen.add(row);
                         if (this._adoptCarried(row, def)) carried.add(row);
-                        await prepare(row);
+                        const hook = this._runHook('beforeSave', row);
+                        if (hook) await hook;
                     }
                 }
             }
@@ -3015,7 +3017,8 @@ class context {
 
         // Execute afterSave hooks
         for (const entity of inserted) {
-            await this._runHook('afterSave', entity);
+            const hook = this._runHook('afterSave', entity);
+            if (hook) await hook;
         }
 
         // Install change-tracking accessors on each inserted entity so later
@@ -3055,13 +3058,16 @@ class context {
 
     /**
      * Run a lifecycle hook of a row: its own method, or the model's when the row
-     * is a plain object.
+     * is a plain object. A promise when the row has the hook, else null: a save
+     * without hooks must not wait here. On a context that two callers share, every
+     * wait gives the other one time to commit between this save's statements.
      * @private
+     * @returns {Promise<void>|null}
      */
-    async _runHook(name, row) {
+    _runHook(name, row) {
         const model = row.__entity && row.__entity[name];
         const hook = typeof row[name] === 'function' ? row[name] : (model && model.lifecycle === true ? model.method : null);
-        if (typeof hook !== 'function') return;
+        if (typeof hook !== 'function') return null;
         if (name === 'beforeSave' && row.__state === 'insert') {
             // What a new row was given, as `.new()` notes it while it is filled in.
             const has = (key) => { const v = tools.dataValue(row, key); return v !== undefined && typeof v !== 'function'; };
@@ -3072,7 +3078,7 @@ class context {
             });
             Object.defineProperty(row, '__dirtyFields', { value: given, writable: true, enumerable: false, configurable: true });
         }
-        await hook.call(row);
+        return (async () => { await hook.call(row); })();
     }
 
     /**
@@ -3166,12 +3172,16 @@ class context {
      */
     async _processBatchUpdates(entities, unit) {
         // Execute beforeSave hooks. One may give its row a new parent.
+        let hooksRan = false;
         for (const entity of entities) {
-            await this._runHook('beforeSave', entity);
+            const hook = this._runHook('beforeSave', entity);
+            if (hook) { hooksRan = true; await hook; }
         }
-        const parents = [];
-        await joinNewParents(this, entities, (parent) => { parents.push(parent); unit.joined(parent); }, unit.rows.keys());
-        if (parents.length > 0) await this._processBatchInserts(parents, unit);
+        if (hooksRan) {
+            const parents = [];
+            await joinNewParents(this, entities, (parent) => { parents.push(parent); unit.joined(parent); }, unit.rows.keys());
+            if (parents.length > 0) await this._processBatchInserts(parents, unit);
+        }
 
         // Each entity gets its own UPDATE (the engines' "bulk" update was a
         // per-row loop anyway) so that every statement can carry that row's
@@ -3227,7 +3237,8 @@ class context {
 
         // Execute afterSave hooks
         for (const entity of entities) {
-            await this._runHook('afterSave', entity);
+            const hook = this._runHook('afterSave', entity);
+            if (hook) await hook;
         }
 
         // Lifecycle state (modified -> clean, then detached) is transitioned
@@ -3246,7 +3257,8 @@ class context {
     async _processBatchDeletes(entities, unit) {
         // Execute beforeDelete hooks
         for (const entity of entities) {
-            await this._runHook('beforeDelete', entity);
+            const hook = this._runHook('beforeDelete', entity);
+            if (hook) await hook;
             unit.sending(entity);
         }
 
@@ -3321,7 +3333,8 @@ class context {
 
         // Execute afterDelete hooks
         for (const entity of entities) {
-            await this._runHook('afterDelete', entity);
+            const hook = this._runHook('afterDelete', entity);
+            if (hook) await hook;
         }
     }
 

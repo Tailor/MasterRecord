@@ -103,7 +103,7 @@ async function savedAmong(candidates) {
  */
 export async function joinNewParents(context, rows, onAdded, inSave = []) {
     const known = new Set([...inSave, ...rows]);
-    let round = rows.filter(r => r.__state === 'insert' || r.__state === 'modified');
+    let round = rows.filter(r => r.__state === 'insert' || (r.__state === 'modified' && changedRelations(r).length > 0));
     while (round.length > 0) {
         const links = [];
         for (const row of round) {
