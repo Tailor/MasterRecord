@@ -32,11 +32,11 @@ test('same Postgres schema shares a pool (stable key)', () => {
 });
 
 test('`schema` and its equivalent `searchPath` resolve to the same key (share a pool)', () => {
-    // { schema: 't1' } resolves to search_path 't1,public'; an explicit
-    // searchPath of 't1,public' is the same effective connection.
+    // { schema: 't1' } is the search_path 't1' (1.55.0): with 'public' behind it
+    // the connection finds other tables, so that one has a pool of its own.
     const viaSchema = _poolKey('postgres', { ...base, schema: 't1' });
-    const viaSearchPath = _poolKey('postgres', { ...base, searchPath: 't1,public' });
-    assert.equal(viaSchema, viaSearchPath);
+    assert.equal(viaSchema, _poolKey('postgres', { ...base, searchPath: 't1' }));
+    assert.notEqual(viaSchema, _poolKey('postgres', { ...base, searchPath: 't1,public' }));
 });
 
 test('no schema → key carries no schema segment (default search_path)', () => {

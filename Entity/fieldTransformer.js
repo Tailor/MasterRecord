@@ -24,6 +24,8 @@
  * @version 1.0.0
  */
 
+import { storedDate } from './dates.js';
+
 class FieldTransformer {
 
     /**
@@ -84,7 +86,8 @@ class FieldTransformer {
 
     /**
      * Transform a value for database storage
-     * Executes the toDatabase transformer if defined
+     * Executes the toDatabase transformer if defined, then gives a Date its
+     * stored form (see dates.js)
      *
      * @param {*} value - The value to transform
      * @param {Object} fieldDef - Field definition with transformer
@@ -96,14 +99,14 @@ class FieldTransformer {
     static toDatabase(value, fieldDef, entityName, fieldName) {
         // No transformer - return original value
         if (!this.hasTransformer(fieldDef)) {
-            return value;
+            return storedDate(value, fieldDef, entityName, fieldName);
         }
 
         const transformer = fieldDef.transform;
 
         // No toDatabase function - return original value
         if (!transformer.toDatabase) {
-            return value;
+            return storedDate(value, fieldDef, entityName, fieldName);
         }
 
         // Execute transformation with comprehensive error handling
@@ -118,7 +121,7 @@ class FieldTransformer {
                 );
             }
 
-            return transformed;
+            return storedDate(transformed, fieldDef, entityName, fieldName);
         } catch (err) {
             // Re-throw with context if it's already our error
             if (err.message.includes(entityName)) {

@@ -424,6 +424,17 @@ class schema{
             if(this.context._SQLEngine.tableExists && await this.context._SQLEngine.tableExists(tableName)){
                 await this.syncTable(table);
             } else {
+                // A declared index the engine refuses (a `where` on MySQL) fails
+                // before the table is made, not after it.
+                const compositeIndexes = (table.__compositeIndexes || []).map(({ name, columns, unique, where }) =>
+                    ({ tableName, columns, indexName: name, unique, where }));
+                for(const index of compositeIndexes){
+                    const checked = this._indexWithPredicate(index);
+                    if(this.context.isMySQL) new sqlquery().createCompositeIndex(checked);
+                }
+
+                await this._prepareOwnSchema(tableName);
+
                 // Resolve FOREIGN KEY constraints for this table's belongsTo
                 // columns (EF always creates FK constraints for relationships).
                 // SQLite: emitted inline in CREATE TABLE (it cannot ADD
@@ -488,20 +499,27 @@ class schema{
                 }
 
                 // Create composite indexes
-                if (table.__compositeIndexes) {
-                    for(const compositeIdx of table.__compositeIndexes){
-                        const indexInfo = {
-                            tableName: tableName,
-                            columns: compositeIdx.columns,
-                            indexName: compositeIdx.name,
-                            unique: compositeIdx.unique
-                        };
-                        await this.createCompositeIndex(indexInfo);
-                    }
-                }
+                for(const index of compositeIndexes) await this.createCompositeIndex(index);
             }
         }else{
             console.log("Table that you're trying to create is undefined. Please check if there are any changes that need to be made");
+        }
+    }
+
+    /**
+     * PostgreSQL with `schema: 'x'`: the schema is there (an open connection can
+     * outlive it), and the table is made in it. Until 1.54.1 the context used the
+     * one of the same name in `public`: say so when there is one, because an app
+     * that kept its rows there starts with an empty table here.
+     */
+    async _prepareOwnSchema(tableName){
+        const schemaName = this.context.isPostgres && this.context._SQLEngine.ownSchema;
+        if(!schemaName) return;
+        await this.context._SQLEngine.query(`CREATE SCHEMA IF NOT EXISTS "${schemaName}"`);
+        if(process.env.MR_SILENT_MIGRATIONS === 'true') return;
+        const found = await this.context._SQLEngine.query("SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = $1", [tableName]);
+        if(found.length){
+            console.log(`[masterrecord:migration] '${tableName}' is made in the schema '${schemaName}'; 'public' has a table of that name too, which this context no longer uses (searchPath: '${schemaName},public' uses it).`);
         }
     }
 

@@ -97,11 +97,11 @@ class queryScript{
     }
 
     // this gets called when you skip a where clause
-    skipClause(entityName){
-        //this.buildScript(text, "skipClause", this.script, entityName);
+    /** Name the table of a query no lambda has named yet: every later lambda is written with that name. */
+    skipClause(entityName, alias = "ran"){
         this.script.entityMap.push({
             name: entityName,
-            entity : "ran"
+            entity : alias
         });
         this.script.parentName = entityName;
         return this.script;

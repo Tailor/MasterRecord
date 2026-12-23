@@ -106,8 +106,8 @@ class EntityModel {
         return this;
     }
 
-    // Date/time columns. All resolve to TEXT on SQLite, native types on
-    // MySQL/Postgres. Store ISO-8601 strings (or epoch numbers) in them.
+    // Date/time columns: TEXT on every engine. A Date is stored as ISO 8601
+    // text in UTC; text is stored as given (see dates.js).
     date(){
         this.obj.type = "date";
         return this;

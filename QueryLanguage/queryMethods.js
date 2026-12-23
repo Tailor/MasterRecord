@@ -9,6 +9,7 @@ import { readPicks, checkPart, pickSql, pickValue, readColumn } from './pickColu
 import { keepSubquery, moveParameters } from './pendingSubqueries.js';
 import { operationOf, upsertSql, SET_OPS } from './setterOps.js';
 import FieldTransformer from '../Entity/fieldTransformer.js';
+import { isDateColumn, postgresDateText } from '../Entity/dates.js';
 import insertManager from '../insertManager.js';
 import { isObject, relationOfColumn } from '../parentLinks.js';
 
@@ -584,11 +585,11 @@ class queryMethods{
         return { f, column };
     }
 
-    /** A value as the database stores it: field transformers, and 1/0 for booleans off PostgreSQL. */
+    /** A value as the database stores it: field transformers, a Date's stored form, and 1/0 for booleans off PostgreSQL. */
     __toDbValue(f, col, value){
-        let v = value;
-        if (FieldTransformer.hasTransformer(f)) v = FieldTransformer.toDatabase(v, f, this.__entity.__name, col);
-        if (typeof v === 'boolean' && !this.__context.isPostgres) v = v ? 1 : 0;
+        let v = FieldTransformer.toDatabase(value, f, this.__entity.__name, col);
+        if (this.__context.isPostgres) { if (isDateColumn(f)) v = postgresDateText(v) ?? v; }
+        else if (typeof v === 'boolean') v = v ? 1 : 0;
         return v;
     }
 
@@ -894,7 +895,7 @@ class queryMethods{
         await ctx._ensureReady();
         const run = async () => {
             const affected = await fn(ctx._SQLEngine);
-            ctx._queryCache.invalidateTable(this.__entity.__name);
+            ctx._tableChanged(this.__entity.__name);
             return affected;
         };
         try {
@@ -1765,6 +1766,32 @@ class queryMethods{
         return await q.single();
     }
 
+    /**
+     * This query in the cache: `result` when it is there, and what the read
+     * tells it. The key has the database, so contexts of two databases or
+     * PostgreSQL schemas never answer each other. In an open transaction the
+     * cache is left alone, both ways: the rows are not everybody's before the
+     * commit. `extra` tells the shapes of a row apart.
+     */
+    async __cached(extra){
+        const ctx = this.__context;
+        const cache = ctx._queryCache;
+        const script = this.__queryObject.script;
+        const table = this.__entity.__name;
+        const key = cache.generateKey(`${ctx._databaseId()}|${JSON.stringify(script)}${this.__includesKey()}${extra}`,
+            script.parameters ? script.parameters.getParams() : [], table);
+        let shared = !ctx.connectionInTransaction;
+        return {
+            // `await` so an async cache (RedisQueryCache) works: without it a
+            // Promise is always truthy and `.cache()` queries returned a
+            // Promise-of-entity instead of the entity.
+            result: shared ? await cache.get(key) : null,
+            // SQLite contexts share one connection: by now somebody else's transaction can be open on it.
+            reading: () => { shared = shared && !ctx.connectionInTransaction; },
+            keep: (result) => { if (shared && !ctx.connectionInTransaction) cache.set(key, result, table); },
+        };
+    }
+
     async single(){
         this.__applyQueryFilters();   // global query filters (soft delete / tenant)
         if(!this.__context._SQLEngine) await this.__context._ensureReady();   // the cache key needs the SQL of every subquery
@@ -1778,38 +1805,22 @@ class queryMethods{
             return (await this.__pickedRows())[0] ?? null;
         }
 
-        // Generate cache key
-        const tableName = this.__entity.__name;
-        const queryString = JSON.stringify(this.__queryObject.script) + this.__includesKey();
-        const params = this.__queryObject.script.parameters ? this.__queryObject.script.parameters.getParams() : [];
-        const cacheKey = this.__context._queryCache.generateKey(queryString, params, tableName);
-
         // Check cache first (if enabled for this query)
-        if (this.__useCache) {
-            // `await` so an async cache (RedisQueryCache) works: without it a
-            // Promise is always truthy and `.cache()` queries returned a
-            // Promise-of-entity instead of the entity.
-            const cached = await this.__context._queryCache.get(cacheKey);
-            if (cached) {
-                this.__reset();
-                // Cached entities already have methods - return directly
-                return cached;
-            }
+        const cache = this.__useCache ? await this.__cached('') : null;
+        if (cache && cache.result) {
+            this.__reset();
+            // Cached entities already have methods - return directly
+            return cache.result;
         }
 
         // Cache miss - execute query
         await this.__context._ensureReady();
         let result = null;
-        if(this.__context.isSQLite){
-            var entityValue = await this.__context._execWithRetry(() => this.__context._SQLEngine.get(this.__queryObject.script, this.__entity, this.__context));
-            result = this.__singleEntityBuilder(entityValue);
-        }
-        else if(this.__context.isMySQL){
-            var entityValue = await this.__context._execWithRetry(() => this.__context._SQLEngine.get(this.__queryObject.script, this.__entity, this.__context));
-            result = this.__singleEntityBuilder(entityValue);
-        }
-        else if(this.__context.isPostgres){
-            var entityValue = await this.__context._execWithRetry(() => this.__context._SQLEngine.get(this.__queryObject.script, this.__entity, this.__context));
+        if(this.__context.isSQLite || this.__context.isMySQL || this.__context.isPostgres){
+            const entityValue = await this.__context._execWithRetry(() => {
+                if (cache) cache.reading();
+                return this.__context._SQLEngine.get(this.__queryObject.script, this.__entity, this.__context);
+            });
             result = this.__singleEntityBuilder(entityValue);
         }
         else {
@@ -1826,9 +1837,7 @@ class queryMethods{
         // this set, or on a different context instance's cache entirely). This
         // is the "claimed idempotency key reads back empty" bug — re-run the
         // cheap lookup against the database instead of trusting a cached miss.
-        if (this.__useCache && result) {
-            this.__context._queryCache.set(cacheKey, result, tableName);
-        }
+        if (cache && result) cache.keep(result);
 
         this.__reset();
         return result;
@@ -1846,30 +1855,22 @@ class queryMethods{
         // and a select() projection under asNoTracking() ('rows').
         const plainMode = this.__plainModeFor();
 
-        // Generate cache key
-        const tableName = this.__entity.__name;
-        const queryString = JSON.stringify(this.__queryObject.script) + this.__includesKey() + (plainMode ? `#plain:${plainMode}` : '');
-        const params = this.__queryObject.script.parameters ? this.__queryObject.script.parameters.getParams() : [];
-        const cacheKey = this.__context._queryCache.generateKey(queryString, params, tableName);
-
         // Check cache first (if enabled for this query)
-        if (this.__useCache) {
-            // `await` so an async cache (RedisQueryCache) works: without it a
-            // Promise is always truthy and `.cache()` queries returned a
-            // Promise-of-entity instead of the entity.
-            const cached = await this.__context._queryCache.get(cacheKey);
-            if (cached) {
-                this.__reset();
-                // Cached entities already have methods - return array directly
-                return cached;
-            }
+        const cache = this.__useCache ? await this.__cached(plainMode ? `#plain:${plainMode}` : '') : null;
+        if (cache && cache.result) {
+            this.__reset();
+            // Cached entities already have methods - return array directly
+            return cache.result;
         }
 
         // Cache miss - execute query
         await this.__context._ensureReady();
         let result = [];
         if(this.__context.isSQLite || this.__context.isMySQL || this.__context.isPostgres){
-            const entityValue = await this.__context._execWithRetry(() => this.__context._SQLEngine.all(this.__queryObject.script, this.__entity, this.__context));
+            const entityValue = await this.__context._execWithRetry(() => {
+                if (cache) cache.reading();
+                return this.__context._SQLEngine.all(this.__queryObject.script, this.__entity, this.__context);
+            });
             let plain;
             if (plainMode === 'object') plain = plainObjects(entityValue, this.__entity);
             else if (plainMode === 'rows') plain = plainRows(entityValue, this.__entity);
@@ -1889,9 +1890,7 @@ class queryMethods{
         // writer's commit (or on a different context instance, whose cache the
         // writer's invalidateTable never touches) keeps serving empty. Skipping
         // empty sets means a "no rows yet" lookup always re-checks the database.
-        if (this.__useCache && result && result.length > 0) {
-            this.__context._queryCache.set(cacheKey, result, tableName);
-        }
+        if (cache && result && result.length > 0) cache.keep(result);
 
         this.__reset();
         return result;

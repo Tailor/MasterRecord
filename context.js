@@ -15,6 +15,7 @@
 
 // Core dependencies
 import { AsyncLocalStorage } from 'node:async_hooks';
+import crypto from 'node:crypto';
 import modelBuilder from './Entity/entityModelBuilder.js';
 import query from './QueryLanguage/queryMethods.js';
 import { writeSubqueries } from './QueryLanguage/pendingSubqueries.js';
@@ -158,7 +159,7 @@ function _poolKey(type, cfg) {
     // tables in the wrong schemas. Fold the resolved search_path into the key so
     // different-schema contexts get their own pool (same-schema contexts still
     // share one). MySQL needs nothing here — its "database" IS the schema and is
-    // already in the key. (`schema` and an equivalent `searchPath` resolve to the
+    // already in the key. (`schema: 'x'` and `searchPath: 'x'` resolve to the
     // same value, so they correctly share a pool.)
     if (type === 'postgres' || type === 'postgresql') {
         let searchPath = '';
@@ -3662,9 +3663,12 @@ class context {
         tx.scope.open = false;
         if (tx.outer) tx.outer.loose = null;
         const eng = tx.scope.engine;      // the context may be closed by now
+        const changed = tx.savepoint ? null : eng.__changedInTransaction;
+        if (changed) eng.__changedInTransaction = null;
         try {
             if (how === 'commit') await (tx.savepoint ? eng.releaseSavepoint(tx.savepoint) : eng.endTransaction());
             else await (tx.savepoint ? eng.rollbackToSavepoint(tx.savepoint) : eng.errorTransaction());
+            if (changed) for (const [cache, tables] of changed) for (const table of tables) cache.invalidateTable(table);
         } finally {
             this.__userTx = null;
             this._release(tx);
@@ -3944,7 +3948,7 @@ class context {
             }
 
             for (const tableName of affectedTables) {
-                this._queryCache.invalidateTable(tableName);
+                this._tableChanged(tableName);
             }
 
             this._reconcileFlushed(unit.rows);
@@ -4295,6 +4299,32 @@ class context {
     }
 
     /**
+     * Rows of a table changed: drop its cached results. In an open transaction
+     * they are dropped once more when it commits: until then others read, and
+     * cache, the rows as they were.
+     */
+    _tableChanged(tableName) {
+        this._queryCache.invalidateTable(tableName);
+        if (!this.connectionInTransaction) return;
+        const changed = this._SQLEngine.__changedInTransaction ||= new Map();
+        if (!changed.has(this._queryCache)) changed.set(this._queryCache, new Set());
+        changed.get(this._queryCache).add(tableName);
+    }
+
+    /** Names the database this context reads (the file, or the server's database and schemas) in the cache of the process, or in one that several processes share. */
+    _databaseId() {
+        const engine = this._SQLEngine;
+        if (!engine.__databaseId) {
+            for (const [key, entry] of _pools) {
+                // A file at the same path can be a new one; a database in memory is nobody else's.
+                if (entry.engine === engine && entry.fileId !== null) engine.__databaseId = `${key}#${entry.fileId || ''}`;
+            }
+            engine.__databaseId ||= crypto.randomUUID();
+        }
+        return engine.__databaseId;
+    }
+
+    /**
      * Bulk create multiple entities at once
      *
      * Creates multiple entity instances and saves them in a single batch operation.
@@ -4426,7 +4456,7 @@ class context {
         const pk = tools.getPrimaryKeyObject(EntityClass.__entity) || 'id';
         const run = async () => {
             const result = await this._SQLEngine.bulkDelete(tableName, ids, pk);
-            this._queryCache.invalidateTable(tableName);
+            this._tableChanged(tableName);
             return (typeof this._SQLEngine.affectedRows === 'function') ? this._SQLEngine.affectedRows(result) : ids.length;
         };
         return this._unitOfWork(run);
