@@ -450,7 +450,8 @@ class InsertManager {
                     newPropertyModel.__entity = tools.getEntity(entity, this._allEntities);
                     const propertyCleanCurrentModel = tools.clearAllProto(newPropertyModel);
                     this.validateEntity(propertyCleanCurrentModel, newPropertyModel, newPropertyModel.__entity);
-                    const propertySQL = await this._SQLEngine.insert(newPropertyModel);
+                    // The clean model: values as stored, where the row itself answers through its getters.
+                    const propertySQL = await this._SQLEngine.insert(propertyCleanCurrentModel);
                     currentModel[foreignKey] = propertySQL.id;
                 }
             }
@@ -460,6 +461,61 @@ class InsertManager {
         // if belongs to is true then make sql call to insert
         // update the currentModel.
         return currentModel;
+    }
+
+    _isTimestamp(column) {
+        return column === TIMESTAMP_FIELDS.CREATED_AT || column === TIMESTAMP_FIELDS.UPDATED_AT;
+    }
+
+    /**
+     * Run a column's db.set() for a new row, once for each value, and put the
+     * result in both models. Nullable and required columns are treated alike:
+     *  - a value that was given, null included, goes through the setter, as it
+     *    does when a loaded row is changed; one that already did is kept
+     *    (.new() and insert() run it when the value is given);
+     *  - a missing value takes the declared default, and the setter gets that;
+     *  - with no default, a required column's setter gets what the row answers
+     *    (undefined, or its getter's fallback) and may supply the value. A
+     *    nullable column stays unset: nobody wrote it, so nothing is converted.
+     *
+     * @private
+     * @param {string} column - Column name
+     * @param {object} def - Column definition
+     * @param {object} clean - Clean model: what is inserted
+     * @param {object} real - The row itself
+     */
+    _applySetter(column, def, clean, real) {
+        const isMissing = (v) => v === undefined || v === null;
+        // The value itself, never the getter's reading of it.
+        let value = tools.dataValue(real, column);
+        if (typeof value === 'function') value = undefined;     // an unset field of a class instance is its definition method
+        let converted = tools.isSetterResult(real, column);
+
+        if (isMissing(value)) {
+            const required = def.nullable === false && !def.primary;
+            let filled = isMissing(def.default) ? undefined : def.default;
+            if (isMissing(filled) && required) filled = clean[column];
+            if (isMissing(filled) && this._isTimestamp(column)) filled = Date.now().toString();
+            if (!isMissing(filled)) {
+                value = filled;
+                converted = false;
+            } else if (def.primary || (value === undefined && !required)) {
+                clean[column] = undefined;      // a key without a value is the database's to give
+                return;
+            }
+        }
+
+        if (!converted) value = def.set(value);
+        // Bytes in any typed array: the driver gets a Buffer over the same memory.
+        if (def.type === 'binary' && ArrayBuffer.isView(value) && !Buffer.isBuffer(value)) {
+            value = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+        }
+
+        clean[column] = value;
+        // Into the slot, past the accessor: that would run the setter once more.
+        if (tools.hasAccessor(real, column)) tools.setSlot(real, '_' + column, value);
+        else real[column] = value;
+        tools.noteSetterResult(real, column, value);
     }
 
     /**
@@ -530,6 +586,11 @@ class InsertManager {
                 }
             }
 
+            if (!isRelationship && typeof currentEntity.set === 'function') {
+                this._applySetter(entity, currentEntity, currentModel, currentRealModel);
+                continue;
+            }
+
             // Apply a declared default when the value is missing. Use an
             // explicit undefined/null check, NOT truthiness — a legitimate
             // default of `0`, `false`, or `''` is falsy and must still be
@@ -549,7 +610,7 @@ class InsertManager {
             if (currentEntity.type !== RELATIONSHIP_TYPES.BELONGS_TO && currentEntity.type !== RELATIONSHIP_TYPES.HAS_MANY) {
                 if (currentEntity.relationshipType !== RELATIONSHIP_TYPES.BELONGS_TO) {
                     // Auto-populate common timestamp fields if required and missing
-                    if ((entity === TIMESTAMP_FIELDS.CREATED_AT || entity === TIMESTAMP_FIELDS.UPDATED_AT) &&
+                    if (this._isTimestamp(entity) &&
                         (currentRealModel[entity] === undefined || currentRealModel[entity] === null)) {
                         const nowVal = Date.now().toString();
                         currentRealModel[entity] = nowVal;
@@ -558,38 +619,31 @@ class InsertManager {
 
                     // primary is always null in an insert so validation insert must be null
                     if (currentEntity.nullable === false && !currentEntity.primary) {
-                        // if it doesnt have a get method then call error
-                        if (currentEntity.set === undefined) {
-                            const realVal = currentRealModel[entity];
-                            const cleanVal = currentModel[entity];
-                            let hasValue = (realVal !== undefined && realVal !== null) ||
-                                (cleanVal !== undefined && cleanVal !== null);
+                        const realVal = currentRealModel[entity];
+                        const cleanVal = currentModel[entity];
+                        let hasValue = (realVal !== undefined && realVal !== null) ||
+                            (cleanVal !== undefined && cleanVal !== null);
 
-                            // A blank string is no value, unless the column says allowEmpty
-                            const candidate = (realVal !== undefined && realVal !== null) ? realVal : cleanVal;
-                            if (hasValue && tools.isMissingValue(currentEntity, candidate)) hasValue = false;
+                        // A blank string is no value, unless the column says allowEmpty
+                        const candidate = (realVal !== undefined && realVal !== null) ? realVal : cleanVal;
+                        if (hasValue && tools.isMissingValue(currentEntity, candidate)) hasValue = false;
 
-                            // Fallback: check backing field on tracked model if both reads were undefined/null
-                            if (!hasValue && currentRealModel) {
-                                const backing = tools.getSlot(currentRealModel, '_' + entity);
-                                hasValue = (backing !== undefined && backing !== null);
-                                if (hasValue) {
-                                    // normalize into both models so downstream sees it
-                                    currentRealModel[entity] = backing;
-                                    currentModel[entity] = backing;
-                                }
+                        // Fallback: check backing field on tracked model if both reads were undefined/null
+                        if (!hasValue && currentRealModel) {
+                            const backing = tools.getSlot(currentRealModel, '_' + entity);
+                            hasValue = (backing !== undefined && backing !== null);
+                            if (hasValue) {
+                                // normalize into both models so downstream sees it
+                                currentRealModel[entity] = backing;
+                                currentModel[entity] = backing;
                             }
+                        }
 
-                            if (!hasValue) {
-                                this._errorModel.isValid = false;
-                                const errorMessage = `Entity ${currentModel.__entity.__name} column ${entity} is a required Field`;
-                                this._errorModel.errors.push(errorMessage);
-                                //throw errorMessage;
-                            }
-                        } else {
-                            const realData = currentEntity.set(currentModel[entity]);
-                            currentRealModel[entity] = realData;
-                            currentModel[entity] = realData;
+                        if (!hasValue) {
+                            this._errorModel.isValid = false;
+                            const errorMessage = `Entity ${currentModel.__entity.__name} column ${entity} is a required Field`;
+                            this._errorModel.errors.push(errorMessage);
+                            //throw errorMessage;
                         }
                     }
                 }

@@ -1,5 +1,31 @@
 # MasterRecord Changelog
 
+## v1.50.0 — `db.set()` runs for nullable columns of a new row
+
+**Fixed: a nullable column's setter was skipped on insert.** It ran only for `notNullable()` columns, while an update ran
+it for both. A nullable integer with a true/false setter kept `false`: PostgreSQL refused the row ("must be an integer,
+got: false"), and SQLite and MySQL hid it by storing 0. An array for a nullable column with a `JSON.stringify` setter was
+left out of the INSERT, and the row was saved with NULL, without an error.
+
+A setter now runs once for each value, on `add()`, `.new()`, `insert()`, `bulkCreate()`, a batch, and the children and
+parents saved with a row:
+- a value that is given, `null` included, goes through it, as in an update;
+- a missing value takes the declared default first, and the setter gets that;
+- with no default, a nullable column nobody wrote stays NULL and its setter is not called. A required column's setter is
+  still called, and may supply the value (`v => v || Date.now()`).
+
+**Also fixed, in the same place:**
+- A required column's setter ran twice for a `.new()` row and for `insert()`, and again when a failed batch was written row by
+  row or a failed save was tried again. A setter that gives another result the second time stored that one.
+- For a column with a setter and a getter, a `.new()` row was inserted with what the getter made of the value. On PostgreSQL
+  an integer column with a true/false pair refused every such row. What the setter gave is written now.
+- For the same columns, a `.new()` row ignored the declared default when the getter had an answer for an unset field
+  (`v === 1` gives false), so `default(1)` stored 0.
+- A primary key given on an `add()`ed instance goes through its setter, as it already did with `.new()` and `insert()`.
+
+**Check when upgrading:** nullable columns with a `db.set()` whose rows come from `add(new Model())`. They now store what
+the setter gives. `upsert()`, `executeUpdate()` and `bulkUpdate()` are unchanged: they write values as given, without `db.set()`.
+
 ## v1.49.0 — an open transaction belongs to the code that opened it
 
 **Fixed, PostgreSQL and MySQL.** Contexts with the same settings share one engine, and while a save or a transaction was

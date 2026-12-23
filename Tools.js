@@ -196,6 +196,34 @@ class Tools{
     }
 
     /**
+     * db.set() runs once for each value. A row notes what the setter gave
+     * (column -> value), so an insert that is prepared twice (the row-by-row
+     * fallback of a failed batch, a retry, a save tried again) does not convert
+     * a converted value. A value assigned afterwards is another value, and is converted.
+     */
+    static noteSetterResult(obj, field, value) {
+        const o = Tools.slotOwner(obj);
+        if (!Object.prototype.hasOwnProperty.call(o, '__setterResults')) {
+            Object.defineProperty(o, '__setterResults', { value: new Map(), writable: true, enumerable: false, configurable: true });
+        }
+        o.__setterResults.set(field, value);
+    }
+
+    /** Does the column hold a value as the database stores it: one that db.set() gave, or that was loaded or saved? */
+    static isSetterResult(obj, field) {
+        const o = Tools.slotOwner(obj);
+        if (Tools.hasAccessor(o, field) && Object.prototype.hasOwnProperty.call(o, '__originalValues')) return true;
+        const results = o.__setterResults;
+        return !!results && results.has(field) && Object.is(results.get(field), Tools.dataValue(o, field));
+    }
+
+    /** Is the field an accessor over a backing slot (a tracked or .new() row), not a plain property? */
+    static hasAccessor(obj, field) {
+        const d = Object.getOwnPropertyDescriptor(obj, field);
+        return !!d && !('value' in d);
+    }
+
+    /**
      * Read a field's stored value WITHOUT invoking a navigation getter:
      * a plain data property (new Model() before tracking accessors exist),
      * else the tracked backing slot `_<key>`.

@@ -603,7 +603,8 @@ class queryMethods{
     /**
      * INSERT rows, or UPDATE the row already there when a unique key matches
      * (EF's ExecuteUpsert / Prisma upsert / SQL ON CONFLICT). One statement per
-     * batch, no tracker.
+     * batch, no tracker. Like executeUpdate() it writes the values as given:
+     * field transformers run, db.set() does not (insert() runs it).
      *
      *   await db.Usage.upsert(
      *       { project_id: 1, window_start: hour, metric: 'tokens', value: 120 },
@@ -808,7 +809,10 @@ class queryMethods{
             const fd = def[key];
             if (!fd || typeof fd !== 'object' || fd.lifecycle === true) continue;
             runFieldValidators(fd, carrier[key]);
-            if (typeof fd.set === 'function') carrier[key] = fd.set(carrier[key]);
+            if (typeof fd.set === 'function') {
+                carrier[key] = fd.set(carrier[key]);
+                tools.noteSetterResult(carrier, key, carrier[key]);
+            }
         }
         // Defaults, timestamps, required fields, belongsTo keys — insertManager's
         // own preparation, with a private error model (the context's modelState()
@@ -1918,7 +1922,10 @@ class queryMethods{
                                 // tracker-entity setter (entityTrackerModel.build) already does
                                 // this on UPDATE; we need the same behavior on INSERT so values
                                 // normalize consistently regardless of which path created them.
-                                tools.setSlot(this, "_" + fname, (fieldDef && typeof fieldDef.set === 'function') ? fieldDef.set(value) : value);
+                                const hasSetter = !!fieldDef && typeof fieldDef.set === 'function';
+                                const stored = hasSetter ? fieldDef.set(value) : value;
+                                tools.setSlot(this, "_" + fname, stored);
+                                if (hasSetter) tools.noteSetterResult(this, fname, stored);   // the insert must not run it again
                                 if(!this.__dirtyFields.includes(fname)){
                                     this.__dirtyFields.push(fname);
                                 }

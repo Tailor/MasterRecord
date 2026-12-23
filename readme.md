@@ -570,6 +570,15 @@ const loaded = await db.User.findById(user.id);
 console.log(loaded.tags);  // ['admin', 'moderator'] - JavaScript array!
 ```
 
+`.set(fn)` runs once for each value, for a new row and for a change alike, whether the column is nullable or not:
+
+- a value you give, `null` included, goes through it;
+- a new row's missing value takes the column's default first, and the setter gets that;
+- with no default, a nullable column nobody wrote stays `NULL` and the setter is not called. A `notNullable()` column's
+  setter is called with `undefined` and may supply the value: `db.set((v) => v || Date.now())`.
+
+`insert()`, `add()` and `.new()` run it. `upsert()`, `executeUpdate()` and `bulkUpdate()` write values as given.
+
 ## Querying
 
 ### Basic Queries
