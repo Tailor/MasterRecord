@@ -29,6 +29,7 @@ function configFrom(url, type, database) {
         user: decodeURIComponent(u.username),
         password: decodeURIComponent(u.password),
         database,
+        ...(type === 'mysql' && { allowPublicKeyRetrieval: true }), // a test server without TLS
     };
 }
 

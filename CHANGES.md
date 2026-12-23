@@ -1,5 +1,27 @@
 # MasterRecord Changelog
 
+## v1.54.1 — `mysql2` 3.25.0 or later, and MySQL passwords without TLS
+
+**Security.** The lowest `mysql2` version is now 3.25.0. Before it, a value sent with `query()` could break out of its quotes on a server in
+`NO_BACKSLASH_ESCAPES` mode, which is not MySQL's default ([CVE-2026-139877](https://github.com/advisories/GHSA-f763-mv98-7rv9)). Values in
+MasterRecord's queries and in `ctx.query(sql, params)` go as prepared statements, which were not affected. The name given to
+`ctx.database.advisoryLock(name)` was, and so is code that calls `query()` on the `mysql2` pool itself.
+
+**Fixed, on MySQL.** `mysql2` 3.26.0 and later refuse some sign-ins that worked before, and a new install of 1.54.0 already got such a version:
+
+> Server requested authentication using caching_sha2_password, which needs the server's RSA public key.
+
+It happens to a user with a password (MySQL 8's default kind) on a connection without TLS, the first time that user signs in after the server
+started. A context can now say what to do; before, it dropped both options and only `ssl` helped:
+
+| In the environment config | |
+|---|---|
+| `"ssl": { … }` | the best answer for a database on another computer |
+| `"serverPublicKey": "<PEM>"` | the server's key, which you have from the server itself |
+| `"allowPublicKeyRetrieval": true` | take the key the server sends. Somebody between you and the server could send another key and read the password, so only for a database on the same computer or a private network |
+
+Neither is on by itself: MasterRecord keeps the default of `mysql2`.
+
 ## v1.54.0 — two callers on one context: a save beside `transaction(fn)` is not part of it
 
 **Fixed, on SQLite, PostgreSQL and MySQL.** Caller A has `ctx.transaction(fn)` open, and caller B, who shares the context but was not called from

@@ -28,7 +28,8 @@ function parseUrl(urlStr, type, defaultPort) {
 
 export function mysqlTarget() {
     const url = process.env.MR_TEST_MYSQL_URL;
-    return url ? parseUrl(url, 'mysql', 3306) : null;
+    // A test server on this computer, without TLS: a user with a password signs in with the server's own key.
+    return url ? { ...parseUrl(url, 'mysql', 3306), allowPublicKeyRetrieval: true } : null;
 }
 
 export function postgresTarget() {

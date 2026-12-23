@@ -201,7 +201,7 @@ npm install masterrecord better-sqlite3  # SQLite
 
 MasterRecord includes the following database drivers by default:
 - `pg@^8.22.0` - PostgreSQL (async)
-- `mysql2@^3.23.2` - MySQL (async with connection pooling)
+- `mysql2@^3.25.0` - MySQL (async with connection pooling)
 - `better-sqlite3@>=12.6.2 <14` - SQLite (async API wrapper for consistency; an app-pinned 12.x is shared)
 
 ### npm install-script note (native SQLite build)
