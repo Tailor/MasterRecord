@@ -777,12 +777,13 @@ class queryMethods{
                 this.__writableColumn(key, 'insert');
             }
             const fd = def[field];
-            if (fd.relationshipType === 'belongsTo' && value && typeof value === 'object' && value.__entity) {
-                // An entity on a belongsTo: take its key; never insert it here.
-                const pk = tools.getPrimaryKeyObject(value.__entity);
-                const pkVal = pk ? tools.dataValue(value, pk) : undefined;
+            if (fd.relationshipType === 'belongsTo' && value && typeof value === 'object') {
+                // A parent object on a belongsTo: take its key; never insert it here.
+                const parentSet = this.__context && this.__context._dbsetByName(fd.foreignTable);
+                const parentDef = value.__entity || (parentSet && parentSet.__entity);
+                const pkVal = parentDef ? tools.dataValue(value, tools.getPrimaryKeyObject(parentDef)) : undefined;
                 if (value.__state === 'insert' || pkVal === undefined || pkVal === null || typeof pkVal === 'function') {
-                    throw new Error(`masterrecord: insert() — '${key}' is an unsaved ${value.__entity.__name}; save it first or pass its key.`);
+                    throw new Error(`masterrecord: insert() — '${key}' is an unsaved ${parentDef ? parentDef.__name : fd.foreignTable}; save it first or pass its key.`);
                 }
                 carrier[field] = pkVal;
             } else {

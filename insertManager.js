@@ -2,6 +2,7 @@
 import tools from './Tools.js';
 import queryScript from './QueryLanguage/queryScript.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
+import { isKey, parentOf, parentRelations, setForeignKey } from './insertOrder.js';
 
 // Constants
 const TIMESTAMP_FIELDS = {
@@ -132,8 +133,8 @@ class InsertManager {
      *
      * Resets validation state, builds a clean (prototype-free) model, runs the
      * full normalization the single-insert path depends on — legacy .set()
-     * setters, default values, auto timestamps — and resolves belongsTo foreign
-     * keys. Returns the clean model ready to hand to the engine.
+     * setters, default values, auto timestamps — and takes the keys of the parents
+     * it points at. Returns the clean model ready to hand to the engine.
      *
      * Shared by {@link runQueries} (single insert) and the context batch-insert
      * path so both produce byte-for-byte identical column values. Before this was
@@ -152,7 +153,8 @@ class InsertManager {
             this._errorModel.errors = [];
         }
 
-        const cleanCurrentModel = tools.clearAllProto(currentModel);
+        const parentKeys = this._takeParentKeys(currentModel);
+        const cleanCurrentModel = Object.assign(tools.clearAllProto(currentModel), parentKeys);
         this.validateEntity(cleanCurrentModel, currentModel, currentModel.__entity);
 
         if (!this._errorModel.isValid) {
@@ -164,8 +166,6 @@ class InsertManager {
             });
         }
 
-        // TODO: if you try to add belongs to you must have a tag added first. if you dont throw error
-        await this.belongsToInsert(currentModel, currentModel.__entity);
         return cleanCurrentModel;
     }
 
@@ -420,47 +420,38 @@ class InsertManager {
     }
 
     /**
-     * Insert belongsTo relationships first and return updated model
-     * Will insert belongs to row first and return the id so that next call can be made correctly
+     * The key of each parent the row points at with an object, put on the
+     * row's foreign key. The save has written the parents before this row
+     * (insertOrder.js), so a parent without a key is refused, never stored as NULL.
      *
-     * @param {object} currentModel - Current model being inserted
-     * @param {object} modelEntity - Entity definition
-     * @returns {object} Updated model with foreign keys populated
+     * @private
+     * @param {object} currentModel - Row being inserted
+     * @returns {object} belongsTo field -> the parent's key
      */
-    async belongsToInsert(currentModel, modelEntity) {
-        for (const entity of Object.keys(modelEntity)) {
-            if (modelEntity[entity].relationshipType === RELATIONSHIP_TYPES.BELONGS_TO) {
-                const foreignKey = modelEntity[entity].foreignKey === undefined
-                    ? modelEntity[entity].name
-                    : modelEntity[entity].foreignKey;
-                const newPropertyModel = currentModel[foreignKey];
-
-                // check if model is an object. If so insert the child first then the parent.
-                if (typeof newPropertyModel === 'object' && newPropertyModel !== null) {
-                    // An already-persisted principal (tracked entity with a key, not
-                    // pending insert) is NOT re-inserted — EF fix-up: just take its key.
-                    if (newPropertyModel.__entity && newPropertyModel.__state !== 'insert') {
-                        const parentPk = tools.getPrimaryKeyObject(newPropertyModel.__entity);
-                        const parentPkVal = parentPk ? tools.dataValue(newPropertyModel, parentPk) : undefined;
-                        if (parentPkVal !== undefined && parentPkVal !== null && typeof parentPkVal !== 'function') {
-                            currentModel[foreignKey] = parentPkVal;
-                            continue;
-                        }
-                    }
-                    newPropertyModel.__entity = tools.getEntity(entity, this._allEntities);
-                    const propertyCleanCurrentModel = tools.clearAllProto(newPropertyModel);
-                    this.validateEntity(propertyCleanCurrentModel, newPropertyModel, newPropertyModel.__entity);
-                    // The clean model: values as stored, where the row itself answers through its getters.
-                    const propertySQL = await this._SQLEngine.insert(propertyCleanCurrentModel);
-                    currentModel[foreignKey] = propertySQL.id;
-                }
+    _takeParentKeys(currentModel) {
+        const keys = {};
+        for (const relation of parentRelations(currentModel.__entity)) {
+            const parent = parentOf(currentModel, relation);
+            if (!parent) {
+                // A key on the navigation (`child.Parent = 5`, or from the parent that carries this row)
+                // is what is stored, so the foreign key reads it too.
+                const key = tools.dataValue(currentModel, relation.field);
+                if (isKey(key)) setForeignKey(currentModel, relation, key);
+                continue;
             }
+            const parentEntity = parent.__entity || this._resolveEntityWithFallback(relation.field, relation.table);
+            const key = parentEntity ? tools.dataValue(parent, tools.getPrimaryKeyObject(parentEntity)) : undefined;
+            if (!isKey(key)) {
+                throw new RelationshipError(
+                    `${currentModel.__entity.__name}.${relation.field} is a ${relation.table} without a key: it is not saved yet. Save it first or pass its key.`,
+                    relation.field,
+                    { foreignKey: relation.column }
+                );
+            }
+            setForeignKey(currentModel, relation, key, parent);
+            keys[relation.field] = key;
         }
-        // todo:
-        // loop through all modelEntity and find all the belongs to
-        // if belongs to is true then make sql call to insert
-        // update the currentModel.
-        return currentModel;
+        return keys;
     }
 
     _isTimestamp(column) {

@@ -59,6 +59,23 @@ await chunk.save();
 
 Both paths produce identical state internally — the FK setter aliases to the relationship property's tracking. Pick whichever feels more natural for your call site. Useful when you only have the ID handy and don't want the noise of "set the relationship property" semantics for what is effectively a scalar assignment.
 
+#### Giving the parent as an object
+
+Either property also takes the parent itself (since **v1.51.0** for a new parent):
+
+```javascript
+const document = Object.assign(new Document(), { title: 'Report' });
+chunk.Document = document;          // or chunk.document_id = document
+await context.saveChanges();        // the document first, then the chunk with its key
+document.id;                        // set
+```
+
+- A new parent is saved whether you `add()` it or not, once for each object, before the rows that point at it. Its own new parents too.
+- A saved parent only gives its key. A plain object that has a key and was never added (`insert()` gives such rows) is looked up: it is
+  linked when the row is there, and saved when it is not.
+- New rows that need each other's keys in a circle are refused: save one without the link, then set it.
+- `context.DocumentChunk.insert({...})` never saves a parent: give it a saved one or its key.
+
 ### Pattern 2: READ Operations (Accessing Foreign Keys)
 
 When **reading or filtering records**, use the **foreign key field name**:
