@@ -140,13 +140,13 @@ function parentSet(context, { def, relation, parent }) {
 /** Of the parents nobody added but which have a key: those that are rows of the database. */
 async function savedAmong(candidates) {
     const saved = new Set();
-    const byTable = new Map();
+    const byType = new Map();
     for (const c of candidates) {
-        const table = c.set.__entity.__name;
-        if (!byTable.has(table)) byTable.set(table, []);
-        byTable.get(table).push(c);
+        const type = c.set.__entity;
+        if (!byType.has(type)) byType.set(type, []);
+        byType.get(type).push(c);
     }
-    for (const list of byTable.values()) {
+    for (const list of byType.values()) {
         const { pk, set } = list[0];
         for (let i = 0; i < list.length; i += 500) {
             const part = list.slice(i, i + 500);
@@ -164,10 +164,9 @@ async function savedAmong(candidates) {
  * with a key that nobody added may be a saved row (insert() and toObject() give
  * plain ones): it is looked up, and only taken as new when it is not there.
  *
- * @returns {Promise<Array<object>>} the parents that were added
+ * @param {Function} onAdded - called with each parent that was added
  */
-export async function joinNewParents(context, rows) {
-    const joined = [];
+export async function joinNewParents(context, rows, onAdded) {
     const known = new Set(rows);
     let round = rows.filter(r => r.__state === 'insert');
     while (round.length > 0) {
@@ -198,11 +197,10 @@ export async function joinNewParents(context, rows) {
                 continue;
             }
             set.add(parent);
+            onAdded(parent);
             round.push(parent);
         }
-        joined.push(...round);
     }
-    return joined;
 }
 
 /**

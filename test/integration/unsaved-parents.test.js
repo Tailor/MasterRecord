@@ -233,6 +233,7 @@ for (const eng of ENGINES) {
             Object.assign(item, { name: 'free', [form]: saved.id });
             await ctx.saveChanges();
             assert.equal((await ctx.links())[0], 'free > saved');
+            assert.deepEqual((await ctx.stored('UpOwner')).map(o => o.name), ['saved'], 'the owner nobody added or points at is not saved');
         });
     }
 
@@ -339,6 +340,11 @@ for (const eng of ENGINES) {
         const animals = await ctx.stored('UpAnimal');
         assert.deepEqual(animals.map(a => [a.name, a.discriminator, a.barks]).sort(), [['any', 'UpAnimal', null], ['rex', 'UpDog', 1]]);
         assert.deepEqual((await ctx.stored('UpVisit')).map(v => animals.find(a => a.id === v.animal_id).name), ['rex', 'any']);
+        // Saved ones of both types, as plain objects with their keys: linked, not saved again.
+        for (const a of animals) ctx.UpVisit.add(Object.assign(new UpVisit(), { UpAnimal: named(a.name === 'rex' ? UpDog : UpAnimal, 'x', { id: a.id }) }));
+        await ctx.saveChanges();
+        assert.equal((await ctx.stored('UpAnimal')).length, 2);
+        assert.equal((await ctx.stored('UpVisit')).length, 4);
     });
 
     each('a foreign key that is declared as a column too is written once', async () => {

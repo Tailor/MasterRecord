@@ -2989,10 +2989,10 @@ class context {
                     await entities[i].beforeSave.call(entities[i]);
                 }
             }
-            for (const parent of await joinNewParents(this, entities)) {
+            await joinNewParents(this, entities, (parent) => {
                 entities.push(parent);
                 if (onJoined) onJoined(parent);
-            }
+            });
         }
 
         for (const wave of insertWaves(this, entities)) {
@@ -3698,6 +3698,18 @@ class context {
     }
 
     async _saveChangesExclusive() {
+        const joined = [];
+        try {
+            return await this._saveWithParents(joined);
+        } catch (error) {
+            // Nobody added these parents: only a row that still points at one brings it along again.
+            this.__untrack(joined);
+            throw error;
+        }
+    }
+
+    /** @param {Array<object>} joined - Filled with the new parents the save brings along */
+    async _saveWithParents(joined) {
         await this._ensureReady();
 
         // Loud guard against silent data loss across DIFFERENT context instances.
@@ -3744,7 +3756,12 @@ class context {
 
         // A new row may point at a new parent nobody added (`child.Parent = new
         // Parent()`): it is saved too, as if it had been added.
-        if ((await joinNewParents(this, changeSet)).length > 0) changeSet = collectChangeSet();
+        const joinParents = async () => {
+            const before = joined.length;
+            await joinNewParents(this, changeSet, (parent) => joined.push(parent));
+            if (joined.length > before) changeSet = collectChangeSet();
+        };
+        await joinParents();
 
         // EF SavingChanges: handlers run BEFORE the flush and may mutate entities
         // (audit columns), mark more entities dirty, or convert a delete into a
@@ -3754,7 +3771,7 @@ class context {
             await this._emitAsync('savingChanges', { context: this, entries: this._entriesOf(changeSet) });
             changeSet = collectChangeSet();
             if (changeSet.length === 0) return true;
-            if ((await joinNewParents(this, changeSet)).length > 0) changeSet = collectChangeSet();
+            await joinParents();
         }
 
         // Snapshot the committed unit of work: for each entity in the change set,
@@ -3772,7 +3789,7 @@ class context {
         };
         changeSet.forEach(capture);
         // A parent that a beforeSave hook brought along joins the unit of work.
-        const onJoined = (e) => { changeSet.push(e); capture(e); };
+        const onJoined = (e) => { joined.push(e); changeSet.push(e); capture(e); };
 
         try {
             // Atomicity: wrap the change set in a single transaction so a partial
