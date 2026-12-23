@@ -7,83 +7,14 @@
  *   1. finds the parents that are not in the database yet and adds them, as if
  *      the caller had (joinNewParents), and
  *   2. writes parents before the rows that point at them (insertWaves);
- * insertManager then takes each parent's key (parentOf, setForeignKey).
+ * the row then takes each parent's key (parentLinks.js). A changed row can be
+ * given a new parent as well: that one is added too, and written before the
+ * row's UPDATE.
  */
 import tools from './Tools.js';
-
-const isObject = (v) => v !== null && typeof v === 'object';
-const isThenable = (v) => isObject(v) && typeof v.then === 'function';
-
-/** Is this a key's value? An unset field of a class instance is its definition method. */
-export const isKey = (v) => v !== undefined && v !== null && typeof v !== 'function';
+import { changedRelations, isKey, isObject, isThenable, linkToOwner, parentOf, refuseNonParent, relationsOf } from './parentLinks.js';
 
 const nameOf = (row) => (row.__entity && row.__entity.__tph ? row.__entity.__tph.typeName : row.__entity && row.__entity.__name) || 'row';
-
-// Entity definition -> its belongsTo fields, and the fields that hold rows saved with it.
-const relationsCache = new WeakMap();
-
-function relationsOf(def) {
-    let found = relationsCache.get(def);
-    if (found) return found;
-    found = { parents: [], children: [] };
-    for (const field of Object.keys(def)) {
-        const col = def[field];
-        if (field.startsWith('__') || !isObject(col)) continue;
-        if (col.relationshipType === 'belongsTo') {
-            const column = col.foreignKey || col.name || field;
-            // `declared`: the model has the foreign key as a column of its own too, which is written by itself.
-            found.parents.push({ field, column, table: col.foreignTable, declared: column !== field && isObject(def[column]) });
-        } else if (col.type === 'hasMany' || col.type === 'hasOne' || col.type === 'hasManyThrough') found.children.push({ field, col });
-    }
-    relationsCache.set(def, found);
-    return found;
-}
-
-/** The belongsTo fields of an entity: `{ field, column, table, declared }` (`Parent`, `parent_id`, `Parent`, false). */
-export function parentRelations(def) {
-    return relationsOf(def).parents;
-}
-
-// Row -> foreign-key column -> the parent object that was assigned there, and the key put in its place.
-const takenKeys = new WeakMap();
-
-/**
- * The parent OBJECT a row points at, or null. The navigation goes before the
- * foreign key, as in tools.foreignKeyValue(). A foreign key that took a
- * parent's key in a save that was rolled back still means that parent.
- */
-export function parentOf(row, { field, column }) {
-    const nav = tools.dataValue(row, field);
-    if (nav !== undefined && typeof nav !== 'function' && !isThenable(nav)) return isObject(nav) ? nav : null;
-    const fk = tools.dataValue(row, column);
-    if (isObject(fk)) return fk;
-    if (fk === undefined) return isThenable(nav) ? nav : null;
-    const taken = takenKeys.get(row)?.get(column);
-    return taken && taken.key === fk && taken.parent.__state === 'insert' ? taken.parent : null;
-}
-
-/**
- * Put a key on the row's foreign key, without marking the row changed.
- * `parent`: the object it is the key of, when the row points at one.
- */
-export function setForeignKey(row, { column, declared }, key, parent = null) {
-    const tookObject = parent !== null && tools.dataValue(row, column) === parent;
-    if (declared && !tookObject) return;            // written by itself: the key must not be there twice
-    if (tools.hasAccessor(row, column)) {
-        tools.setSlot(row, '_' + column, key);
-        return;
-    }
-    if (tookObject) {
-        if (!takenKeys.has(row)) takenKeys.set(row, new Map());
-        takenKeys.get(row).set(column, { parent, key });
-    }
-    row[column] = key;
-}
-
-/** The row is saved: its foreign keys mean the keys they hold. */
-export function forgetParents(row) {
-    takenKeys.delete(row);
-}
 
 /**
  * A row and the rows it carries (hasMany, hasOne, hasManyThrough), which are
@@ -91,13 +22,13 @@ export function forgetParents(row) {
  * the parents they point at.
  */
 function family(context, root) {
-    const rows = new Set();
+    const rows = new Map();     // row -> its definition
     const parents = [];         // { row, relation, parent }
     const targets = [];         // many-to-many targets that are rows of their own
     // `owner`: the field insertManager gives the key of the row that carries this one, whatever it held.
     const visit = (row, def, owner) => {
         if (rows.has(row)) return;
-        rows.add(row);
+        rows.set(row, def);
         const relations = relationsOf(def);
         for (const relation of relations.parents) {
             if (relation.field === owner) continue;
@@ -111,9 +42,9 @@ function family(context, root) {
             if (!set) continue;                                  // insertManager reports it
             for (const child of col.type === 'hasOne' ? [value] : Object.values(value)) {
                 if (!isObject(child)) continue;
-                const isOwnRow = child.__state === 'insert' || isKey(tools.dataValue(child, tools.getPrimaryKeyObject(set.__entity)));
+                const isOwnRow = (child.__state === 'insert' && child.__ID != null) || isKey(tools.dataValue(child, tools.getPrimaryKeyObject(set.__entity)));
                 if (col.implicitJoin && isOwnRow) targets.push(child);
-                else visit(child, set.__entity, col.implicitJoin ? null : def.__name);
+                else visit(child, set.__entity, col.implicitJoin ? null : linkToOwner(def, set.__entity, col)?.field);
             }
         }
     };
@@ -121,15 +52,17 @@ function family(context, root) {
     return { rows, parents, targets };
 }
 
+/** The rows that are inserted with a row because it carries them: [row, definition]. */
+export function carriedRows(context, root) {
+    if (relationsOf(root.__entity).children.length === 0) return [];
+    return [...family(context, root).rows].filter(([row]) => row !== root);
+}
+
 /** The dbset a parent belongs to: the relation's, or the derived type's when the object is one. */
 function parentSet(context, { def, relation, parent }) {
-    const where = `${def.__name}.${relation.field}`;
-    if (isThenable(parent)) throw new Error(`masterrecord: ${where} contains a Promise. Did you forget to await an async call?`);
-    if (Array.isArray(parent) || ArrayBuffer.isView(parent) || parent instanceof Date) {
-        throw new Error(`masterrecord: ${where} must be a ${relation.table} or its key, not ${Array.isArray(parent) ? 'an Array' : `a ${parent.constructor.name}`}.`);
-    }
+    refuseNonParent(def, relation, parent);
     const set = context._dbsetByName(relation.table) || context._dbsetByName(relation.field);
-    if (!set) throw new Error(`masterrecord: entity '${relation.table}' (referenced by ${where}) is not registered on this context.`);
+    if (!set) throw new Error(`masterrecord: entity '${relation.table}' (referenced by ${def.__name}.${relation.field}) is not registered on this context.`);
     const tph = set.__entity.__tph;
     if (!tph) return set;
     const type = parent.__entity && parent.__entity.__tph ? parent.__entity.__tph.typeName : parent.constructor && parent.constructor.name;
@@ -159,21 +92,30 @@ async function savedAmong(candidates) {
 }
 
 /**
- * Add the unsaved parents of the new rows among `rows`, and theirs, to the
- * context: one row for each object, however many rows point at it. An object
- * with a key that nobody added may be a saved row (insert() and toObject() give
- * plain ones): it is looked up, and only taken as new when it is not there.
+ * Add the unsaved parents of the new and the changed rows among `rows`, and
+ * theirs, to the context: one row for each object, however many rows point at
+ * it. An object with a key that nobody added may be a saved row (insert() and
+ * toObject() give plain ones): it is looked up, and only taken as new when it is
+ * not there.
  *
  * @param {Function} onAdded - called with each parent that was added
+ * @param {Iterable<object>} [inSave] - the rows the save has or had to write: none of them is added again
  */
-export async function joinNewParents(context, rows, onAdded) {
-    const known = new Set(rows);
-    let round = rows.filter(r => r.__state === 'insert');
+export async function joinNewParents(context, rows, onAdded, inSave = []) {
+    const known = new Set([...inSave, ...rows]);
+    let round = rows.filter(r => r.__state === 'insert' || r.__state === 'modified');
     while (round.length > 0) {
         const links = [];
         for (const row of round) {
+            if (row.__state === 'modified') {
+                for (const relation of changedRelations(row)) {
+                    const parent = parentOf(row, relation);
+                    if (parent) links.push({ row, def: row.__entity, relation, parent });
+                }
+                continue;
+            }
             const { rows: carried, parents } = family(context, row);
-            for (const r of carried) known.add(r);
+            for (const r of carried.keys()) known.add(r);
             links.push(...parents);
         }
         const found = [];
@@ -219,7 +161,7 @@ export function insertWaves(context, rows) {
     const families = new Map(rows.map(row => [row, family(context, row)]));
     const carrier = new Map();
     for (const [root, { rows: carried }] of families) {
-        for (const row of carried) if (row !== root && !carrier.has(row)) carrier.set(row, root);
+        for (const row of carried.keys()) if (row !== root && !carrier.has(row)) carrier.set(row, root);
     }
     const rootOf = (row) => {
         const path = [row];

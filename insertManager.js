@@ -2,7 +2,7 @@
 import tools from './Tools.js';
 import queryScript from './QueryLanguage/queryScript.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
-import { isKey, parentOf, parentRelations, setForeignKey } from './insertOrder.js';
+import { isKey, linkToOwner, parentRelations, takeParentKey } from './parentLinks.js';
 
 // Constants
 const TIMESTAMP_FIELDS = {
@@ -237,8 +237,8 @@ class InsertManager {
                 return;
             }
 
-            propertyModel.__entity = tools.getEntity(property, this._allEntities);
-            propertyModel[currentModel.__entity.__name] = SQL.id;
+            propertyModel.__entity = this._resolveRelated(property, entityProperty, currentModel);
+            this._linkToOwner(propertyModel, currentModel, entityProperty, SQL);
             await this.runQueries(propertyModel);
 
             // Hydrate child back as a tracked instance so subsequent property sets are tracked
@@ -255,7 +255,7 @@ class InsertManager {
                         );
                     }
 
-                    const ctxSetName = tools.capitalizeFirstLetter(property);
+                    const ctxSetName = propertyModel.__entity.__name;
                     if (currentModel.__context && currentModel.__context[ctxSetName]) {
                         const trackedChild = await currentModel.__context[ctxSetName]
                             .where(`r => r.${childPk} == $$`, childId)
@@ -316,20 +316,7 @@ class InsertManager {
                 continue;
             }
 
-            const targetName = entityProperty.foreignTable || property;
-            const resolved = this._resolveEntityWithFallback(property, targetName);
-
-            if (!resolved) {
-                throw new RelationshipError(
-                    `Relationship entity for '${property}' could not be resolved. Expected '${targetName}'.`,
-                    property,
-                    {
-                        targetName,
-                        relationshipType,
-                        availableEntities: this._allEntities.map(e => e.__name)
-                    }
-                );
-            }
+            const resolved = this._resolveRelated(property, entityProperty, currentModel);
 
             // Coerce primitive into object with primary key if user passed an id
             if (typeof propertyModel[propertykey] !== 'object' || propertyModel[propertykey] === null) {
@@ -340,7 +327,7 @@ class InsertManager {
             }
 
             propertyModel[propertykey].__entity = resolved;
-            propertyModel[propertykey][currentModel.__entity.__name] = SQL.id;
+            this._linkToOwner(propertyModel[propertykey], currentModel, entityProperty, SQL);
             await this.runQueries(propertyModel[propertykey]);
         }
     }
@@ -400,6 +387,30 @@ class InsertManager {
         }
     }
 
+    /** The entity a hasMany, hasOne or hasManyThrough holds rows of. */
+    _resolveRelated(property, entityProperty, owner) {
+        const targetName = entityProperty.foreignTable || property;
+        const prefix = owner.__context?.tablePrefix;
+        const resolved = (prefix && tools.getEntity(prefix + targetName, this._allEntities)) || this._resolveEntityWithFallback(property, targetName);
+        if (!resolved) {
+            throw new RelationshipError(
+                `Relationship entity for '${property}' could not be resolved. Expected '${targetName}'.`,
+                property,
+                { targetName, relationshipType: entityProperty.type, availableEntities: this._allEntities.map(e => e.__name) }
+            );
+        }
+        return resolved;
+    }
+
+    /** A row that another one carries (`parent.Kids = [child]`) gets that one's key. */
+    _linkToOwner(child, owner, list, SQL) {
+        const link = linkToOwner(owner.__entity, child.__entity, list);
+        const field = link ? link.field : owner.__entity.__name;
+        if (tools.dataValue(child, field) === owner) return;        // it points at its owner already, and takes the key itself
+        const key = tools.dataValue(owner, tools.getPrimaryKeyObject(owner.__entity));
+        child[field] = isKey(key) ? key : SQL.id;
+    }
+
     _resolveEntityWithFallback(property, targetName) {
         // Try: exact match → capitalized → property name
         return tools.getEntity(targetName, this._allEntities)
@@ -420,38 +431,20 @@ class InsertManager {
     }
 
     /**
-     * The key of each parent the row points at with an object, put on the
-     * row's foreign key. The save has written the parents before this row
-     * (insertOrder.js), so a parent without a key is refused, never stored as NULL.
+     * The key of each parent the row points at, put on the row's foreign key.
      *
      * @private
      * @param {object} currentModel - Row being inserted
-     * @returns {object} belongsTo field -> the parent's key
+     * @returns {object} What the clean row holds for them: field -> value
      */
     _takeParentKeys(currentModel) {
-        const keys = {};
+        const values = {};
         for (const relation of parentRelations(currentModel.__entity)) {
-            const parent = parentOf(currentModel, relation);
-            if (!parent) {
-                // A key on the navigation (`child.Parent = 5`, or from the parent that carries this row)
-                // is what is stored, so the foreign key reads it too.
-                const key = tools.dataValue(currentModel, relation.field);
-                if (isKey(key)) setForeignKey(currentModel, relation, key);
-                continue;
-            }
-            const parentEntity = parent.__entity || this._resolveEntityWithFallback(relation.field, relation.table);
-            const key = parentEntity ? tools.dataValue(parent, tools.getPrimaryKeyObject(parentEntity)) : undefined;
-            if (!isKey(key)) {
-                throw new RelationshipError(
-                    `${currentModel.__entity.__name}.${relation.field} is a ${relation.table} without a key: it is not saved yet. Save it first or pass its key.`,
-                    relation.field,
-                    { foreignKey: relation.column }
-                );
-            }
-            setForeignKey(currentModel, relation, key, parent);
-            keys[relation.field] = key;
+            const key = takeParentKey(currentModel, relation, () => this._resolveEntityWithFallback(relation.field, relation.table));
+            if (relation.declared) values[relation.field] = undefined;          // its own column is what is written
+            if (isKey(key)) values[relation.declared ? relation.column : relation.field] = key;
         }
-        return keys;
+        return values;
     }
 
     _isTimestamp(column) {

@@ -10,6 +10,7 @@ import { keepSubquery, moveParameters } from './pendingSubqueries.js';
 import { operationOf, upsertSql, SET_OPS } from './setterOps.js';
 import FieldTransformer from '../Entity/fieldTransformer.js';
 import insertManager from '../insertManager.js';
+import { isObject, relationOfColumn } from '../parentLinks.js';
 
 // The context an untracked insert() hands the engine: it has no tracked
 // entities, so nothing pending on the real context can leak into the row.
@@ -792,7 +793,7 @@ class queryMethods{
         }
         // TPH: the row carries this set's discriminator (as add() does).
         if (def.__tph) carrier[def.__tph.column] = def.__tph.value;
-        for (const [k, v] of Object.entries({ __state: 'insert', __entity: def, __context: this.__context, __name: def.__name, __dirtyFields: [] })) {
+        for (const [k, v] of Object.entries({ __state: 'insert', __entity: def, __context: this.__context, __name: def.__name, __dirtyFields: Object.keys(carrier) })) {
             Object.defineProperty(carrier, k, { value: v, writable: true, enumerable: false, configurable: true });
         }
         return carrier;
@@ -1906,16 +1907,26 @@ class queryMethods{
         Object.defineProperty(newEntity, '__self', { value: newEntity, enumerable: false, writable: false, configurable: true });
 
         // Set up property setters for all entity fields
+        const entity = this.__entity;
         for (const fieldName in this.__entity) {
             if(!fieldName.startsWith("__")){
                 const field = this.__entity[fieldName];
-                // Skip navigational properties (relationships)
-                if(!field.isNavigational && field.type !== "hasMany" && field.type !== "hasOne" && field.type !== "hasManyThrough"){
+                // Skip navigational properties (relationships) and lifecycle hooks
+                if(!field.isNavigational && !field.lifecycle && field.type !== "hasMany" && field.type !== "hasOne" && field.type !== "hasManyThrough"){
                     (function(fname, fieldDef){
+                        // The belongsTo this column is the declared foreign key of.
+                        const relation = relationOfColumn(entity, fname);
+                        const declaredFor = relation && relation.declared ? relation.field : null;
                         Object.defineProperty(newEntity, fname, {
                             enumerable: true,
                             configurable: true,
                             set: function(value) {
+                                if (declaredFor) {
+                                    // A parent instead of its key is the navigation's; a key replaces the parent given before it.
+                                    if (isObject(value) && !ArrayBuffer.isView(value)) { this[declaredFor] = value; return; }
+                                    tools.deleteSlot(this, '_' + declaredFor);
+                                    this.__dirtyFields = this.__dirtyFields.filter(f => f !== declaredFor);
+                                }
                                 // Run validators before setting value
                                 runFieldValidators(fieldDef, value);
 
@@ -2265,9 +2276,10 @@ class queryMethods{
         // cleanly even before save. (This is a plain own-property write, not the
         // full accessor install, which the insert path can't take pre-save; full
         // change-tracking accessors are attached after INSERT.) Relationship
-        // navigation properties are left alone.
+        // navigation properties and lifecycle hooks are left alone.
         for (const f in this.__entity) {
             const def = this.__entity[f];
+            if (def && def.lifecycle === true) continue;
             const isRel = def && (def.type === 'hasOne' || def.type === 'hasMany'
                 || def.type === 'hasManyThrough' || def.relationshipType === 'belongsTo');
             if (!isRel && typeof entityValue[f] === 'function') {

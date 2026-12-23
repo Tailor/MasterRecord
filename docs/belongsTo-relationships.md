@@ -95,7 +95,7 @@ if (chunk.document_id === targetId) {
 }
 ```
 
-**Why?** When records are loaded from the database, the raw column data includes `document_id`. The `build` method (entityTrackerModel.js:21-59) creates getters/setters for all non-relationship fields from the database result.
+**Why?** When records are loaded from the database, the raw column data includes `document_id`. The `build` method (`Entity/entityTrackerModel.js`) creates getters/setters for all non-relationship fields from the database result.
 
 ### Pattern 3: UPDATE Operations
 
@@ -109,66 +109,18 @@ chunk.Document = newDocumentId;
 chunk.document_id = newDocumentId;
 ```
 
+Either also takes the parent itself, new or saved, as for a new row (since **v1.52.0**): `chunk.Document = newDocument`. A new parent is
+saved first. The property you assign last counts. It works on a queried row and on a row you added and saved.
+
 Both push the same canonical name (`Document`) to `__dirtyFields` and store the value where the engine UPDATE builders read it. Before v1.1.3, `chunk.document_id = newDocumentId` on a loaded entity crashed with `Cannot read properties of undefined (reading 'set')` because the tracker's setter dereferenced `__entity['document_id'].set` — and `__entity` only has the relationship property `Document`, not a separate `document_id` field. That forced users into the `context.db` raw-SQL escape hatch for UPDATE-by-FK.
 
 ## Code References
 
-The behavior is implemented in `/Entity/entityTrackerModel.js`:
-
-### Creating Non-Relationship Properties (lines 21-59)
-
-```javascript
-for (const [modelField, modelFieldValue] of modelFields) {
-    if(!$that._isRelationship(currentEntity[modelField])){
-        // Creates getter/setter for document_id (from database column)
-        modelClass["__proto__"]["_" + modelField] = modelFieldValue;
-        Object.defineProperty(modelClass, modelField, {
-            set: function(value) {
-                modelClass.__state = "modified";
-                modelClass.__dirtyFields.push(modelField);
-                this["__proto__"]["_" + modelField] = value;
-            },
-            get: function() {
-                return this["__proto__"]["_" + modelField];
-            }
-        });
-    }
-}
-```
-
-This loop processes fields from the database result (like `document_id`) and makes them accessible as properties.
-
-### Creating Relationship Properties (lines 89-149)
-
-```javascript
-if($that._isRelationship(currentEntity[entityField])){
-    // Creates getter/setter for Document (relationship property)
-    Object.defineProperty(modelClass, entityField, {
-        set: function(value) {
-            if(typeof value === "string" || typeof value === "number" ||
-               typeof value === "boolean" || typeof value === "bigint") {
-                modelClass.__state = "modified";
-                modelClass.__dirtyFields.push(entityField);
-                modelClass.__context.__track(modelClass);
-            }
-            this["__proto__"]["_" + entityField] = value;
-        },
-        get: function() {
-            // Complex getter logic for lazy loading, etc.
-            return this["__proto__"]["_" + entityField];
-        }
-    });
-
-    if(currentEntity[entityField].relationshipType === "belongsTo"){
-        // Initialize relationship value from database result
-        if(currentModel[entityField]){
-            modelClass[entityField] = currentModel[entityField];
-        }
-    }
-}
-```
-
-This creates the `Document` property for relationship access.
+- `parentLinks.js` knows what a row points at: its relations, the parent object or key it was given, and which field of a child links it to
+  the row that lists it.
+- `insertOrder.js` adds the new parents nobody added, and orders the inserts.
+- `Entity/entityTrackerModel.js` defines the properties: `_defineTrackedColumn()` for `document_id` (from the database column) and
+  `_defineNavigation()` for `Document`. A queried row and a row that was added and saved get the same ones.
 
 ## Real-World Example from bookbag-ce
 
