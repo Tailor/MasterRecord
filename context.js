@@ -23,6 +23,7 @@ import DatabaseFacade from './Migrations/DatabaseFacade.js';
 import SQLLiteEngine from './SQLLiteEngine.js';
 import MySQLEngine from './mySQLEngine.js';
 import insertManager from './insertManager.js';
+import { insertWaves, joinNewParents } from './insertOrder.js';
 import deleteManager from './deleteManager.js';
 import EntityTrackerModel from './Entity/entityTrackerModel.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
@@ -2846,8 +2847,9 @@ class context {
      *
      * @private
      * @param {Array<object>} tracked - Array of tracked entities
+     * @param {Function} [onJoined] - Called with each new parent that a beforeSave hook brought along
      */
-    async _processTrackedEntities(tracked) {
+    async _processTrackedEntities(tracked, onJoined) {
         // Group entities by state for batch operations (single pass)
         const toInsert = [];
         const toUpdate = [];
@@ -2879,7 +2881,7 @@ class context {
 
         // Batch insert operations
         if (toInsert.length > 0) {
-            await this._processBatchInserts(toInsert);
+            await this._processBatchInserts(toInsert, onJoined);
         }
 
         // Batch update operations
@@ -2972,19 +2974,66 @@ class context {
     }
 
     /**
-     * Process batch insert operations
+     * Process batch insert operations: parents before the rows that point at them.
+     *
+     * @private
+     * @param {Array<object>} toInsert - Entities to insert
+     * @param {Function} [onJoined] - Called with each new parent that a beforeSave hook brought along
+     */
+    async _processBatchInserts(toInsert, onJoined) {
+        // Execute beforeSave hooks. One may give its row a new parent, which has hooks too.
+        const entities = [...toInsert];
+        for (let i = 0; i < entities.length;) {
+            for (; i < entities.length; i++) {
+                if (typeof entities[i].beforeSave === 'function') {
+                    await entities[i].beforeSave.call(entities[i]);
+                }
+            }
+            for (const parent of await joinNewParents(this, entities)) {
+                entities.push(parent);
+                if (onJoined) onJoined(parent);
+            }
+        }
+
+        for (const wave of insertWaves(this, entities)) {
+            await this._insertWave(wave);
+        }
+
+        // Execute afterSave hooks
+        for (const entity of entities) {
+            if (typeof entity.afterSave === 'function') {
+                await entity.afterSave.call(entity);
+            }
+        }
+
+        // Install change-tracking accessors on each inserted entity so later
+        // edits are tracked: a plain `new Model()` passed to add() has ordinary
+        // own-property fields, NOT the accessors a queried entity has, so without
+        // this a later `row.name = 'x'` would be a silent write. Lifecycle state
+        // (insert -> clean, then detached) is transitioned centrally in
+        // _reconcileFlushed after the transaction commits — not here.
+        const tracker = new EntityTrackerModel();
+        for (const entity of entities) {
+            try {
+                tracker.attachTrackingTo(entity);
+            } catch (attachErr) {
+                console.error(`[Context] Could not attach change-tracking to inserted ${entity.__name || 'entity'}: ${attachErr.message}`);
+            }
+            // The INSERT may have just assigned the key (auto-increment, read
+            // back). Index the entity under it while it is still tracked.
+            if (entity.__ID != null && this.__trackedEntitiesMap.get(entity.__ID) === entity) {
+                this.__indexIdentity(entity);
+            }
+        }
+    }
+
+    /**
+     * Insert rows that do not wait for each other's keys.
      *
      * @private
      * @param {Array<object>} entities - Entities to insert
      */
-    async _processBatchInserts(entities) {
-        // Execute beforeSave hooks
-        for (const entity of entities) {
-            if (typeof entity.beforeSave === 'function') {
-                await entity.beforeSave.call(entity);
-            }
-        }
-
+    async _insertWave(entities) {
         if (entities.length === 1) {
             // Single insert - use existing insertManager (already sets ID)
             const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities);
@@ -2992,7 +3041,7 @@ class context {
         } else {
             // Batch insert. Two write paths used to disagree: the single-insert
             // path runs each entity through insertManager (which applies .set()
-            // setters, default values, auto timestamps, belongsTo FK resolution
+            // setters, default values, auto timestamps, the parents' keys
             // and validation), while the batch path handed RAW model values
             // straight to the engine. So a label that a .set() maps to an int
             // (e.g. "operator" -> 2) reached an INTEGER column as a string, the
@@ -3054,33 +3103,6 @@ class context {
                         }
                     }
                 );
-            }
-        }
-
-        // Execute afterSave hooks
-        for (const entity of entities) {
-            if (typeof entity.afterSave === 'function') {
-                await entity.afterSave.call(entity);
-            }
-        }
-
-        // Install change-tracking accessors on each inserted entity so later
-        // edits are tracked: a plain `new Model()` passed to add() has ordinary
-        // own-property fields, NOT the accessors a queried entity has, so without
-        // this a later `row.name = 'x'` would be a silent write. Lifecycle state
-        // (insert -> clean, then detached) is transitioned centrally in
-        // _reconcileFlushed after the transaction commits — not here.
-        const tracker = new EntityTrackerModel();
-        for (const entity of entities) {
-            try {
-                tracker.attachTrackingTo(entity);
-            } catch (attachErr) {
-                console.error(`[Context] Could not attach change-tracking to inserted ${entity.__name || 'entity'}: ${attachErr.message}`);
-            }
-            // The INSERT may have just assigned the key (auto-increment, read
-            // back). Index the entity under it while it is still tracked.
-            if (entity.__ID != null && this.__trackedEntitiesMap.get(entity.__ID) === entity) {
-                this.__indexIdentity(entity);
             }
         }
     }
@@ -3720,6 +3742,10 @@ class context {
             return true;
         }
 
+        // A new row may point at a new parent nobody added (`child.Parent = new
+        // Parent()`): it is saved too, as if it had been added.
+        if ((await joinNewParents(this, changeSet)).length > 0) changeSet = collectChangeSet();
+
         // EF SavingChanges: handlers run BEFORE the flush and may mutate entities
         // (audit columns), mark more entities dirty, or convert a delete into a
         // soft-delete update. Re-collect the change set afterwards so those
@@ -3728,6 +3754,7 @@ class context {
             await this._emitAsync('savingChanges', { context: this, entries: this._entriesOf(changeSet) });
             changeSet = collectChangeSet();
             if (changeSet.length === 0) return true;
+            if ((await joinNewParents(this, changeSet)).length > 0) changeSet = collectChangeSet();
         }
 
         // Snapshot the committed unit of work: for each entity in the change set,
@@ -3737,14 +3764,15 @@ class context {
         // (_reconcileFlushed), by ONE uniform rule, rather than being scattered
         // across the per-state batch processors — which is how a delete (never
         // reset to 'track') used to be stranded forever.
-        const captured = changeSet.map(e => ({
-            entity: e,
-            generation: e.__version || 0,
-            wasDelete: e.__state === 'delete',
-        }));
-
+        const captured = [];
         const affectedTables = new Set();
-        for (const e of changeSet) { if (e.__name) affectedTables.add(e.__name); }
+        const capture = (e) => {
+            captured.push({ entity: e, generation: e.__version || 0, wasDelete: e.__state === 'delete' });
+            if (e.__name) affectedTables.add(e.__name);
+        };
+        changeSet.forEach(capture);
+        // A parent that a beforeSave hook brought along joins the unit of work.
+        const onJoined = (e) => { changeSet.push(e); capture(e); };
 
         try {
             // Atomicity: wrap the change set in a single transaction so a partial
@@ -3758,7 +3786,7 @@ class context {
                     const sp = this._nextSavepoint('mr_save');
                     await this._SQLEngine.savepoint(sp);
                     try {
-                        await this._processTrackedEntities(changeSet);
+                        await this._processTrackedEntities(changeSet, onJoined);
                         this.__clearErrorHandler();
                         await this._SQLEngine.releaseSavepoint(sp);
                     } catch (error) {
@@ -3767,7 +3795,7 @@ class context {
                     }
                 } else {
                     await this._inOwnTransaction(async () => {
-                        await this._processTrackedEntities(changeSet);
+                        await this._processTrackedEntities(changeSet, onJoined);
                         this.__clearErrorHandler();
                     });
                 }
