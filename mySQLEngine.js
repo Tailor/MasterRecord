@@ -717,7 +717,8 @@ class MySQLEngine {
     getEntity(name, maps) {
         for (const item in maps) {
             const map = maps[item];
-            if (tools.capitalizeFirstLetter(name) === map.name) {
+            // A table may start with a small letter: a tablePrefix, or dbset(Row, 'rows').
+            if (tools.capitalizeFirstLetter(name) === tools.capitalizeFirstLetter(map.name)) {
                 return map.entity;
             }
         }

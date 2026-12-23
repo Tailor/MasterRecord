@@ -10,6 +10,7 @@ import { keepSubquery, moveParameters } from './pendingSubqueries.js';
 import { operationOf, upsertSql, SET_OPS } from './setterOps.js';
 import FieldTransformer from '../Entity/fieldTransformer.js';
 import { isDateColumn, postgresDateText } from '../Entity/dates.js';
+import { toObject } from '../Entity/plainObject.js';
 import insertManager from '../insertManager.js';
 import { isObject, relationOfColumn } from '../parentLinks.js';
 
@@ -2072,75 +2073,7 @@ class queryMethods{
         };
 
         // Convert entity to plain JavaScript object
-        newEntity.toObject = function(options = {}) {
-            const includeRelationships = options.includeRelationships !== false;
-            const depth = options.depth || 1;
-            const visited = options._visited || new WeakSet();
-
-            // Prevent circular reference infinite loops
-            if (visited.has(this)) {
-                return { __circular: true, __entityName: this.__name, id: this[this.__primaryKey] };
-            }
-            visited.add(this);
-
-            const plain = {};
-
-            // Iterate through entity definition
-            for (const fieldName in this.__entity) {
-                if (fieldName.startsWith('__')) continue;
-
-                const fieldDef = this.__entity[fieldName];
-                const isRelationship = fieldDef?.type === 'hasMany' ||
-                                       fieldDef?.type === 'hasOne' ||
-                                       fieldDef?.relationshipType === 'belongsTo';
-
-                // Skip relationships in this pass
-                if (!isRelationship) {
-                    try {
-                        plain[fieldName] = this[fieldName];
-                    } catch (_e) {
-                        // Skip fields that throw errors when accessed
-                    }
-                }
-            }
-
-            // Handle relationships recursively with depth limit and cycle detection
-            if (includeRelationships && depth > 0) {
-                for (const fieldName in this.__entity) {
-                    const fieldDef = this.__entity[fieldName];
-                    const isRelationship = fieldDef?.type === 'hasMany' ||
-                                           fieldDef?.type === 'hasOne' ||
-                                           fieldDef?.relationshipType === 'belongsTo';
-
-                    if (isRelationship) {
-                        try {
-                            const value = this[fieldName];
-
-                            if (Array.isArray(value)) {
-                                plain[fieldName] = value.map(item => {
-                                    if (item?.toObject && typeof item.toObject === 'function') {
-                                        return item.toObject({
-                                            depth: depth - 1,
-                                            _visited: visited
-                                        });
-                                    }
-                                    return item;
-                                });
-                            } else if (value?.toObject && typeof value.toObject === 'function') {
-                                plain[fieldName] = value.toObject({
-                                    depth: depth - 1,
-                                    _visited: visited
-                                });
-                            }
-                        } catch (_e) {
-                            // Skip relationships that throw errors when accessed
-                        }
-                    }
-                }
-            }
-
-            return plain;
-        };
+        newEntity.toObject = toObject;
 
         // JSON.stringify compatibility
         newEntity.toJSON = function() {

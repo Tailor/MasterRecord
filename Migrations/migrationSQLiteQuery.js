@@ -1,4 +1,4 @@
-import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause, seedText } from "./ddlClauses.js";
+import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause, hasOwnColumn, seedText } from "./ddlClauses.js";
 
 // verison 0.0.7
 class migrationSQLiteQuery {
@@ -14,6 +14,7 @@ class migrationSQLiteQuery {
                 if(col.type === 'hasOne' || col.type === 'hasMany' || col.type === 'hasManyThrough'){
                     continue;
                 }
+                if(hasOwnColumn(table, key)) continue;
                 // Map belongsTo to its foreignKey name
                 const name = (col.relationshipType === 'belongsTo' && col.foreignKey) ? col.foreignKey : col.name;
                 columnList.push(name);
@@ -196,6 +197,7 @@ class migrationSQLiteQuery {
                 if(col.type === 'hasOne' || col.type === 'hasMany' || col.type === 'hasManyThrough'){
                     continue;
                 }
+                if(hasOwnColumn(table, key)) continue;
 
                 // Whitelist: Only process objects that look like column definitions
                 // Valid columns must have 'name' and 'type' properties

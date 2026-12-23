@@ -59,6 +59,17 @@ export function assertDdlOptions(col) {
 }
 
 /**
+ * Is this belongsTo field's foreign key declared as a column of the class too
+ * (`user_id(db){ db.integer(); }` next to `User(db){ db.belongsTo('User'); }`)?
+ * Then that column is the one to make, once, as it is declared.
+ */
+export function hasOwnColumn(table, key) {
+    const col = table[key];
+    return Boolean(col) && col.relationshipType === 'belongsTo' && Boolean(col.foreignKey) && col.foreignKey !== key
+        && Boolean(table[col.foreignKey]) && typeof table[col.foreignKey] === 'object';
+}
+
+/**
  * Primary-key DB column names of an entity definition. More than one means a
  * composite key (EF HasKey(a, b)): the builders then emit a table-level
  * `PRIMARY KEY (a, b)` and no inline PRIMARY KEY / auto-increment.

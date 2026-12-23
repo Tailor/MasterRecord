@@ -8,6 +8,7 @@ import sqlquery from './migrationMySQLQuery.js';
 import postgresQuery from './migrationPostgresQuery.js';
 import { _poolKey } from '../context.js';
 import { normalizeDropNotNullSpec, sqliteDropNotNull, mysqlDropNotNull, postgresDropNotNull } from './dropNotNull.js';
+import { hasOwnColumn } from './ddlClauses.js';
 import { normalizeGuardSpec, createGuardStatements, dropGuardStatements, normalizeIndexPredicate, predicateSql } from './guards.js';
 
 const { Pool } = pg;
@@ -540,7 +541,7 @@ class schema{
                 // Skip if missing name/type (not a valid column definition)
                 if(!col.name || !col.type) continue;
                 // Skip relationships
-                if(col.type === 'hasOne' || col.type === 'hasMany' || col.type === 'hasManyThrough') continue;
+                if(col.type === 'hasOne' || col.type === 'hasMany' || col.type === 'hasManyThrough' || hasOwnColumn(table, key)) continue;
                 const colName = (col.relationshipType === 'belongsTo' && col.foreignKey) ? col.foreignKey : col.name;
                 if(!existingNames.has(colName)){
                     // add column — carry the WHOLE definition, not just the
@@ -587,7 +588,7 @@ class schema{
             if(typeof table[key] === 'object' && !Array.isArray(table[key])){
                 const col = table[key];
                 if(!col.name || !col.type) continue;
-                if(col.type === 'hasOne' || col.type === 'hasMany' || col.type === 'hasManyThrough') continue;
+                if(col.type === 'hasOne' || col.type === 'hasMany' || col.type === 'hasManyThrough' || hasOwnColumn(table, key)) continue;
                 const colName = (col.relationshipType === 'belongsTo' && col.foreignKey) ? col.foreignKey : col.name;
                 desiredCols.push({ name: colName, col });
             }

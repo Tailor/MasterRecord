@@ -2911,6 +2911,7 @@ class context {
         }
 
         // Batch update operations
+        for (const row of unit.linked) if (!toUpdate.includes(row)) toUpdate.push(row);
         if (toUpdate.length > 0) {
             await this._processBatchUpdates(toUpdate, unit);
         }
@@ -3120,7 +3121,7 @@ class context {
         entities.forEach(unit.sending);
         if (entities.length === 1) {
             // Single insert - use existing insertManager (already sets ID)
-            const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities);
+            const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link);
             await insert.init(entities[0]);
         } else {
             // Batch insert. Two write paths used to disagree: the single-insert
@@ -3150,7 +3151,7 @@ class context {
 
             // Children-bearing entities: full single path (row + children).
             for (const entity of relationalEntities) {
-                const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities);
+                const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link);
                 await insert.init(entity);
             }
 
@@ -3158,7 +3159,7 @@ class context {
             if (flatEntities.length > 0) {
                 await this._bulkWithFallback('Bulk insert',
                     async () => {
-                        const manager = new insertManager(this._SQLEngine, this._isModelValid, this.__entities);
+                        const manager = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link);
                         const preparedModels = [];
                         for (const entity of flatEntities) {
                             preparedModels.push(await manager.prepareInsertModel(entity));
@@ -3182,7 +3183,7 @@ class context {
                     async () => {
                         // Fallback to individual inserts
                         for (const entity of flatEntities) {
-                            const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities);
+                            const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link);
                             await insert.init(entity);
                         }
                     }
@@ -3925,6 +3926,12 @@ class context {
             joined: (e) => { join(e); changeSet.push(e); unit.capture(e); },
             /** The row is about to be written: what its hooks changed is part of this save. */
             sending: (e) => { const row = unit.rows.get(e); if (row) row.generation = e.__version || 0; },
+            /** Saved rows that a new row carries (`parent.Kids = [savedChild]`): they are updated in this save. */
+            linked: [],
+            link: (e) => {
+                unit.linked.push(e);
+                if (!unit.rows.has(e)) { changeSet.push(e); unit.capture(e); }
+            },
         };
         changeSet.forEach(unit.capture);
 

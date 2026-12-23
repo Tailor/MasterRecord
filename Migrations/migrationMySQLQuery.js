@@ -1,4 +1,4 @@
-import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause, seedText } from "./ddlClauses.js";
+import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause, hasOwnColumn, seedText } from "./ddlClauses.js";
 
 // verison 0.0.4
 /** The length of a db.string(n) column: a whole number from 1 to 65535, else 255. */
@@ -20,6 +20,7 @@ class migrationMySQLQuery {
                 if(col.type === 'hasOne' || col.type === 'hasMany' || col.type === 'hasManyThrough'){
                     continue;
                 }
+                if(hasOwnColumn(table, key)) continue;
                 // Map belongsTo to its foreignKey name
                 const name = (col.relationshipType === 'belongsTo' && col.foreignKey) ? col.foreignKey : col.name;
                 columnList.push(`\`${name}\``);
@@ -223,7 +224,7 @@ class migrationMySQLQuery {
             if(typeof table[key] === "object"){
                 const col = table[key];
 
-                if(col.type !== "hasOne" && col.type  !== "hasMany" && col.type  !== "hasManyThrough"){
+                if(col.type !== "hasOne" && col.type  !== "hasMany" && col.type  !== "hasManyThrough" && !hasOwnColumn(table, key)){
                     // Whitelist: Only process objects that look like column definitions
                     // Valid columns must have 'name' and 'type' properties
                     if(!col.name || !col.type){

@@ -1,4 +1,4 @@
-import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause, seedText } from "./ddlClauses.js";
+import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause, hasOwnColumn, seedText } from "./ddlClauses.js";
 // Version 1.0.0 - PostgreSQL migration query builder
 /** The length of a db.string(n) column: a whole number from 1 to 65535, else 255. */
 function stringLength(size){
@@ -19,6 +19,7 @@ class migrationPostgresQuery {
                 if(col.type === 'hasOne' || col.type === 'hasMany' || col.type === 'hasManyThrough'){
                     continue;
                 }
+                if(hasOwnColumn(table, key)) continue;
                 // Map belongsTo to its foreignKey name
                 const name = (col.relationshipType === 'belongsTo' && col.foreignKey) ? col.foreignKey : col.name;
                 columnList.push(`"${name}"`);
@@ -162,8 +163,11 @@ class migrationPostgresQuery {
             // Build ALTER statements - PostgreSQL requires separate statements for different changes
             const statements = [];
 
-            // Change type
-            statements.push(`ALTER TABLE "${tableName}" ALTER COLUMN "${colName}" TYPE ${type}`);
+            // Change type. PostgreSQL turns no text into another type unless told
+            // how. A text keeps the plain form: a cast would cut a value that is
+            // too long for VARCHAR(n), where the plain form is an error.
+            const using = /^(VARCHAR|TEXT|BYTEA)/.test(type) ? '' : ` USING "${colName}"::${type}`;
+            statements.push(`ALTER TABLE "${tableName}" ALTER COLUMN "${colName}" TYPE ${type}${using}`);
 
             // Change nullability
             if(col.nullable === false){
@@ -242,7 +246,7 @@ class migrationPostgresQuery {
             if(typeof table[key] === "object"){
                 const col = table[key];
 
-                if(col.type !== "hasOne" && col.type !== "hasMany" && col.type !== "hasManyThrough"){
+                if(col.type !== "hasOne" && col.type !== "hasMany" && col.type !== "hasManyThrough" && !hasOwnColumn(table, key)){
                     // Whitelist: Only process objects that look like column definitions
                     // Valid columns must have 'name' and 'type' properties
                     if(!col.name || !col.type){
