@@ -688,6 +688,9 @@ if (minAge) {
     query = query.where(u => u.age >= $$, minAge);
 }
 
+// A query can be asked more than once, and keeps its conditions (1.56.0)
+const total = await query.count();
+
 // Add sorting and pagination (requires await)
 const users = await query
     .orderBy(u => u.created_at)
@@ -695,6 +698,8 @@ const users = await query
     .take(limit)
     .toList();
 ```
+
+Every clause gives a new query. Ask one before you start the next from the same variable: see [Using a query more than once](./docs/METHODS_REFERENCE.md#using-a-query-more-than-once).
 
 ### Ordering
 
@@ -880,6 +885,9 @@ for (const d of docs) console.log(d.__rank, d.title);
 A table that already held rows when the index was made: `await this.rebuildFullTextIndex({ tableName: 'MemoryDoc',
 columns: ['title', 'body'] })` indexes them (SQLite FTS5 `rebuild`; PostgreSQL recomputes the tsvector; MySQL no-op,
 1.43.0).
+
+`in` may name some of the columns of the index: `in: ['title']` finds nothing by the words of the body (1.56.0). MySQL needs
+[an index for each choice of columns](./docs/FULL_TEXT_SEARCH.md#searching-some-of-the-columns).
 
 A search box: `.search({ in: ['title', 'body'], query: typed, prefix: true })` finds words by how they begin, the same on
 every engine (1.52.0; on PostgreSQL make the index with `config: 'simple'`).
@@ -3144,16 +3152,13 @@ demo();
 
 ```javascript
 async function getUsers(db, page = 0, pageSize = 10) {
-    const users = await db.User
-        .where(u => u.status == $$, 'active')
+    const active = db.User.where(u => u.status == $$, 'active');
+    const total = await active.count();
+    const users = await active
         .orderBy(u => u.created_at)
         .skip(page * pageSize)
         .take(pageSize)
         .toList();
-
-    const total = await db.User
-        .where(u => u.status == $$, 'active')
-        .count();
 
     return {
         users,

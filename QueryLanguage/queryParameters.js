@@ -87,11 +87,14 @@ class QueryParameters {
     }
 
     /**
-     * Reset parameters (called after query execution)
+     * The same values in a list of their own: what is added to one query must not reach another
+     * @returns {QueryParameters}
      */
-    reset() {
-        this.params = [];
-        this.paramIndex = 0;
+    copy() {
+        const copy = new QueryParameters();
+        copy.params = [...this.params];
+        copy.paramIndex = this.paramIndex;
+        return copy;
     }
 
     /**

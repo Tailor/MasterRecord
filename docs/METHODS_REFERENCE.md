@@ -51,16 +51,35 @@ await context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 | `.remove(entity)` | Track entity for DELETE | `context.User.remove(user);` |
 | `.where(lambda, ...args)` | Filter query. A second `where()` adds its condition with AND | `context.User.where(u => u.id == $$, 1)` |
 | `.and(lambda, ...args)` | Add AND condition | `.where(...).and(u => u.active == $$, true)` |
-| `.orderBy(lambda)` | Sort ascending. It takes a lambda or the name of one column, `'name'` (1.55.0) | `.orderBy(u => u.name)` |
+| `.orderBy(lambda)` | Sort ascending. It takes a lambda or the name of one column, `'name'` (1.55.0). A second `orderBy()` replaces the first (1.56.0); use `.thenBy()` to add a column | `.orderBy(u => u.name)` |
 | `.orderByDescending(lambda)` | Sort descending | `.orderByDescending(u => u.created_at)` |
 | `.take(n)` | Limit results; `take(0)` reads none (1.47.0) | `.take(10)` |
 | `.skip(n)` | Offset results | `.skip(20)` |
-| `.search({ in, query, prefix, config })` | Full-text search (see [FULL_TEXT_SEARCH.md](FULL_TEXT_SEARCH.md)). `prefix: true` finds words by how they begin; `config` is the PostgreSQL text search configuration (1.52.0) | `context.MemoryDoc.search({ in: ['title','body'], query: 'auth login' })` |
+| `.search({ in, query, prefix, config })` | Full-text search in the columns `in` names, all of the index or some (1.56.0; see [FULL_TEXT_SEARCH.md](FULL_TEXT_SEARCH.md#searching-some-of-the-columns)). `prefix: true` finds words by how they begin; `config` is the PostgreSQL text search configuration (1.52.0) | `context.MemoryDoc.search({ in: ['title','body'], query: 'auth login' })` |
 | `.toList()` | Execute and return **all** matching rows as an array (no implicit limit — use `.take(n)`/`.skip(n)` to page) | `.where(...).toList()` |
 | `.single()` | Execute and return one, or `null` | `.where(...).single()` |
 | `.first()` / `.last()` | First or last row in the query's own order, or by primary key without one; `null` when nothing matches (1.48.0) | `.where(...).first()` |
 | `.include(lambda)` | Load a relation together with the rows: `belongsTo`, `hasOne`, `hasMany`, `hasManyThrough`, `manyToMany`. One more query for each relation, not for each row (1.54.1) | `.include(u => u.Posts)` |
 | `.raw(sql)` | Read this entity's rows with SQL of your own, sent as it is. With a query filter that has a value, call `ignoreQueryFilters()` first | `.raw("SELECT * FROM User")` |
+
+### Using a query more than once
+
+Asking a query does not change it (1.56.0). It keeps its conditions, so it can be asked again, and every clause gives a new query:
+
+```javascript
+const open = context.Card.where(c => c.done == $$, 0);
+
+const total = await open.count();
+const page = await open.orderBy(c => c.id).take(20).toList();
+await open.executeUpdate({ done: 1 });      // every open card, not only the page
+```
+
+This holds for every way a query ends: `count`, `exists`, `any`, `first`, `last`, `single`, `find`, `toList`, `toObjectList`, `pluck`, the aggregates,
+`executeUpdate` and `executeDelete`, for joins, and for a query used as a subquery. Each time, the database is asked again.
+
+- A clause counts even when its result is thrown away: after `const q = context.Card.where(…); q.and(…);`, `q` has both conditions.
+- Ask a query before you start the next one from the same variable. `const a = open.and(…); const b = open.and(…);` and then asking both throws "another query was started from the same variable before this one was asked": the two cannot be told from thrown-away clauses. Start each from the context, `context.Card.where(…)`, for example in a function.
+- `executeUpdate()` and `executeDelete()` refuse a query with `take()`, `skip()`, `include()` or `groupBy()`: they would reach further than the query says.
 
 ### Query & context methods with their Entity Framework counterparts
 
@@ -116,7 +135,7 @@ The version in brackets is the one a method came in, from 1.33 on.
 | `listIndexes()` → `keys`, `partial`, `predicate`, `valid`, `ready`, `origin`; `getColumns()` → `primaryKey`, `default`, `rawDefault`, `maxLength` | `DatabaseModel` | Index key order/collation/prefix, partial predicate (read-only text), PostgreSQL validity, UNIQUE-constraint origin; SQLite lists an inline UNIQUE (1.43.0) |
 | `createIndex({ …, where: { column, isNull: false } })` / `createCompositeIndex({ …, where })` | `HasFilter` | Partial index from a condition (guard language without `exists`), compiled on SQLite/PostgreSQL; MySQL throws. A composite index's columns may be `{ column, order, collation }` (1.43.0) |
 | `createGuard({ on: ['delete'], … })` | — | Refuse deletes by a condition over the old row (1.43.0) |
-| `schema.rebuildFullTextIndex({ tableName, columns })` | — | Index the rows a table already held: FTS5 `rebuild`, tsvector recompute on PostgreSQL, no-op on MySQL (1.43.0) |
+| `schema.rebuildFullTextIndex({ tableName, columns })` | — | Index the rows a table already held: FTS5 `rebuild`, tsvector recompute on PostgreSQL, no-op on MySQL (1.43.0). Brings a PostgreSQL index made before 1.56.0 up to date |
 | `db.string(n)` | `HasMaxLength(n)` | VARCHAR(n) on PostgreSQL/MySQL; TEXT on SQLite (1.43.0) |
 | `.toObjectList([options])` | projection | Plain-object results (not tracked): the model's declared columns, as `entity.toObject()` gives them; mapped straight from the driver rows, no entity built (1.41.0) |
 | `.asNoTracking().select('r => [r.id, r.name]').toList()` | `AsNoTracking().Select(...)` | A projection under no tracking returns plain rows (the selected columns, same values and coercion as before), no entity built: 20,000 ids in ~1 ms instead of ~50 ms (1.41.0) |

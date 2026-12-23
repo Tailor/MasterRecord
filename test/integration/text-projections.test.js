@@ -216,6 +216,6 @@ for (const eng of ENGINES) {
         const d = open(eng);
         const once = boards(d, 'A');
         assert.equal(await d.PickCard.where('p => p.board_id.any($$)', once).count(), 3);
-        assert.throws(() => d.PickCard.where('p => p.board_id.any($$)', once), /already used/);
+        assert.equal(await d.PickCard.where('p => p.board_id.any($$)', once).count(), 3, 'the same subquery again');
     });
 }

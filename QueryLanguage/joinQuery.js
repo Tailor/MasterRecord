@@ -16,7 +16,10 @@
 // Results are plain objects keyed by column name (or the name you give in
 // pick({ name: 'x => x.col' })); integer, float, decimal and bigint columns
 // come back as numbers and booleans as true/false on every engine.
+//
+// A join can be asked any number of times, like every query (see queryChain.js).
 
+import QueryChain from './queryChain.js';
 import { writeSubqueries } from './pendingSubqueries.js';
 import { readColumn, readPicks, checkPart, pickSql, pickValue } from './pickColumns.js';
 import { filterSql, ownParams } from './filterSql.js';
@@ -45,8 +48,35 @@ function freshQuery(q){
     return new Q(q.__entity, q.__context);
 }
 
-export default class JoinQuery {
+/** What join() was given, a query as it is now. */
+function taken(other){
+    return isQuery(other) ? other.__run() : other;
+}
+
+export default class JoinQuery extends QueryChain {
+    /** `query.join(other, ...)`. Both are taken as they are now: the join has copies of its own. */
+    static from(query, kind, other, leftKey, rightKey){
+        // One may be made from the other: cards.join(cards.where(...), ...) and cards.where(...).join(cards, ...).
+        query.__used();
+        if(isQuery(other)) other.__used();
+        const joined = taken(other);
+        const join = new JoinQuery(query.__run());
+        join.__add(kind, joined, leftKey, rightKey);
+        return join;
+    }
+
+    /** @param {object} main the query of the main table, or the JoinQuery to copy */
     constructor(main){
+        super();
+        if(main instanceof JoinQuery){
+            this.__context = main.__context;
+            this.__parts = main.__parts.map(part => ({ ...part }));
+            this.__picks = main.__picks;
+            this.__order = [...main.__order];
+            this.__take = main.__take;
+            this.__skip = main.__skip;
+            return;
+        }
         const s = main.__queryObject.script;
         if(main.__picks || s.orderBy || s.orderByDesc || s.take || s.skip || s.select || s.distinct){
             throw new Error('masterrecord: in a join, orderBy(), take(), skip(), pick(), select() and distinct() go after join(); before it they would be ignored.');
@@ -62,6 +92,13 @@ export default class JoinQuery {
         this.__order = [];
         this.__take = null;
         this.__skip = null;
+    }
+
+    __copy(){ return new JoinQuery(this); }
+
+    /** Whether `other`, made from this join, has the same rows: the same tables with the same conditions. */
+    __sameRows(other){
+        return this.__parts.length === other.__parts.length && this.__parts.every((part, i) => part.post === other.__parts[i].post);
     }
 
     __aliasOfQuery(q){
@@ -95,9 +132,6 @@ export default class JoinQuery {
         if(!isQuery(other)){
             throw new Error(`masterrecord: ${method}() takes a dbset or query, e.g. .${method}(ctx.Board, 'c => c.board_id', 'b => b.id').`);
         }
-        if(other === this.__parts[0].query || this.__parts.some(p => p.query === other)){
-            throw new Error(`masterrecord: ${method}() — join a fresh query each time (ctx.X or ctx.X.where(...)); this one is already in the join.`);
-        }
         const leftAlias = aliasOf(leftKey, method);
         const rightAlias = aliasOf(rightKey, method);
         // The main table takes its name from the first join when it has no where() yet.
@@ -119,21 +153,30 @@ export default class JoinQuery {
             throw new Error(`masterrecord: ${method}() — the second key must name the new table ('${rightAlias} => …') and the first an earlier one.`);
         }
         part.on = { left, right };
-        return this;
     }
 
     /** INNER JOIN: rows that have a match on both sides. */
-    join(other, leftKey, rightKey){ return this.__add('JOIN', other, leftKey, rightKey); }
+    join(other, leftKey, rightKey){
+        const joined = taken(other);
+        return this.__with(j => j.__add('JOIN', joined, leftKey, rightKey));
+    }
 
     /** LEFT JOIN: every row of the earlier tables; the joined table's columns are null without a match. */
-    leftJoin(other, leftKey, rightKey){ return this.__add('LEFT JOIN', other, leftKey, rightKey); }
+    leftJoin(other, leftKey, rightKey){
+        const joined = taken(other);
+        return this.__with(j => j.__add('LEFT JOIN', joined, leftKey, rightKey));
+    }
 
     /** Filter the joined rows (WHERE), e.g. .where('r => r.id == null') for rows with no match. */
     where(lambda, ...args){
-        const part = this.__partOf(aliasOf(lambda, 'where'), 'where');
-        const post = part.post || (part.post = freshQuery(part.query));
-        const started = !!post.__queryObject.script.where;
-        return (started ? post.and(lambda, ...args) : post.where(lambda, ...args)), this;
+        const alias = aliasOf(lambda, 'where');
+        const values = args.map(taken);
+        return this.__with(j => {
+            const part = j.__partOf(alias, 'where');
+            const post = part.post ? part.post.__copy() : freshQuery(part.query);
+            post.__addCondition('and', lambda, values);
+            part.post = post;
+        });
     }
 
     and(lambda, ...args){ return this.where(lambda, ...args); }
@@ -145,22 +188,22 @@ export default class JoinQuery {
      * every column of the main table.
      */
     pick(...specs){
-        const picks = readPicks(specs).map(p => {
-            const column = this.__resolve(p, 'pick');
-            checkPart(p.part, column.part.query.__entity[p.field], p.field);
-            return { name: p.name, ...column, text: p.part };
+        return this.__with(j => {
+            j.__picks = readPicks(specs).map(p => {
+                const column = j.__resolve(p, 'pick');
+                checkPart(p.part, column.part.query.__entity[p.field], p.field);
+                return { name: p.name, ...column, text: p.part };
+            });
         });
-        this.__picks = picks;
-        return this;
     }
 
-    orderBy(lambda){ this.__order = [{ ...this.__columnOf(lambda, 'orderBy'), desc: false }]; return this; }
-    orderByDescending(lambda){ this.__order = [{ ...this.__columnOf(lambda, 'orderByDescending'), desc: true }]; return this; }
-    thenBy(lambda){ this.__order.push({ ...this.__columnOf(lambda, 'thenBy'), desc: false }); return this; }
-    thenByDescending(lambda){ this.__order.push({ ...this.__columnOf(lambda, 'thenByDescending'), desc: true }); return this; }
+    orderBy(lambda){ return this.__with(j => { j.__order = [{ ...j.__columnOf(lambda, 'orderBy'), desc: false }]; }); }
+    orderByDescending(lambda){ return this.__with(j => { j.__order = [{ ...j.__columnOf(lambda, 'orderByDescending'), desc: true }]; }); }
+    thenBy(lambda){ return this.__with(j => { j.__order.push({ ...j.__columnOf(lambda, 'thenBy'), desc: false }); }); }
+    thenByDescending(lambda){ return this.__with(j => { j.__order.push({ ...j.__columnOf(lambda, 'thenByDescending'), desc: true }); }); }
 
-    take(n){ this.__take = this.__rowCount(n, 'take'); return this; }
-    skip(n){ this.__skip = this.__rowCount(n, 'skip'); return this; }
+    take(n){ return this.__with(j => { j.__take = j.__rowCount(n, 'take'); }); }
+    skip(n){ return this.__with(j => { j.__skip = j.__rowCount(n, 'skip'); }); }
 
     __rowCount(value, label){
         const n = typeof value === 'number' ? value : Number(value);
@@ -222,14 +265,16 @@ export default class JoinQuery {
         return out;
     }
 
+    /** The SQL of the join. The query filters and subqueries it adds go to copies of the queries in it. */
     __build(select){
         for(const part of this.__parts){
-            if(!part.alias) throw new Error('masterrecord: a join needs at least one join() or leftJoin().');
+            part.query = part.query.__copy();
+            part.post = part.post && part.post.__copy();
             // The table has the join's name in its own conditions, also when those are only a
             // search() or a query filter: a filter's own letter can be the name of another table.
             const own = part.query.__queryObject;
             if(own.script.entityMap.length === 0) own.skipClause(part.query.__entity.__name, part.alias);
-            part.query.__applyQueryFilters();
+            part.query.__addQueryFilters();
         }
         const params = [];
         const pieces = [];
@@ -268,44 +313,37 @@ export default class JoinQuery {
         return sql;
     }
 
-    __reset(){
-        for(const part of this.__parts){
-            part.query.__reset();
-            if(part.post) part.post.__reset();
-        }
-    }
-
-    async __rows(sql, params){
-        await this.__context._ensureReady();
+    __rows(sql, params){
         const engine = this.__context._SQLEngine;
         return this.__context._execWithRetry(() => engine.selectRows(sql, params));
     }
 
     /** The rows, as plain objects. */
     async toList(){
-        try {
-            await this.__context._ensureReady();   // the conditions are written by the engine
-            const picks = this.__picks || this.__columnsOf(this.__parts[0]);
-            const select = picks.map(p => `${pickSql(`${p.alias}.${this.__q(p.column)}`, p.text, this.__dbType())} AS ${this.__q(p.name)}`).join(', ');
-            const { sql, params } = this.__build(select);
-            const rows = await this.__rows(this.__finish(sql), params);
-            return rows.map(r => {
-                const o = {};
-                for(const p of picks){
-                    const entity = p.part.query.__entity;
-                    o[p.name] = pickValue(r[p.name], p.text, entity[p.field], entity.__name, p.field);
-                }
-                return o;
-            });
-        } finally {
-            this.__reset();
-        }
+        return this.__run().__toList();
+    }
+
+    async __toList(){
+        await this.__context._ensureReady();   // the conditions are written by the engine
+        const picks = this.__picks || this.__columnsOf(this.__parts[0]);
+        const select = picks.map(p => `${pickSql(`${p.alias}.${this.__q(p.column)}`, p.text, this.__dbType())} AS ${this.__q(p.name)}`).join(', ');
+        const { sql, params } = this.__build(select);
+        const rows = await this.__rows(this.__finish(sql), params);
+        return rows.map(r => {
+            const o = {};
+            for(const p of picks){
+                const entity = p.part.query.__entity;
+                o[p.name] = pickValue(r[p.name], p.text, entity[p.field], entity.__name, p.field);
+            }
+            return o;
+        });
     }
 
     /** The first row, or null. */
     async single(){
-        if(this.__take === null) this.__take = 1;
-        const rows = await this.toList();
+        const j = this.__run();
+        if(j.__take === null) j.__take = 1;
+        const rows = await j.__toList();
         return rows.length ? rows[0] : null;
     }
 
@@ -313,13 +351,10 @@ export default class JoinQuery {
 
     /** How many joined rows match (take/skip ignored). */
     async count(){
-        try {
-            await this.__context._ensureReady();
-            const { sql, params } = this.__build('COUNT(*) AS n');
-            const rows = await this.__rows(sql, params);
-            return rows.length ? Number(rows[0].n) : 0;
-        } finally {
-            this.__reset();
-        }
+        const j = this.__runOnRows();
+        await j.__context._ensureReady();
+        const { sql, params } = j.__build('COUNT(*) AS n');
+        const rows = await j.__rows(sql, params);
+        return rows.length ? Number(rows[0].n) : 0;
     }
 }

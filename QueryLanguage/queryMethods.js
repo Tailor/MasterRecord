@@ -2,11 +2,12 @@
 // version 0.0.16
 import entityTrackerModel from '../Entity/entityTrackerModel.js';
 import tools from '../Tools.js';
-import queryScript from './queryScript.js';
+import QueryChain from './queryChain.js';
+import queryScript, { hasTake } from './queryScript.js';
 import JoinQuery from './joinQuery.js';
 import MySQLEngine from '../mySQLEngine.js';
 import { readPicks, checkPart, pickSql, pickValue, readColumn } from './pickColumns.js';
-import { keepSubquery, moveParameters } from './pendingSubqueries.js';
+import { keepSubquery, moveParameters, writeSubqueries } from './pendingSubqueries.js';
 import { operationOf, upsertSql, SET_OPS } from './setterOps.js';
 import FieldTransformer from '../Entity/fieldTransformer.js';
 import { isDateColumn, postgresDateText } from '../Entity/dates.js';
@@ -239,22 +240,51 @@ function plainObjects(rows, def) {
     return out;
 }
 
-class queryMethods{
+// ctx.X and every query made from it. A clause gives a new query and an ending
+// runs a copy, so a query can be asked any number of times (see queryChain.js).
+// The methods that start with __add, and everything after __run(), change the
+// query they are called on: only call them on a copy nobody else has.
+class queryMethods extends QueryChain {
 
-    constructor(entity, context) {
+    /** @param {queryMethods} [from] start with the clauses and settings of this one */
+    constructor(entity, context, from = null) {
+        super();
         this.__entity = entity;
         this.__context = context;
-        this.__queryObject = new queryScript();
-        this.__useCache = false;  // Disable caching by default (opt-in with .cache())
+        this.__queryObject = new queryScript(from && from.__queryObject);
+        this.__useCache = from ? from.__useCache : false;  // Disable caching by default (opt-in with .cache())
         // Tracking follows the context's default (EF's QueryTrackingBehavior);
         // override per query with .asNoTracking() / .asTracking().
-        this.__noTracking = (context && context.__queryTrackingBehavior === 'no-track');
-        // Global query filters: applied once per execution unless ignored.
-        this.__ignoredFilters = null;   // null = apply all; true = ignore all; Set = ignore these names
-        this.__filtersApplied = false;
+        this.__noTracking = from ? from.__noTracking : (context && context.__queryTrackingBehavior === 'no-track');
+        // Global query filters: applied to every run unless ignored.
+        this.__ignoredFilters = from ? from.__ignoredFilters : null;   // null = apply all; true = ignore all; Set = ignore these names
         // The relations include() and thenInclude() name: loaded AFTER the main
         // query, with one batched (IN-list) query per level (EF's split query).
-        this.__includes = [];       // [['tags', 'category'], ['author']]
+        this.__includes = from ? from.__includes.map(path => [...path]) : [];       // [['tags', 'category'], ['author']]
+        this.__groupBy = from ? from.__groupBy : null;
+        this.__picks = from ? from.__picks : null;
+        this.__plainMode = null;
+    }
+
+    __copy(){ return new queryMethods(this.__entity, this.__context, this); }
+
+    /** Whether `other`, made from this query, has the same rows: clauses only add conditions, so none was added. */
+    __sameRows(other){
+        const a = this.__queryObject.script, b = other.__queryObject.script;
+        return a.where === b.where && a.and.length === b.and.length && a.search === b.search && a.raw === b.raw
+            && this.__ignoredFilters === other.__ignoredFilters;
+    }
+
+    /** The values of a clause. A query among them is a subquery: it is used here, as it is now. */
+    __values(args){
+        return args.map(value => (this.__isQueryBuilder(value) ? value.__run() : value));
+    }
+
+    /** The engine, once connected, with the subqueries written that were given before it was. */
+    async __ready(){
+        await this.__context._ensureReady();
+        writeSubqueries(this.__queryObject.script, this.__context._SQLEngine);
+        return this.__context._SQLEngine;
     }
 
     /**
@@ -265,26 +295,21 @@ class queryMethods{
      * @example db.Blog.ignoreQueryFilters(['softDelete']).toList(); // keep the tenant filter
      */
     ignoreQueryFilters(names){
-        if (names === undefined || names === null || names === true) { this.__ignoredFilters = true; return this; }
-        const list = Array.isArray(names) ? names : [names];
-        this.__ignoredFilters = new Set(list.map(String));
-        return this;
+        const all = names === undefined || names === null || names === true;
+        const ignored = all ? true : new Set((Array.isArray(names) ? names : [names]).map(String));
+        return this.__with(q => { q.__ignoredFilters = ignored; });
     }
 
-    /** Append the entity's active global query filters to the WHERE (once). */
-    __applyQueryFilters(){
-        if (this.__filtersApplied) return;
-        this.__filtersApplied = true;
+    /** Append the entity's active global query filters to the WHERE: once, on the copy that runs. */
+    __addQueryFilters(){
         // TPH: a derived dbset always carries its discriminator predicate (EF:
         // it is part of the type mapping, NOT a query filter — IgnoreQueryFilters
         // never removes it).
         const tph = this.__entity && this.__entity.__tph;
         // raw() sends the SQL as it was written: no condition can be added to it.
-        const raw = Boolean(this.__queryObject.script && this.__queryObject.script.raw);
+        const raw = Boolean(this.__queryObject.script.raw);
         if (tph && tph.isDerived && !raw) {
-            const hasWhere = !!(this.__queryObject.script && this.__queryObject.script.where);
-            if (hasWhere) this.and(`r => r.${tph.column} == $$`, tph.value);
-            else this.where(`r => r.${tph.column} == $$`, tph.value);
+            this.__addCondition('and', `r => r.${tph.column} == $$`, [tph.value]);
         }
         if (this.__ignoredFilters === true) return;
         const ctx = this.__context;
@@ -302,9 +327,7 @@ class queryMethods{
                 throw new Error(`masterrecord: ${this.__entity.__name} has the query filter '${f.name || f.expr}', and raw() sends your SQL without it. `
                     + 'Write its condition in the SQL and say so with ignoreQueryFilters() before raw().');
             }
-            const hasWhere = !!(this.__queryObject.script && this.__queryObject.script.where);
-            if (hasWhere) this.and(f.expr, ...args);
-            else this.where(f.expr, ...args);
+            this.__addCondition('and', f.expr, this.__values(args));
         }
     }
 
@@ -317,8 +340,7 @@ class queryMethods{
      * @example db.Users.asNoTracking().toList();
      */
     asNoTracking(){
-        this.__noTracking = true;
-        return this;
+        return this.__with(q => { q.__noTracking = true; });
     }
 
     /**
@@ -329,8 +351,7 @@ class queryMethods{
      * @example db.Users.asTracking().where(...).single();  // then edit + saveChanges()
      */
     asTracking(){
-        this.__noTracking = false;
-        return this;
+        return this.__with(q => { q.__noTracking = false; });
     }
 
     // ---- EF Core query ergonomics: Find, Any, aggregates, ThenBy, Distinct ----
@@ -344,16 +365,16 @@ class queryMethods{
         const keys = tools.primaryKeys(this.__entity);
         if (!keys.length) throw new Error(`masterrecord: find() — no primary key defined on entity '${this.__entity.__name}'`);
         const values = this.__keyValuesFromArgs(keys, ids, 'find');
+        const q = this.__run();
         const ctx = this.__context;
         const table = this.__entity.__name;
         for (const e of ctx.__trackedEntitiesMap.values()) {
             if (e && e.__entity && e.__entity.__name === table && e.__state !== 'delete'
                 && keys.every((k, i) => String(tools.dataValue(e, k)) === String(values[i]))) {
-                this.__reset();
                 return e;
             }
         }
-        return this.findById(...values);
+        return q.__findById(keys, values);
     }
 
     /** Key values from find()/findById() args: (a, b) or ({ a, b }) for composite keys. */
@@ -376,8 +397,10 @@ class queryMethods{
      * `any('u => u.email == $$', email)` ≡ `where(...).exists()`.
      */
     async any(predicate, ...args){
-        if (predicate !== undefined && predicate !== null) this.where(predicate, ...args);
-        return this.exists();
+        const values = this.__values(args);
+        const q = this.__run();
+        if (predicate !== undefined && predicate !== null) q.__addCondition('and', predicate, values);
+        return q.__exists();
     }
 
     /** EF Sum(): 0 for no rows. */
@@ -416,25 +439,26 @@ class queryMethods{
         if (!Number.isSafeInteger(start) || start < 0) throw new RangeError('masterrecord: byteSlice start must be a non-negative integer.');
         if (!Number.isSafeInteger(length) || length < 1) throw new RangeError('masterrecord: byteSlice length must be a positive integer.');
         const column = def.name || field;
-        this.__applyQueryFilters();
-        if (this.__queryObject.script.entityMap.length === 0) this.__queryObject.skipClause(this.__entity.__name);
-        const ctx = this.__context;
-        await ctx._ensureReady();
-        try {
-            const row = await ctx._execWithRetry(() => ctx._SQLEngine.getByteSlice(this.__queryObject, this.__entity, column, start, length));
-            if (!row) return null;
-            const size = row.size === null || row.size === undefined ? null : Number(row.size);
-            let bytes = row.bytes === undefined ? null : row.bytes;
-            // A slice past the end (or of an empty value) is empty, not NULL
-            // (SQLite's SUBSTR gives NULL for an empty blob).
-            if (bytes === null && size !== null) bytes = Buffer.alloc(0);
-            if (bytes !== null && !Buffer.isBuffer(bytes)) {
-                bytes = ArrayBuffer.isView(bytes) ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength) : Buffer.from(String(bytes), 'utf8');
-            }
-            return { size, bytes };
-        } finally {
-            this.__reset();
+        const q = this.__run();
+        q.__addQueryFilters();
+        q.__nameTable();
+        const engine = await q.__ready();
+        const row = await q.__context._execWithRetry(() => engine.getByteSlice(q.__queryObject, q.__entity, column, start, length));
+        if (!row) return null;
+        const size = row.size === null || row.size === undefined ? null : Number(row.size);
+        let bytes = row.bytes === undefined ? null : row.bytes;
+        // A slice past the end (or of an empty value) is empty, not NULL
+        // (SQLite's SUBSTR gives NULL for an empty blob).
+        if (bytes === null && size !== null) bytes = Buffer.alloc(0);
+        if (bytes !== null && !Buffer.isBuffer(bytes)) {
+            bytes = ArrayBuffer.isView(bytes) ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength) : Buffer.from(String(bytes), 'utf8');
         }
+        return { size, bytes };
+    }
+
+    /** The table's name and alias, for a query without any clause that named it. */
+    __nameTable(){
+        if (this.__queryObject.script.entityMap.length === 0) this.__queryObject.skipClause(this.__entity.__name);
     }
 
     async countDistinct(field){ const n = await this.__aggregate('COUNT_DISTINCT', field, 0); return Number(n) || 0; }
@@ -459,24 +483,19 @@ class queryMethods{
             throw new Error(`masterrecord: ${fn === 'SUM_LENGTH' ? 'sumLength' : fn.toLowerCase()}('${field}') — '${field}' is not a column of ${this.__entity.__name}.`);
         }
         const column = (def.relationshipType === 'belongsTo' && def.foreignKey) ? def.foreignKey : (def.name || field);
-        this.__applyQueryFilters();
-        if (this.__queryObject.script.entityMap.length === 0) this.__queryObject.skipClause(this.__entity.__name);
-        const ctx = this.__context;
-        await ctx._ensureReady();
-        try {
-            const v = await ctx._execWithRetry(() => ctx._SQLEngine.getAggregate(this.__queryObject, this.__entity, fn, column));
-            if (v === null || v === undefined) return emptyValue;
-            const n = Number(v);
-            return Number.isNaN(n) ? v : n;
-        } finally {
-            this.__reset();
-        }
+        const q = this.__runOnRows();
+        q.__addQueryFilters();
+        q.__nameTable();
+        const engine = await q.__ready();
+        const v = await q.__context._execWithRetry(() => engine.getAggregate(q.__queryObject, q.__entity, fn, column));
+        if (v === null || v === undefined) return emptyValue;
+        const n = Number(v);
+        return Number.isNaN(n) ? v : n;
     }
 
     /** EF Distinct(): SELECT DISTINCT over the projected columns. */
     distinct(){
-        this.__queryObject.script.distinct = true;
-        return this;
+        return this.__with(q => { q.__queryObject.script.distinct = true; });
     }
 
     /**
@@ -501,8 +520,8 @@ class queryMethods{
      */
     forUpdate(opts = {}){
         if (opts.skipLocked && opts.noWait) throw new Error('masterrecord: forUpdate() takes skipLocked or noWait, not both.');
-        this.__queryObject.script.lock = { skipLocked: !!opts.skipLocked, noWait: !!opts.noWait, noKey: !!opts.noKey };
-        return this;
+        const lock = { skipLocked: !!opts.skipLocked, noWait: !!opts.noWait, noKey: !!opts.noKey };
+        return this.__with(q => { q.__queryObject.script.lock = lock; });
     }
 
     /**
@@ -519,9 +538,7 @@ class queryMethods{
         if (!this.__entity[field] || typeof this.__entity[field] !== 'object') {
             throw new Error(`masterrecord: thenBy — '${field}' is not a column of ${this.__entity.__name}.`);
         }
-        const s = this.__queryObject.script;
-        (s.thenBy ||= []).push({ field, dir });
-        return this;
+        return this.__with(q => { (q.__queryObject.script.thenBy ||= []).push({ field, dir }); });
     }
 
     /**
@@ -532,10 +549,10 @@ class queryMethods{
         // Plain objects straight from the driver rows (no entity, no tracking)
         // whenever that gives exactly what entity.toObject() gave; otherwise
         // (include(), TPH, hasManyThrough) entities are built and converted.
-        this.__plainMode = 'object';
-        let rows;
-        try { rows = await this.asNoTracking().toList(); }
-        finally { this.__plainMode = null; }
+        const q = this.__run();
+        q.__plainMode = 'object';
+        q.__noTracking = true;
+        const rows = await q.__toList();
         if (!rows) return [];
         return rows.map(r => (typeof r.toObject === 'function' ? r.toObject(options) : r));
     }
@@ -560,7 +577,7 @@ class queryMethods{
         if (!setters || typeof setters !== 'object' || Array.isArray(setters) || Object.keys(setters).length === 0) {
             throw new TypeError('masterrecord: executeUpdate(setters) expects a non-empty object of { column: value | sql`...` }.');
         }
-        this.__guardExecuteQuery('executeUpdate');
+        const q = this.__runWrite('executeUpdate');
         const list = [];
         for (const [col, val] of Object.entries(setters)) {
             const { f, column } = this.__writableColumn(col, 'executeUpdate');
@@ -575,7 +592,7 @@ class queryMethods{
                 list.push({ column, value: this.__toDbValue(f, col, val) });
             }
         }
-        return this.__runExecute(eng => eng.executeUpdate(this.__queryObject.script, this.__entity, list));
+        return q.__runExecute(eng => eng.executeUpdate(q.__queryObject.script, q.__entity, list));
     }
 
     /**
@@ -583,14 +600,14 @@ class queryMethods{
      * same plain-value columns, the keys distinct and already in this query's where(). See context.bulkUpdate().
      */
     async __updateByKey(keyField, rows){
-        this.__guardExecuteQuery('bulkUpdate');
+        const q = this.__runWrite('bulkUpdate');
         const key = this.__writableColumn(keyField, 'bulkUpdate').column;
         const list = Object.keys(rows[0][1]).map(col => {
             const { f, column } = this.__writableColumn(col, 'bulkUpdate');
             if (f.primary) throw new Error(`masterrecord: bulkUpdate — cannot update the primary key '${col}'.`);
             return { column, byKey: { column: key, values: rows.map(([id, values]) => [id, this.__toDbValue(f, col, values[col])]) } };
         });
-        return this.__runExecute(eng => eng.executeUpdate(this.__queryObject.script, this.__entity, list));
+        return q.__runExecute(eng => eng.executeUpdate(q.__queryObject.script, q.__entity, list));
     }
 
     /** { f, column } for a field name that is a real column of this entity, else a named error. */
@@ -858,10 +875,10 @@ class queryMethods{
     async __readInsertedRow(key){
         const keys = Object.keys(key);
         if (!keys.length || keys.some(k => key[k] === undefined || key[k] === null)) return null;
-        const q = new queryMethods(this.__entity, this.__context).asNoTracking().ignoreQueryFilters();
-        keys.forEach((k, i) => (i === 0 ? q.where(`r => r.${k} == $$`, key[k]) : q.and(`r => r.${k} == $$`, key[k])));
-        const rows = await q.toList();
-        const r = rows && rows[0];
+        const q = new queryMethods(this.__entity, this.__context);
+        q.__noTracking = true;
+        q.__ignoredFilters = true;
+        const r = await q.__findById(keys, keys.map(k => key[k]));
         if (!r) return null;
         const out = typeof r.toObject === 'function' ? r.toObject({ includeRelationships: false }) : { ...r };
         // toObject() leaves out belongsTo; the row's foreign-key columns are its own columns.
@@ -893,38 +910,40 @@ class queryMethods{
      * @example await db.Session.where('s => s.expiresAt < $$', now).executeDelete();
      */
     async executeDelete(){
-        this.__guardExecuteQuery('executeDelete');
-        return this.__runExecute(eng => eng.executeDelete(this.__queryObject.script, this.__entity));
+        const q = this.__runWrite('executeDelete');
+        return q.__runExecute(eng => eng.executeDelete(q.__queryObject.script, q.__entity));
     }
 
-    __guardExecuteQuery(name){
-        const s = this.__queryObject.script;
+    /** The copy that a set-based write runs. It refuses what the statement would leave out: that would reach more rows than written. */
+    __runWrite(name){
+        const q = this.__run();
+        const s = q.__queryObject.script;
         if (s.raw) throw new Error(`masterrecord: ${name}() cannot be combined with raw().`);
-        if (this.__includes.length) throw new Error(`masterrecord: ${name}() does not support include() — filter on the table's own columns.`);
+        if (q.__includes.length) throw new Error(`masterrecord: ${name}() does not support include() — filter on the table's own columns.`);
+        if (hasTake(s) || s.skip) {
+            throw new Error(`masterrecord: ${name}() writes every row the conditions match and cannot be limited with take() or skip(). Read the keys of those rows first and name them: .where('r => r.id.any($$)', ids).${name}(...).`);
+        }
+        if (q.__groupBy) throw new Error(`masterrecord: ${name}() cannot be combined with groupBy().`);
         // Global query filters apply to set-based writes too (EF applies them to
         // ExecuteUpdate/ExecuteDelete): a soft-delete filter keeps deleted rows
         // out of a bulk update; a tenant filter scopes a bulk delete.
-        this.__applyQueryFilters();
-        // Bootstrap the alias/entityMap when no clause was chained (same as count()).
-        if (s.entityMap.length === 0) this.__queryObject.skipClause(this.__entity.__name);
+        q.__addQueryFilters();
+        q.__nameTable();
+        return q;
     }
 
     async __runExecute(fn){
         const ctx = this.__context;
-        await ctx._ensureReady();
+        const engine = await this.__ready();
         const run = async () => {
-            const affected = await fn(ctx._SQLEngine);
+            const affected = await fn(engine);
             ctx._tableChanged(this.__entity.__name);
             return affected;
         };
-        try {
-            // Inside a user transaction (this context's, or the one another context
-            // on the connection opened around us) it runs there; otherwise it waits
-            // for the other units of work on the shared connection.
-            return await ctx._unitOfWork(() => ctx._execWithRetry(run));
-        } finally {
-            this.__reset();
-        }
+        // Inside a user transaction (this context's, or the one another context
+        // on the connection opened around us) it runs there; otherwise it waits
+        // for the other units of work on the shared connection.
+        return ctx._unitOfWork(() => ctx._execWithRetry(run));
     }
 
     /**
@@ -1007,16 +1026,6 @@ class queryMethods{
         }
     }
 
-    __reset(){
-        this.__plainMode = null;
-        this.__queryObject.reset();
-        this.__filtersApplied = false;
-        this.__ignoredFilters = null;
-        this.__includes = [];
-        this.__groupBy = null;
-        this.__picks = null;
-    }
-
 
     // do join on two tables = inner join
     // These operators are not implemented yet. They used to be empty bodies
@@ -1032,7 +1041,7 @@ class queryMethods{
      *       .toList();
      */
     join(other, leftKey, rightKey){
-        return new JoinQuery(this).join(other, leftKey, rightKey);
+        return JoinQuery.from(this, 'JOIN', other, leftKey, rightKey);
     }
 
     /**
@@ -1052,8 +1061,7 @@ class queryMethods{
     groupBy(...fields){
         const cols = fields.flat().map(f => this.__columnNameFrom(f, 'groupBy'));
         if (!cols.length) throw new Error('masterrecord: groupBy() requires at least one column, e.g. groupBy("o => o.status").');
-        this.__groupBy = cols;
-        return this;
+        return this.__with(q => { q.__groupBy = cols; });
     }
 
     /**
@@ -1076,14 +1084,16 @@ class queryMethods{
 
     /** Terminal for groupBy(): project aggregates per group (see groupBy()). */
     async aggregate(spec, opts = {}){
-        if (!this.__groupBy || !this.__groupBy.length) throw new Error('masterrecord: aggregate() must follow groupBy().');
+        const q = this.__run();
+        const groups = q.__groupBy;
+        if (!groups || !groups.length) throw new Error('masterrecord: aggregate() must follow groupBy().');
         if (!spec || typeof spec !== 'object' || !Object.keys(spec).length) throw new Error('masterrecord: aggregate({ alias: "count" | [fn, column] }) requires at least one aggregate.');
         const FN = { count: 'COUNT', countdistinct: 'COUNT', sum: 'SUM', avg: 'AVG', min: 'MIN', max: 'MAX' };
         const ident = /^[A-Za-z_][A-Za-z0-9_]*$/;
         const aggs = [];
         for (const [alias, def] of Object.entries(spec)) {
             if (!ident.test(alias)) throw new Error(`masterrecord: aggregate alias '${alias}' must be an identifier.`);
-            if (this.__groupBy.some(g => g.column === alias)) throw new Error(`masterrecord: aggregate alias '${alias}' collides with a group column.`);
+            if (groups.some(g => g.column === alias)) throw new Error(`masterrecord: aggregate alias '${alias}' collides with a group column.`);
             let fn, column = null, extra = null;
             if (typeof def === 'string') { fn = def; }
             else if (Array.isArray(def)) { [fn, column, extra] = def; }
@@ -1107,26 +1117,20 @@ class queryMethods{
         }
         const orderBy = (opts.orderBy || []).map(o => {
             const [name, dir] = Array.isArray(o) ? o : [o, 'asc'];
-            const known = aggs.some(a => a.alias === name) || this.__groupBy.some(g => g.column === name);
+            const known = aggs.some(a => a.alias === name) || groups.some(g => g.column === name);
             if (!known) throw new Error(`masterrecord: orderBy '${name}' must be a group column or an aggregate alias.`);
             return { name, desc: String(dir).toLowerCase() === 'desc' };
         });
-        this.__applyQueryFilters();
-        if (this.__queryObject.script.entityMap.length === 0) this.__queryObject.skipClause(this.__entity.__name);
-        const ctx = this.__context;
-        await ctx._ensureReady();
-        try {
-            const groups = this.__groupBy;
-            const rows = await ctx._execWithRetry(() => ctx._SQLEngine.getGrouped(this.__queryObject, this.__entity, groups, aggs, having, orderBy));
-            return (rows || []).map(r => {
-                const o = {};
-                for (const g of groups) o[g.field] = r[g.column];
-                for (const a of aggs) { const v = r[a.alias]; const n = Number(v); o[a.alias] = (v === null || v === undefined) ? null : (Number.isNaN(n) ? v : n); }
-                return o;
-            });
-        } finally {
-            this.__reset();
-        }
+        q.__addQueryFilters();
+        q.__nameTable();
+        const engine = await q.__ready();
+        const rows = await q.__context._execWithRetry(() => engine.getGrouped(q.__queryObject, q.__entity, groups, aggs, having, orderBy));
+        return (rows || []).map(r => {
+            const o = {};
+            for (const g of groups) o[g.field] = r[g.column];
+            for (const a of aggs) { const v = r[a.alias]; const n = Number(v); o[a.alias] = (v === null || v === undefined) ? null : (Number.isNaN(n) ? v : n); }
+            return o;
+        });
     }
 
     /** { field, column } for a lambda ('o => o.status') or bare column name; validates it is a scalar column. */
@@ -1154,66 +1158,52 @@ class queryMethods{
      * Ends in toList(), single() or first(). After join() it takes columns of every table.
      */
     pick(...specs){
-        this.__picks = readPicks(specs).map(p => {
+        const picks = readPicks(specs).map(p => {
             const { column } = this.__columnNameFrom(p.field, 'pick');
             checkPart(p.part, this.__entity[p.field], p.field);
             return { ...p, column };
         });
-        return this;
+        return this.__with(q => { q.__picks = picks; });
     }
 
     /** The rows of a query with pick(). */
     async __pickedRows(){
         const ctx = this.__context, script = this.__queryObject.script;
-        try {
-            if (script.raw || script.select || this.__includes.length || this.__useCache) {
-                throw new Error('masterrecord: pick() cannot be combined with raw(), select(), include() or cache().');
-            }
-            await ctx._ensureReady();
-            const engine = ctx._SQLEngine;
-            const db = ctx.isSQLite ? 'sqlite' : ctx.isMySQL ? 'mysql' : 'postgres';
-            const quote = (n) => (db === 'postgres' ? `"${n}"` : db === 'mysql' ? `\`${n}\`` : `[${n}]`);
-            const alias = engine.getEntity(this.__entity.__name, script.entityMap);
-            script.pick = this.__picks.map(p => `${pickSql(`${alias}.${quote(p.column)}`, p.part, db)} AS ${quote(p.name)}`).join(', ');
-            const { query, params } = engine.buildQuery(script, this.__entity, ctx);
-            const rows = await ctx._execWithRetry(() => engine.selectRows(query, params));
-            return rows.map(r => Object.fromEntries(this.__picks.map(p => [p.name, pickValue(r[p.name], p.part, this.__entity[p.field], this.__entity.__name, p.field)])));
-        } finally {
-            this.__reset();
+        if (script.raw || script.select || this.__includes.length || this.__useCache) {
+            throw new Error('masterrecord: pick() cannot be combined with raw(), select(), include() or cache().');
         }
+        const engine = await this.__ready();
+        const db = ctx.isSQLite ? 'sqlite' : ctx.isMySQL ? 'mysql' : 'postgres';
+        const quote = (n) => (db === 'postgres' ? `"${n}"` : db === 'mysql' ? `\`${n}\`` : `[${n}]`);
+        const alias = engine.getEntity(this.__entity.__name, script.entityMap);
+        script.pick = this.__picks.map(p => `${pickSql(`${alias}.${quote(p.column)}`, p.part, db)} AS ${quote(p.name)}`).join(', ');
+        const { query, params } = engine.buildQuery(script, this.__entity, ctx);
+        const rows = await ctx._execWithRetry(() => engine.selectRows(query, params));
+        return rows.map(r => Object.fromEntries(this.__picks.map(p => [p.name, pickValue(r[p.name], p.part, this.__entity[p.field], this.__entity.__name, p.field)])));
     }
 
     /** LEFT JOIN: like join(), keeping rows with no match (the joined columns are null). */
     leftJoin(other, leftKey, rightKey){
-        return new JoinQuery(this).leftJoin(other, leftKey, rightKey);
+        return JoinQuery.from(this, 'LEFT JOIN', other, leftKey, rightKey);
     }
 
-    ______orderByCount(query,  ...args){
-        let str = query.toString();
-        str = this.__validateAndCollectParameters(str, args, 'orderByCount');
-        this.__queryObject.orderByCount(str, this.__entity.__name);
-        return this;
-    }
-
-    ______orderByCountDescending(query,  ...args){
-        let str = query.toString();
-        str = this.__validateAndCollectParameters(str, args, 'orderByCountDescending');
-        this.__queryObject.orderByCountDesc(str, this.__entity.__name);
-        return this;
-    }
-
+    /** Sort ascending. On a query that has an order already, this one takes its place. */
     orderBy(query,  ...args){
-        let str = orderLambda(query, 'orderBy');
-        str = this.__validateAndCollectParameters(str, args, 'orderBy');
-        this.__queryObject.orderBy(str, this.__entity.__name);
-        return this;
+        const values = this.__values(args);
+        return this.__with(q => q.__addOrder('orderBy', query, values));
     }
 
+    /** Sort descending. On a query that has an order already, this one takes its place. */
     orderByDescending(query,  ...args){
-        let str = orderLambda(query, 'orderByDescending');
-        str = this.__validateAndCollectParameters(str, args, 'orderByDescending');
-        this.__queryObject.orderByDesc(str, this.__entity.__name);
-        return this;
+        const values = this.__values(args);
+        return this.__with(q => q.__addOrder('orderByDescending', query, values));
+    }
+
+    __addOrder(method, query, args = []){
+        const str = this.__validateAndCollectParameters(orderLambda(query, method), args, method);
+        const s = this.__queryObject.script;
+        if (s.orderBy || s.orderByDesc) { s.orderBy = s.orderByDesc = false; s.thenBy = undefined; }
+        this.__queryObject[method === 'orderBy' ? 'orderBy' : 'orderByDesc'](str, this.__entity.__name);
     }
 
     /**
@@ -1229,36 +1219,33 @@ class queryMethods{
      * const user = db.User.findById(1);
      */
     cache() {
-        this.__useCache = true;
-        return this;
+        return this.__with(q => { q.__useCache = true; });
     }
 
     raw(query){
-        this.__queryObject.raw(query);
-        return this;
+        return this.__with(q => { q.__queryObject.raw(query); });
     }
 
     /* WHERE and AND work together its a way to add to the WHERE CLAUSE DYNAMICALLY */
     and(query,  ...args){
-        let str = query.toString();
-        // Transform .includes() syntax to .any() syntax
-        const transformResult = this.__transformIncludes(str, args);
-        str = transformResult.query;
-        args = transformResult.args;
-        str = this.__validateAndCollectParameters(str, args, 'and');
-        this.__queryObject.and(str, this.__entity.__name);
-        return this;
+        const values = this.__values(args);
+        return this.__with(q => q.__addCondition('and', query, values));
     }
 
     where(query,  ...args){
-        let str = query.toString();
+        const values = this.__values(args);
+        return this.__with(q => q.__addCondition('where', query, values));
+    }
+
+    __addCondition(method, query, values){
         // Transform .includes() syntax to .any() syntax
-        const transformResult = this.__transformIncludes(str, args);
-        str = transformResult.query;
-        args = transformResult.args;
-        str = this.__validateAndCollectParameters(str, args, 'where');
-        this.__queryObject.where(str, this.__entity.__name);
-        return this;
+        const { query: text, args } = this.__transformIncludes(query.toString(), values);
+        const str = this.__validateAndCollectParameters(text, args, method);
+        // The engines write every where() and then every and(), and SQLite and MySQL bind the values by their place in
+        // the SQL. So the first condition is the where(), and after an and() each one is an and(): the order written.
+        const script = this.__queryObject.script;
+        const place = !script.where ? 'where' : script.and.length ? 'and' : method;
+        this.__queryObject[place](str, this.__entity.__name);
     }
 
     /**
@@ -1271,8 +1258,8 @@ class queryMethods{
      * @example const authors = await db.Author.include(a => a.Posts).toList();
      */
     include(query, ...args){
-        this.__includes.push([this.__relationFrom(query, args, 'include')]);
-        return this;
+        const nav = this.__relationFrom(query, args, 'include');
+        return this.__with(q => { q.__includes.push([nav]); });
     }
 
     /**
@@ -1282,9 +1269,10 @@ class queryMethods{
      */
     thenInclude(query, ...args){
         const nav = this.__relationFrom(query, args, 'thenInclude');
-        if (!this.__includes.length) throw new Error('masterrecord: thenInclude() must follow include().');
-        this.__includes[this.__includes.length - 1].push(nav);
-        return this;
+        return this.__with(q => {
+            if (!q.__includes.length) throw new Error('masterrecord: thenInclude() must follow include().');
+            q.__includes[q.__includes.length - 1].push(nav);
+        });
     }
 
     /**
@@ -1341,12 +1329,16 @@ class queryMethods{
 
     // only takes a array of selected items
     select(query,  ...args){
+        const values = this.__values(args);
+        return this.__with(q => q.__addSelect(query, values));
+    }
+
+    __addSelect(query, args = []){
         let str = query.toString();
         const changed = /\.\s*[A-Za-z_$][\w$]*\s*\.\s*(length|slice|substring|substr)\b/.exec(str);
         if(changed) throw new Error(`masterrecord: select() takes columns as they are; for .${changed[1]} use pick({ name: 'c => c.col.${changed[1] === 'length' ? 'length' : 'slice(0, 300)'}' }).`);
         str = this.__validateAndCollectParameters(str, args, 'select');
         this.__queryObject.select(str, this.__entity.__name);
-        return this;
     }
 
     /**
@@ -1360,10 +1352,10 @@ class queryMethods{
      * Composes with .where(), .take(), .skip(), .orderBy(). If no .orderBy()
      * is chained, results come back ordered by rank descending.
      *
-     * @param {object|string} opts - Either { in: [columns], query: 'terms' }
-     *   or a bare string (which searches every column declared in the
-     *   nearest createFullTextIndex — caller is responsible for matching).
-     * @param {string[]} [opts.in] - Columns to search. Required.
+     * @param {object} opts
+     * @param {string[]} [opts.in] - The columns to look in: all columns of the
+     *   index or some of them. Required. MySQL needs a FULLTEXT index on exactly
+     *   these columns.
      * @param {string} [opts.query] - Search terms.
      * @param {boolean} [opts.prefix=false] - Match words by how they begin, for a
      *   search box: 'sec rev' finds "Security review". Every word must be found.
@@ -1395,6 +1387,9 @@ class queryMethods{
         if (!Array.isArray(columns) || columns.length === 0) {
             throw new Error('search() requires `in: [columns]` to be a non-empty array');
         }
+        for (const name of columns) {
+            if (typeof name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error(`search() requires \`in\` to hold names of columns, received: ${JSON.stringify(name)}`);
+        }
         if (typeof query !== 'string' || query.length === 0) {
             throw new Error('search() requires `query` to be a non-empty string');
         }
@@ -1408,62 +1403,53 @@ class queryMethods{
 
         // Stash the config on the script; engine buildQuery turns this into
         // the right FTS predicate at SQL-generation time.
-        this.__queryObject.script.search = {
-            columns: columns.slice(),
+        const search = {
+            // Their names are written into the SQL: each must be a column of this table.
+            columns: [...new Set(columns.map(name => this.__columnNameFrom(name, 'search').column))],
             query,
             // The plain words of a prefix search; each engine writes them its own way.
             prefix: prefix ? (query.normalize('NFC').match(/[\p{L}\p{N}\p{M}]+/gu) || []) : null,
             config,
         };
-        return this;
+        return this.__with(q => { q.__queryObject.script.search = search; });
     }
 
     take(number){
-        this.__queryObject.script.take = validateRowCount(number, 'take');
-        return this;
+        const take = validateRowCount(number, 'take');
+        return this.__with(q => { q.__queryObject.script.take = take; });
     }
 
     skip(number){
-        this.__queryObject.script.skip = validateRowCount(number, 'skip');
-        return this;
+        const skip = validateRowCount(number, 'skip');
+        return this.__with(q => { q.__queryObject.script.skip = skip; });
     }
 
     
     // ------------------------------- FUNCTIONS THAT MAKE THE SQL CALL START FROM HERE ON -----------------------------------------------------
     // ---------------------------------------------------------------------------------------------------------------------------------------
 
+    /** How many rows the conditions match; take() and skip() do not count. */
     async count(query,  ...args){
+        const values = this.__values(args);
+        const q = this.__runOnRows();
         if(query){
-            let str = query.toString();
-            str = this.__validateAndCollectParameters(str, args, 'count');
-            this.__queryObject.count(str, this.__entity.__name);
+            const str = q.__validateAndCollectParameters(query.toString(), values, 'count');
+            q.__queryObject.count(str, q.__entity.__name);
         }
 
         // Global query filters (soft delete / tenant) apply to counts too.
-        this.__applyQueryFilters();
+        q.__addQueryFilters();
+        q.__nameTable();
+        const ctx = q.__context;
+        const engine = await q.__ready();
 
-        // Bootstrap the entityMap if no prior clause was chained. Without
-        // this, a plain `.count()` produced empty FROM/alias on SQLite and
-        // silently returned 1 (the row count of a no-FROM SELECT). `.single()`
-        // and `.toList()` already do this bootstrap — count() was the gap.
-        if(this.__queryObject.script.entityMap.length === 0){
-            this.__queryObject.skipClause(this.__entity.__name);
-        }
-
-        await this.__context._ensureReady();
-
-        if(!(this.__context.isSQLite || this.__context.isMySQL || this.__context.isPostgres)){
-            this.__reset();
+        if(!(ctx.isSQLite || ctx.isMySQL || ctx.isPostgres)){
             throw new Error('No database type configured. Ensure context.env() or context.useMySql()/useSqlite() has been called and awaited.');
         }
 
-        try {
-            const entityValue = await this.__context._execWithRetry(() => this.__context._SQLEngine.getCount(this.__queryObject, this.__entity, this.__context));
-            const raw = (entityValue && typeof entityValue === 'object') ? entityValue[Object.keys(entityValue)[0]] : entityValue;
-            return toCountNumber(raw);
-        } finally {
-            this.__reset();
-        }
+        const entityValue = await ctx._execWithRetry(() => engine.getCount(q.__queryObject, q.__entity, ctx));
+        const raw = (entityValue && typeof entityValue === 'object') ? entityValue[Object.keys(entityValue)[0]] : entityValue;
+        return toCountNumber(raw);
     }
 
     /** The name of the entity's primary key column, or null. */
@@ -1484,43 +1470,45 @@ class queryMethods{
      * The first row in the query's own order; by primary key when it has none.
      */
     async first() {
-        const primaryKey = this.__primaryKeyName();
-        if (primaryKey && !this.__hasOrder()) this.orderBy(`e => e.${primaryKey}`);
-        this.__queryObject.script.take = 1;
-        return await this.single();
+        const q = this.__run();
+        const primaryKey = q.__primaryKeyName();
+        if (primaryKey && !q.__hasOrder()) q.__addOrder('orderBy', `e => e.${primaryKey}`);
+        q.__queryObject.script.take = 1;
+        return q.__single();
     }
 
     /**
      * The last row in the query's own order: the same sort, turned round. By primary key when it has none.
      */
     async last() {
-        const s = this.__queryObject.script;
+        const q = this.__run();
+        const s = q.__queryObject.script;
         if (s.search && !(s.orderBy || s.orderByDesc || (s.thenBy && s.thenBy.length))) {
-            this.__reset();
             throw new Error('masterrecord: last() after search() needs an orderBy(): a search has no last row of its own.');
         }
-        if (this.__hasOrder()) {
-            // orderBy wins when both are set, as it does in the engines.
-            const ascending = s.orderBy || false;
-            const descending = ascending ? false : (s.orderByDesc || false);
-            s.orderBy = descending;
+        if (q.__hasOrder()) {
+            const ascending = s.orderBy;
+            s.orderBy = s.orderByDesc;
             s.orderByDesc = ascending;
             s.thenBy = (s.thenBy || []).map((key) => ({ ...key, dir: key.dir === 'DESC' ? 'ASC' : 'DESC' }));
         } else {
-            const primaryKey = this.__primaryKeyName();
-            if (primaryKey) this.orderByDescending(`e => e.${primaryKey}`);
+            const primaryKey = q.__primaryKeyName();
+            if (primaryKey) q.__addOrder('orderByDescending', `e => e.${primaryKey}`);
         }
         s.take = 1;
-        return await this.single();
+        return q.__single();
     }
 
     /**
      * Check if any records match the query
      */
     async exists() {
+        return this.__run().__exists();
+    }
+
+    async __exists() {
         this.__queryObject.script.take = 1;
-        const result = await this.single();
-        return result !== null;
+        return (await this.__single()) !== null;
     }
 
     /**
@@ -1537,7 +1525,10 @@ class queryMethods{
 
         // SQL projection (SELECT <field> only) with no tracking — pluck is a
         // read of one column, not a full-entity load.
-        const rows = await this.asNoTracking().select(`r => r.${fieldName}`).toList();
+        const q = this.__run();
+        q.__noTracking = true;
+        q.__addSelect(`r => r.${fieldName}`);
+        const rows = await q.__toList();
         return rows.map(entity => entity[fieldName]);
     }
 
@@ -1569,50 +1560,32 @@ class queryMethods{
      * The SELECT of a query used as an IN subquery, its parameters moved into
      * this query's list in order (renumbered on PostgreSQL). It must select
      * exactly one column, and run on the same database. Its global query
-     * filters apply; it is consumed (reset) like a query that ran.
+     * filters apply. `sub` is a copy of its own (see __values).
      */
     __subquerySql(sub, methodName, dbType){
-        if(sub === this){
-            throw new Error(`Query argument error in ${methodName}: a query cannot be its own subquery.`);
-        }
-        sub.__applyQueryFilters();
+        sub.__addQueryFilters();
+        sub.__nameTable();
         const script = sub.__queryObject.script;
-        if(script.entityMap.length === 0){
-            sub.__queryObject.skipClause(sub.__entity.__name);
-        }
         const fields = script.select && script.select.selectFields;
-        if(!fields && sub.__spent){
-            throw new Error(`Query argument error in ${methodName}: this subquery was already used. A query runs once; build it again for the next one.`);
-        }
         if(!fields || fields.length !== 1){
             throw new Error(`Query argument error in ${methodName}: a subquery must select exactly one column, e.g. ctx.${sub.__entity.__name}.where(...).select('x => x.id').`);
         }
         // One column: a search in a subquery says which rows, and brings no rank.
-        if(script.search) script.search.ranked = false;
+        if(script.search) script.search = { ...script.search, ranked: false };
         const subDb = sub.__context.isSQLite ? 'sqlite' : sub.__context.isMySQL ? 'mysql' : sub.__context.isPostgres ? 'postgres' : 'unknown';
         if(subDb !== dbType){
             throw new Error(`Query argument error in ${methodName}: the subquery's context is ${subDb}, this query's is ${dbType}; both must be on the same database.`);
         }
         // The SQL is text only, so any engine of the right kind can write it. The
         // PostgreSQL one is loaded with the first connection: before that the
-        // subquery is kept and written when this context is ready.
+        // subquery is kept and written when this query is asked.
         const engine = sub.__context._SQLEngine || this.__context._SQLEngine || (dbType === 'mysql' ? new MySQLEngine() : null);
-        sub.__spent = true;
-        if(!engine){
-            sub.__queryObject.parameters = new script.parameters.constructor();   // the kept script keeps its own values
-            sub.__reset();
-            return { script, entity: sub.__entity, context: sub.__context };
-        }
+        if(!engine) return { script, entity: sub.__entity, context: sub.__context };
+        writeSubqueries(script, engine);
         const { query, params } = engine.buildQuery(script, sub.__entity, sub.__context);
-        let sql;
-        if(dbType === 'postgres'){
-            sql = moveParameters(query, params, this.__queryObject.parameters);
-        } else {
-            sql = String(query).replace(/\s+/g, ' ').trim();
-            for(const v of params){ this.__queryObject.parameters.addParam(v, dbType); }
-        }
-        sub.__reset();
-        return sql;
+        if(dbType === 'postgres') return moveParameters(query, params, this.__queryObject.parameters);
+        for(const v of params){ this.__queryObject.parameters.addParam(v, dbType); }
+        return String(query).replace(/\s+/g, ' ').trim();
     }
 
     __validateAndCollectParameters(str, args, methodName){
@@ -1690,7 +1663,6 @@ class queryMethods{
                     else {
                         subqueries[token] = '';
                         keepSubquery(this.__queryObject.script, token, written);
-                        this.__context.__whenReady(this.__queryObject.script);
                     }
                     if(str.includes('$$')){
                         str = str.replace(/\$\$/, token);
@@ -1778,11 +1750,12 @@ class queryMethods{
         }
         // Composite keys (EF HasKey(a, b)): findById(a, b) or findById({ a, b })
         const values = this.__keyValuesFromArgs(keys, ids, 'findById');
-        let q = this;
-        for (let i = 0; i < keys.length; i++) {
-            q = i === 0 ? q.where(`r => r.${keys[i]} == $$`, values[i]) : q.and(`r => r.${keys[i]} == $$`, values[i]);
-        }
-        return await q.single();
+        return this.__run().__findById(keys, values);
+    }
+
+    __findById(keys, values){
+        keys.forEach((key, i) => this.__addCondition('and', `r => r.${key} == $$`, [values[i]]));
+        return this.__single();
     }
 
     /**
@@ -1812,8 +1785,12 @@ class queryMethods{
     }
 
     async single(){
-        this.__applyQueryFilters();   // global query filters (soft delete / tenant)
-        if(!this.__context._SQLEngine) await this.__context._ensureReady();   // the cache key needs the SQL of every subquery
+        return this.__run().__single();
+    }
+
+    async __single(){
+        this.__addQueryFilters();   // global query filters (soft delete / tenant)
+        await this.__ready();   // the cache key needs the SQL of every subquery
         // If no clauses were used before single(), seed defaults so SQL is valid
         if(this.__queryObject.script.entityMap.length === 0){
             this.__queryObject.skipClause(this.__entity.__name);
@@ -1827,13 +1804,11 @@ class queryMethods{
         // Check cache first (if enabled for this query)
         const cache = this.__useCache ? await this.__cached('') : null;
         if (cache && cache.result) {
-            this.__reset();
             // Cached entities already have methods - return directly
             return cache.result;
         }
 
         // Cache miss - execute query
-        await this.__context._ensureReady();
         let result = null;
         if(this.__context.isSQLite || this.__context.isMySQL || this.__context.isPostgres){
             const entityValue = await this.__context._execWithRetry(() => {
@@ -1843,7 +1818,6 @@ class queryMethods{
             result = this.__singleEntityBuilder(entityValue);
         }
         else {
-            this.__reset();
             throw new Error('No database type configured. Ensure context.env() or context.useMySql()/useSqlite() has been called and awaited.');
         }
 
@@ -1858,16 +1832,17 @@ class queryMethods{
         // cheap lookup against the database instead of trusting a cached miss.
         if (cache && result) cache.keep(result);
 
-        this.__reset();
         return result;
     }
 
     async toList(){
-        this.__applyQueryFilters();   // global query filters (soft delete / tenant)
-        if(!this.__context._SQLEngine) await this.__context._ensureReady();   // the cache key needs the SQL of every subquery
-        if(this.__queryObject.script.entityMap.length === 0){
-            this.__queryObject.skipClause( this.__entity.__name);
-        }
+        return this.__run().__toList();
+    }
+
+    async __toList(){
+        this.__addQueryFilters();   // global query filters (soft delete / tenant)
+        await this.__ready();   // the cache key needs the SQL of every subquery
+        this.__nameTable();
         if(this.__picks) return this.__pickedRows();
 
         // Detached reads skip entity construction: toObjectList() ('object'),
@@ -1877,13 +1852,11 @@ class queryMethods{
         // Check cache first (if enabled for this query)
         const cache = this.__useCache ? await this.__cached(plainMode ? `#plain:${plainMode}` : '') : null;
         if (cache && cache.result) {
-            this.__reset();
             // Cached entities already have methods - return array directly
             return cache.result;
         }
 
         // Cache miss - execute query
-        await this.__context._ensureReady();
         let result = [];
         if(this.__context.isSQLite || this.__context.isMySQL || this.__context.isPostgres){
             const entityValue = await this.__context._execWithRetry(() => {
@@ -1896,7 +1869,6 @@ class queryMethods{
             result = plain !== undefined ? plain : this.__multipleEntityBuilder(entityValue);
         }
         else {
-            this.__reset();
             throw new Error('No database type configured. Ensure context.env() or context.useMySql()/useSqlite() has been called and awaited.');
         }
 
@@ -1911,7 +1883,6 @@ class queryMethods{
         // empty sets means a "no rows yet" lookup always re-checks the database.
         if (cache && result && result.length > 0) cache.keep(result);
 
-        this.__reset();
         return result;
     }
 

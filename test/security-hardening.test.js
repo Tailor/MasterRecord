@@ -84,10 +84,9 @@ test('take()/skip() reject non-integer / injection strings', async () => {
         // A clean numeric string coerces safely (common for `?limit=10` params);
         // only strings that don't parse to a whole number are rejected.
         assert.doesNotThrow(() => ctx.Rec.take('5'));
-        // Valid values are accepted and chainable (returns the same builder)
-        const q = ctx.Rec;
-        assert.equal(q.take(5), q);
-        assert.equal(q.skip(2), q);
+        // Valid values are accepted and chainable
+        assert.equal(ctx.Rec.take(5).skip(2).__queryObject.script.take, 5);
+        assert.equal(ctx.Rec.take(5).skip(2).__queryObject.script.skip, 2);
     } finally {
         await ctx.close();
     }

@@ -70,7 +70,9 @@ Per-engine effect:
 - **Postgres** — adds a `__tsv tsvector` column, backfills it from existing rows, creates a GIN index, and installs a BEFORE INSERT/UPDATE trigger that keeps `__tsv` in sync with the listed columns.
 - **MySQL** — `ALTER TABLE … ADD FULLTEXT INDEX (col1, col2)`. MySQL maintains the index automatically; no triggers needed.
 
-To index other columns, drop the index and create it again. Calling `createFullTextIndex` a second time with other columns does not index the existing rows again.
+To index other columns, drop the index and create it again.
+
+On PostgreSQL, put the columns that you search on their own among the first three of `columns`: see [Searching some of the columns](#searching-some-of-the-columns).
 
 ### `rebuildFullTextIndex(info)`
 
@@ -81,7 +83,9 @@ await this.createFullTextIndex({ tableName: 'MemoryDoc', columns: ['title', 'bod
 await this.rebuildFullTextIndex({ tableName: 'MemoryDoc', columns: ['title', 'body'] });
 ```
 
-SQLite needs it. PostgreSQL and MySQL index existing rows when the index is created, so there it changes nothing. See also the [Migrations Guide](MIGRATIONS_GUIDE.md#full-text-search-indexes).
+SQLite needs it. PostgreSQL and MySQL index existing rows when the index is created, so there it changes nothing on a new index. See also the [Migrations Guide](MIGRATIONS_GUIDE.md#full-text-search-indexes).
+
+**A PostgreSQL index made before 1.56.0** keeps working and finds the same rows. A search in only some of its columns is slow, though, when many rows match: the words of the index do not say yet which column they are from, so the text of each row found is read. Rebuild it once in a migration to change that. It writes every row of the table. Without `config` the index keeps the one it has (1.56.0).
 
 ### `dropFullTextIndex(info)`
 
@@ -111,7 +115,7 @@ for (const d of docs) {
 
 | Option  | Type     | Required | Description                                                             |
 | ------- | -------- | -------- | ----------------------------------------------------------------------- |
-| `in`    | string[] | yes      | Columns to search: the same list that you gave `createFullTextIndex`. See [Caveats](#caveats). |
+| `in`    | string[] | yes      | Columns to search: all columns of the index or some of them. See [Searching some of the columns](#searching-some-of-the-columns). |
 | `query` | string   | yes      | Search terms, not empty. Engine-specific syntax (see below), or plain words with `prefix`. |
 | `prefix` | boolean | no       | Match words by how they begin, for a search box (1.52.0). See [Search as you type](#search-as-you-type). |
 | `config` | string  | no       | PostgreSQL: the text-search config the index was made with. Default: the database's own, or `'simple'` with `prefix` (1.52.0). Pass it when the index has another one. |
@@ -145,6 +149,35 @@ const docs = await ctx.MemoryDoc
     .toList();
 ```
 
+### Searching some of the columns
+
+With an index on `['title', 'name', 'body']`, `in: ['title', 'name']` finds rows by the words of these two columns only, and only these words count for the rank. With more than one word, one may be in the title and another in the name. The order of the names does not matter.
+
+```js
+const docs = await ctx.MemoryDoc.search({ in: ['title', 'name'], query: typed, prefix: true }).toList();
+```
+
+Before 1.56.0, SQLite and PostgreSQL looked in every column of the index, whatever `in` named.
+
+| Engine | What it needs |
+| ------ | ------------- |
+| SQLite | Nothing: one index serves every choice of its columns |
+| PostgreSQL | Nothing. It is quickest with the first three columns of the index. For the others, and with an index [made before 1.56.0](#rebuildfulltextindexinfo), the text of the rows found is read as well |
+| MySQL | A `FULLTEXT` index on exactly these columns, for each choice of columns that you search |
+
+So on MySQL, add an index of its own for each choice, with a name of its own:
+
+```js
+await this.createFullTextIndex({ tableName: 'MemoryDoc', columns: ['title', 'name', 'body'] });
+if (this.context.isMySQL) {
+    await this.createFullTextIndex({ tableName: 'MemoryDoc', columns: ['title', 'name'], indexName: 'idx_memorydoc_fts_title_name' });
+}
+```
+
+Only on MySQL: on SQLite and PostgreSQL a table has one full-text index, and the second call would change it. In `down()`, drop the second one by its `indexName`, also only on MySQL.
+
+A column that the search cannot use is an error that names it: one that the model does not have when `.search()` is called, and one that is not in the index (on MySQL, no index on exactly this list) when the query runs.
+
 ---
 
 ## Engine-specific query syntax
@@ -159,7 +192,7 @@ Without `prefix`, the `query` string goes to the engine's native FTS operator, s
 
 With the `'english'` config, PostgreSQL also finds other forms of a word (`run` finds "running") and does not index common words such as "the" and "before".
 
-On SQLite, signs in the text can be an error: `what's` and `auth & login` throw "syntax error", `auth-login` throws "no such column". Use [`prefix: true`](#search-as-you-type) for text that people type.
+On SQLite, signs in the text can be an error: `what's` and `auth & login` throw "syntax error", `auth-login` throws "'login' is not a column of the full-text index". Operators stay inside the columns of `in`. Use [`prefix: true`](#search-as-you-type) for text that people type.
 
 > **The ranking *score* and exact ordering will differ across engines** — BM25 is not the same as `ts_rank` is not the same as MySQL relevance. Rows with the same score have no fixed order.
 
@@ -231,7 +264,7 @@ return results.map(d => ({ id: d.id, title: d.title, score: d.__rank }));
 
 ## Caveats
 
-- **Pass `.search({ in: [...] })` the same columns as `createFullTextIndex({ columns: [...] })`.** SQLite and PostgreSQL always search all columns of the index, whatever `in` names: with an index on `[title, body]`, `in: ['title']` also finds words of the body. MySQL refuses a list that is not exactly the list of a `FULLTEXT` index.
+- **MySQL needs a `FULLTEXT` index on exactly the columns of `in`.** With an index on `[title, body]`, `in: ['title']` is an error there and works on SQLite and PostgreSQL. See [Searching some of the columns](#searching-some-of-the-columns).
 - **MySQL FULLTEXT requires InnoDB ≥ 5.6** (or MyISAM). Older versions need a different table engine.
 - **Postgres requires a `to_tsvector`-compatible config.** Default is `'english'`. Pass `config: 'simple'` for no stemming, or any other Postgres config you've configured. Give `.search()` the same `config` when it is not the database's own default.
 - **Existing rows on SQLite.** Rows that were in the table before `createFullTextIndex` are found only after [`rebuildFullTextIndex()`](#rebuildfulltextindexinfo).

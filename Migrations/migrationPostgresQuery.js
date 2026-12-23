@@ -1,4 +1,5 @@
 import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause, hasOwnColumn, seedText } from "./ddlClauses.js";
+import { triggerName, vectorOf } from "../QueryLanguage/postgresSearch.js";
 // Version 1.0.0 - PostgreSQL migration query builder
 /** The length of a db.string(n) column: a whole number from 1 to 65535, else 255. */
 function stringLength(size){
@@ -336,20 +337,38 @@ class migrationPostgresQuery {
      * Default name for the trigger maintained by createFullTextIndex.
      */
     _ftsTriggerName(tableName) {
-        return `${tableName.toLowerCase()}_tsv_trigger`;
+        return triggerName(tableName);
+    }
+
+    /**
+     * The function that fills the tsvector column of a written row. search()
+     * reads in it which columns the index has and how their words are labelled
+     * (QueryLanguage/postgresSearch.js).
+     */
+    _ftsTriggerFunction(info, config) {
+        // $masterrecord$ dollar-quoted to avoid collision with any
+        // user-supplied content in column defaults.
+        return `CREATE OR REPLACE FUNCTION "${this._ftsTriggerFunctionName(info.tableName)}"() RETURNS trigger AS $masterrecord$
+BEGIN
+    NEW."${this._ftsColumnName()}" := ${vectorOf(info.columns, config, 'NEW.')};
+    RETURN NEW;
+END
+$masterrecord$ LANGUAGE plpgsql`;
     }
 
     /**
      * Build the DDL statements that create a Postgres tsvector full-text
      * index on a table. The strategy:
      *   1. Add a tsvector column (`__tsv` by default).
-     *   2. Backfill it from existing rows using to_tsvector('english', ...).
-     *   3. Create a GIN index on the column.
-     *   4. Create a BEFORE INSERT/UPDATE trigger that keeps __tsv in sync.
+     *   2. Create the function that fills it.
+     *   3. Backfill it from existing rows using to_tsvector('english', ...).
+     *   4. Create a GIN index on the column.
+     *   5. Create a BEFORE INSERT/UPDATE trigger that keeps __tsv in sync.
      *
      * @param {object} info
      * @param {string} info.tableName
-     * @param {string[]} info.columns - Source columns to concatenate into the tsvector.
+     * @param {string[]} info.columns - Source columns whose words go into the tsvector. A search in
+     *   some of them is quickest for the first three.
      * @param {string} [info.indexName] - Override the GIN index name.
      * @param {string} [info.config='english'] - Postgres text-search config.
      * @returns {string[]} Ordered list of DDL statements.
@@ -361,31 +380,16 @@ class migrationPostgresQuery {
         const fnName = this._ftsTriggerFunctionName(info.tableName);
         const trgName = this._ftsTriggerName(info.tableName);
 
-        // Concat for the existing-rows UPDATE (qualified by the column owner row).
-        const concatTable = info.columns
-            .map(c => `coalesce("${c}", '')`)
-            .join(` || ' ' || `);
-
-        // Concat for the trigger body — references NEW.<col>.
-        const concatNew = info.columns
-            .map(c => `coalesce(NEW."${c}", '')`)
-            .join(` || ' ' || `);
-
         return [
             // 1. Add the tsvector column if it doesn't exist
             `ALTER TABLE "${info.tableName}" ADD COLUMN IF NOT EXISTS "${tsvCol}" tsvector`,
-            // 2. Backfill existing rows
-            `UPDATE "${info.tableName}" SET "${tsvCol}" = to_tsvector('${cfg}', ${concatTable})`,
-            // 3. GIN index for fast @@ matching
+            // 2. Trigger function — before the backfill: when the trigger exists
+            //    already, that UPDATE runs it.
+            this._ftsTriggerFunction(info, cfg),
+            // 3. Backfill existing rows
+            `UPDATE "${info.tableName}" SET "${tsvCol}" = ${vectorOf(info.columns, cfg)}`,
+            // 4. GIN index for fast @@ matching
             `CREATE INDEX IF NOT EXISTS "${idxName}" ON "${info.tableName}" USING GIN ("${tsvCol}")`,
-            // 4. Trigger function — $masterrecord$ dollar-quoted to avoid
-            //    collision with any user-supplied content in column defaults.
-            `CREATE OR REPLACE FUNCTION "${fnName}"() RETURNS trigger AS $masterrecord$
-BEGIN
-    NEW."${tsvCol}" := to_tsvector('${cfg}', ${concatNew});
-    RETURN NEW;
-END
-$masterrecord$ LANGUAGE plpgsql`,
             // 5. Trigger — drop and recreate so config changes apply on re-run.
             `DROP TRIGGER IF EXISTS "${trgName}" ON "${info.tableName}"`,
             `CREATE TRIGGER "${trgName}" BEFORE INSERT OR UPDATE ON "${info.tableName}"
@@ -395,7 +399,9 @@ $masterrecord$ LANGUAGE plpgsql`,
 
     /**
      * Recompute the tsvector column of every existing row (what
-     * createFullTextIndex's backfill does). Needs the indexed columns.
+     * createFullTextIndex's backfill does), and the function that fills it for
+     * later ones: an index made before 1.56.0 gets its labels here. Needs the
+     * indexed columns.
      */
     rebuildFullTextIndex(info){
         if(!Array.isArray(info.columns) || info.columns.length === 0){
@@ -405,8 +411,10 @@ $masterrecord$ LANGUAGE plpgsql`,
         for(const c of info.columns){ if(!ident.test(c)) throw new Error(`rebuildFullTextIndex: '${c}' is not an identifier`); }
         const cfg = info.config || 'english';
         if(!ident.test(cfg)){ throw new Error(`rebuildFullTextIndex: '${cfg}' is not a text search configuration name`); }
-        const concat = info.columns.map(c => `coalesce("${c}", '')`).join(` || ' ' || `);
-        return [`UPDATE "${info.tableName}" SET "${this._ftsColumnName()}" = to_tsvector('${cfg}', ${concat})`];
+        return [
+            this._ftsTriggerFunction(info, cfg),
+            `UPDATE "${info.tableName}" SET "${this._ftsColumnName()}" = ${vectorOf(info.columns, cfg)}`,
+        ];
     }
 
     /**

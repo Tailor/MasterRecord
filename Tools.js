@@ -411,6 +411,28 @@ class Tools{
         return friendly;
     }
 
+    // A search in columns that the full-text index does not have, or, on MySQL, in columns that no FULLTEXT index has
+    // as its exact list. Each engine says it in its own way; null when `err` is something else.
+    static searchError(err, sql = ''){
+        const text = String((err && err.message) || err);
+        let message = null;
+        if(err && (err.errno === 1191 || err.code === 'ER_FT_MATCHING_KEY_NOT_FOUND')){
+            const match = /MATCH\(([^)]*)\)/.exec(err.sql || '');
+            const columns = match ? match[1].split(',').map(c => `'${c.replace(/^.*\.|`/g, '')}'`).join(', ') : '...';
+            message = `MySQL has no FULLTEXT index on exactly the columns this search names. Create one in a migration, beside the one you have: `
+                + `if (this.context.isMySQL) await this.createFullTextIndex({ tableName: '...', columns: [${columns}], indexName: '...' }).`;
+        }
+        const postgres = /masterrecord search outside the index: ([^"]*)/.exec(text);
+        if(postgres) message = `this search names a column that is not in the full-text index. The index has: ${postgres[1]}.`;
+        const sqlite = / MATCH \?/.test(sql) && /^no such column: (.+)$/.exec(text);
+        if(sqlite) message = `'${sqlite[1]}' is not a column of the full-text index. It is named in search({ in }), or the query text reads like a column filter (a:b, a-b): prefix: true takes the text as plain words.`;
+        if(!message) return null;
+        const friendly = new Error(`masterrecord: ${message} Original error: ${text}`);
+        friendly.cause = err;
+        friendly.code = err.code;
+        return friendly;
+    }
+
     // Escape a value for safe interpolation inside a single-quoted SQL string
     // literal. Doubling the single quote is the ANSI-standard escape and is
     // correct on SQLite, MySQL, and Postgres (with standard_conforming_strings,

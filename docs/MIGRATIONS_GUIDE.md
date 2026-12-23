@@ -387,7 +387,7 @@ export default AddMemoryDocFts;
 
 `createFullTextIndex(info)` accepts:
 - `tableName` (string, required)
-- `columns` (string[], required) — columns to index
+- `columns` (string[], required) — columns to index. A search may look in some of them; on PostgreSQL that is quickest with the first three, and MySQL needs [an index for each choice](FULL_TEXT_SEARCH.md#searching-some-of-the-columns) (1.56.0)
 - `indexName` (string, optional) — overrides the generated name (`idx_<table>_fts`)
 - `config` (string, optional) — Postgres-only `to_tsvector` config (defaults to `'english'`). Use `'simple'` when you search with `prefix: true` (1.52.0)
 
@@ -400,7 +400,8 @@ await this.rebuildFullTextIndex({ tableName: 'Document', columns: ['title', 'con
 ```
 
 SQLite runs FTS5 `'rebuild'`; PostgreSQL recomputes the tsvector column from `columns` (required there) and `config`,
-as creation does; MySQL needs nothing (a FULLTEXT index covers existing rows) and does nothing.
+as creation does. Without `config` it keeps the one of the index, and it brings an index made before 1.56.0 up to date:
+[a search in some of its columns](FULL_TEXT_SEARCH.md#searching-some-of-the-columns) is then quick too. MySQL needs nothing (a FULLTEXT index covers existing rows) and does nothing.
 
 Runtime querying uses the matching `.search({ in, query })` dbset method — see [FULL_TEXT_SEARCH.md](FULL_TEXT_SEARCH.md) for engine-specific query syntax and ranking caveats.
 

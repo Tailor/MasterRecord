@@ -2,8 +2,8 @@
 //
 // where() reads its values at once, but on PostgreSQL the engine that writes a
 // subquery's SQL exists only after the first connection. A subquery given in
-// the first query of a process is kept here and written when the context is
-// ready (context._ensureReady). Its parameters go after the ones already
+// the first query of a process is kept here and written when the query is asked
+// (each ending does it on its own copy). Its parameters go after the ones already
 // there, which PostgreSQL allows because they are numbered. The list is under
 // a symbol, so JSON.stringify(script), used for cache keys, does not see it.
 
@@ -12,6 +12,12 @@ const PENDING = Symbol('masterrecord.pendingSubqueries');
 /** Keep `sub` ({ script, entity, context }) for `token` of `script`. */
 export function keepSubquery(script, token, sub){
     (script[PENDING] ||= []).push({ token, ...sub });
+}
+
+/** Give `script`, a copy of another, a list of its own: writing the subqueries of one leaves the other's to write. */
+export function ownPending(script){
+    if(script[PENDING]) script[PENDING] = [...script[PENDING]];
+    return script;
 }
 
 /** Write the SQL of every subquery kept for `script`, inner ones first. */
