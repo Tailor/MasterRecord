@@ -252,10 +252,10 @@ In these cases a cached result stays old until its TTL is over or `endRequest()`
 - Raw SQL changed it: `db.execute('UPDATE …')`. Call `db.clearQueryCache()` after it
 - A related table changed. `db.Categories.include(c => c.Products).cache()` is dropped when `Categories` changes, not when `Products` changes. The same goes for a table used only in a subquery
 
-Do not use `.cache()` in these two cases:
+Since 1.55.0:
 
-- Inside a transaction. After a rollback, the cache still has the rows that were read in it
-- In a process with contexts for several databases or PostgreSQL schemas that have the same tables. The cache does not tell them apart, so a query can get the rows of the other database
+- Inside a transaction, `.cache()` reads from the database and keeps nothing, so a rollback leaves no wrong rows behind
+- Contexts for several databases or PostgreSQL schemas each have their own entries, also when their tables have the same names
 
 ---
 

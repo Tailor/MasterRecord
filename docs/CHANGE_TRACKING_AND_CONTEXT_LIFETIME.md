@@ -47,7 +47,7 @@ Tracking is the default. For read-only work, opt out so nothing is retained.
 
 | API | EF Core equivalent | Effect |
 |---|---|---|
-| `db.Model.asNoTracking().toList()` | `AsNoTracking()` | This query's results are **not** tracked, and neither are the related rows from `include()` (1.54.1). Changes to them are not saved, also not by `attach()` or `row.save()`: read the row again with tracking, or use `context.update()`. |
+| `db.Model.asNoTracking().toList()` | `AsNoTracking()` | This query's results are **not** tracked, and neither are the related rows from `include()` (1.54.1). `saveChanges()` does not see changes to them. `row.save()`, `row.delete()`, `attach()` and `remove()` do write (1.55.0). |
 | `db.Model.asTracking()...` | `AsTracking()` | Track this query even when the context defaults to no-tracking. |
 | `context.setQueryTrackingBehavior('no-track')` | `ChangeTracker.QueryTrackingBehavior = NoTracking` | Make **every** query no-tracking by default; opt back in per query with `asTracking()`. |
 | `context.setQueryTrackingBehavior('track')` | (default) | Queries track their results. |
@@ -251,14 +251,14 @@ db.on('tracked', …); db.on('stateChanged', …);
 
 ## Logging & diagnostics (EF's `LogTo` / `EnableSensitiveDataLogging`)
 
-By default only statements that failed and what a migration runs are logged, and parameter values are **redacted** (`?`) unless you opt in. To see every statement, turn `logSql` on and set the level to `debug`:
+By default only statements that failed and what a migration runs are logged, and parameter values are **redacted** (`?`) unless you opt in. To see every statement, turn `logSql` on:
 
 ```javascript
 import masterrecord from 'masterrecord';
 masterrecord.configureLogging({
     logger: myLogger,        // { debug, info, warn, error } — default console
     level: 'debug',          // min level
-    logSql: true,            // log every command, at level debug (or LOG_SQL=true, which does not set the level)
+    logSql: true,            // log every command (or LOG_SQL=true); alone it also sets the level to debug
     sensitiveData: false,    // show parameter values? (or MR_SENSITIVE_LOGGING=true)
     slowQueryMs: 250,        // warn on slow commands even when logSql is off (or MR_SLOW_QUERY_MS)
     migrations: true,        // log migration DDL at info (MR_SILENT_MIGRATIONS=true to silence)

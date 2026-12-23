@@ -1,5 +1,72 @@
 # MasterRecord Changelog
 
+## v1.55.0 — older faults that lost or mixed up data
+
+All of it was tested on SQLite, PostgreSQL 16 and MySQL 8.4.
+
+**Fixed: data that was lost or came from the wrong place, without an error**
+
+| | Before | Now |
+|---|---|---|
+| A `Date` object on a new row | saved as `NULL` | saved as ISO 8601 text in UTC, as in every other kind of write |
+| A `datetime()` column on PostgreSQL, and a `Date` in an update on PostgreSQL and MySQL | local time, so sorting and comparing went wrong | ISO text in UTC |
+| `created_at` as `date()`, `datetime()` or `timestamp()` without a value, on PostgreSQL | the insert failed | the current time |
+| A query filter in a `join()` | could test a column of the other table, so rows of another customer came back | tests its own table |
+| `.cache()` with two databases or PostgreSQL schemas | gave the rows of the other one | each has its own entries |
+| `.cache()` in a transaction | kept rows that a rollback took back | reads from the database and keeps nothing |
+| `schema: 'x'` on PostgreSQL | used a table of the same name in `public` | uses `x` only |
+| A partial index declared on the context or the class | made without its `where`, so a unique one held for every row | made with it |
+| `raw()` on an entity whose query filter has a value, on PostgreSQL | gave the rows of every tenant | throws: call `ignoreQueryFilters()` first |
+| `save()`, `delete()`, `attach()`, `remove()` with a row read by `asNoTracking()` | returned `true` and wrote nothing | write |
+| `bulkSeed()` with rows of different columns | dropped the columns that the first row lacks | keeps them; a column that is left out gets its default |
+| A saved child put into the `hasMany()` or `hasOne()` of a new parent | kept its old parent | gets the new one, in the same save |
+| A variable in a condition, `u => u.email == mail` | compared with the word `mail` and found nothing | throws, and says to write `$$` |
+| `u => u.active == true` on SQLite and MySQL | found nothing on SQLite, and the wrong rows on MySQL | finds the rows |
+| `take(undefined)` | returned no rows | throws |
+| `update-database-target` | kept the records of what it took back, so `update-database` never applied it again | takes the records along |
+| `add-migration-all` | left the snapshot, so the next migration held the same changes | moves it on, as `add-migration` does |
+| Seeds of a context | written into every new migration, so a row without a key was there twice | written once |
+
+**Also fixed**
+- `toObject()` sends no query. A relation that is not loaded is left out; a `manyToMany()` was in the object as a Promise. A class with a column called
+  `values` works.
+- `orderBy('name')` sorts by that column. Anything else that is no lambda throws before it reaches the database.
+- A quoted text in `like('m%')` finds its rows, and an unknown function in a condition throws an `Error` and not a string.
+- A foreign key declared as a column and by `belongsTo()` is one column, as the class declares it, and keeps its FOREIGN KEY.
+- `alterColumn()` on PostgreSQL converts the values, for example from text to a number.
+- On MySQL, a table whose name starts with a small letter (`ctx.tablePrefix = 'app_'`) can be read and saved.
+- The generated `down()` drops the indexes that `up()` made, drops children before parents, and with `generateDownMigrations` removes the seeds.
+- `enable-migrations-all` finds a context that imports `masterrecord/context`.
+- `error.context.providedConfig` shows `***` in place of the password.
+- Work on a closed context fails with "This context is closed", and `LOG_SQL=true` prints the statements by itself.
+
+**Changed: look at these before you update**
+- **Old dates.** Rows from before keep their text. On PostgreSQL this converts a `datetime()` column, and a second run changes nothing more:
+
+  ```sql
+  UPDATE "Event" SET "starts_at" = to_char("starts_at"::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+  WHERE "starts_at" ~ 'T.*[+-][0-9]{2}:[0-9]{2}$';
+  ```
+
+  On MySQL only a `Date` in an update was stored that way. Put in the offset that your server process had, here `-04:00`:
+
+  ```sql
+  UPDATE `Event` SET `starts_at` = CONCAT(REPLACE(LEFT(CONVERT_TZ(`starts_at`, '-04:00', '+00:00'), 23), ' ', 'T'), 'Z')
+  WHERE `starts_at` REGEXP '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:.]+$';
+  ```
+
+- A `Date` in a number, boolean, binary or uuid column throws. A number given to a `date()`, `datetime()` or `timestamp()` column is stored as ISO text
+  on PostgreSQL. A column that you made as a native `DATETIME` on MySQL refuses the `Z` of the ISO text.
+- `schema: 'x'` no longer looks in `public`. For a table or an extension there, write `searchPath: 'x,public'`.
+- A table that was made with a declared partial index still has the full one. Drop it and make it again in a migration. On MySQL, which has no
+  partial indexes, declaring one throws.
+- Conditions, `take()`, `orderBy()` and `raw()` throw where the tables above say so. Before, such a query gave no rows or the wrong ones.
+- `error.context.providedConfig` no longer carries secrets, so read them from your own settings.
+- `ctx.transaction()`, `save()` and queries on a closed context throw a `DatabaseConnectionError`; it was a `TypeError`.
+
+**Not fixed.** `remove-migration` leaves the snapshot as it is and now says so. `script` for an empty database, `update-database-restart`, cached rows in
+Redis, and a change that a hook makes between a new row's INSERT and the end of its save are as they were. The [guides](./docs/) say how to do without.
+
 ## v1.54.1 — `include()` works by itself; `mysql2` 3.25.0 or later, and MySQL passwords without TLS
 
 **Fixed: `include()`, on SQLite, PostgreSQL and MySQL.** `ctx.Author.include(a => a.Posts).toList()` threw "Cannot read properties of undefined"

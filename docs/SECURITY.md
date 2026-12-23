@@ -32,7 +32,7 @@ await ctx.User.take(req.query.limit ?? 20).skip(req.query.offset ?? 0).toList();
 
 - A non-negative integer (or a clean numeric string like `'25'`) is accepted.
 - Anything else (a value that appends extra SQL after the number, `-1`, `1.5`, `NaN`) **throws** before it can reach the SQL string — both at the `.take()`/`.skip()` setter and again at the engine boundary.
-- A missing value is not "no limit": `take(undefined)` returns no rows. Give a default, as above.
+- A missing value is not "no limit": `take(undefined)` throws (1.55.0; before, it returned no rows). Give a default, as above. `skip(undefined)` skips nothing.
 
 Clamp `limit` to a sane maximum in your own code to avoid unbounded result sets.
 
@@ -99,14 +99,14 @@ SQLite is a local file — protect it with filesystem permissions and disk encry
 
 ## 6. Credentials
 
-- masterrecord does not log connection passwords. An error about a wrong or missing database name does carry the settings in `error.context`, password included: do not send that object to a log or to a user.
+- masterrecord does not log connection passwords. An error about a wrong or missing database name carries the settings in `error.context`, with `***` in place of everything but the type, host, port, user, database and schema (1.55.0; before, the password was in it).
 - Keep DB credentials in environment config / secrets, not in source.
 - The log shows statements that failed and what migrations run, with `?` in place of values. `MR_SENSITIVE_LOGGING=true` or `configureLogging({ sensitiveData: true })` shows the values: keep that off in production. See [Logging](./CHANGE_TRACKING_AND_CONTEXT_LIFETIME.md#logging--diagnostics-efs-logto--enablesensitivedatalogging).
 - The `command` event always carries the real values in `params`.
 
 ## 7. Rows of other customers
 
-A [global query filter](./CHANGE_TRACKING_AND_CONTEXT_LIFETIME.md#global-query-filters-efs-hasqueryfilter) adds a condition such as `tenantId == …` to every query on an entity, its related rows included. It does not hold for `ctx.query()`, `ctx.execute()` and `.raw()` (a filter with a value makes `.raw()` throw; call `ignoreQueryFilters()` before it), nor for a row that `find()` takes from the context's memory. In a join, write it with the letter that the join uses for the table.
+A [global query filter](./CHANGE_TRACKING_AND_CONTEXT_LIFETIME.md#global-query-filters-efs-hasqueryfilter) adds a condition such as `tenantId == …` to every query on an entity, its related rows included. It does not hold for `ctx.query()` and `ctx.execute()`, nor for a row that `find()` takes from the context's memory. `.raw()` cannot add it, so it throws for an entity whose filter has a value: call `ignoreQueryFilters()` before it, and put the condition in your SQL. In a join the filter tests its own table, whatever letters the join and the filter use (1.55.0).
 
 ## 8. Schema / migration identifiers
 

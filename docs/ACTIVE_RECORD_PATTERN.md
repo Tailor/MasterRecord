@@ -457,7 +457,7 @@ db.User.add(added);
 await db.saveChanges();
 ```
 
-A row read with `asNoTracking()` is not tracked: `save()` on it returns `true` and writes nothing. Read the row without `asNoTracking()` when you want to change it.
+A row read with `asNoTracking()` is not tracked: `saveChanges()` does not see its changes. `row.save()` and `row.delete()` do write (1.55.0).
 
 ### 3. Async/await required
 

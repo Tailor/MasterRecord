@@ -340,8 +340,8 @@ SQLite and PostgreSQL; MySQL indexes use the column's collation and refuse one).
 (`(idempotency_key IS NOT NULL)` on PostgreSQL, the WHERE as written on SQLite). A string `where` is still passed on
 unchanged for older migrations; it is SQL text, so new code uses the condition.
 
-Write a partial index in the migration, after `createTable()`, and not on the context or the entity class: `createTable()` and `ensureCreated()`
-make a declared composite index without its `where`, so a unique one then holds for all rows.
+The same `where` works on an index that the context or the entity class declares (1.55.0). Before, `createTable()` and `ensureCreated()` made such an index
+without it, so a unique one held for all rows; a table that has it keeps it until a migration drops it and makes it again.
 
 ### Reading the schema (`ctx.database`)
 
@@ -469,7 +469,7 @@ Migrations are designed to fail loudly and be observable — there are no silent
 
 - **Generated migrations are self-contained.** `add-migration` bakes the full column spec into each `addColumn`/`dropColumn` (`await this.addColumn({ tableName, name, type, … })`), so a migration replays deterministically on every database regardless of how far the committed snapshot has advanced.
 - **Idempotent column ops.** `addColumn` skips if the column already exists (symmetric with `dropColumn`'s skip-if-gone and `createTable`'s `IF NOT EXISTS`), so re-running a migration — or applying one to a database that already has part of the schema — is safe. The existence check uses live introspection, which throws on a real error, so a genuine failure still aborts loudly.
-- **Indexes stay after a rollback.** The generated `down()` does not drop an index that `up()` made. Add `dropIndex` or `dropCompositeIndex` yourself.
+- **`down()` undoes the indexes too.** The generated `down()` drops the indexes that `up()` made and makes those again that it dropped (1.55.0).
 - **Loud failures.** `addColumn`/`dropColumn`/`alterColumn`/`dropNotNull` and the index operations throw on an incomplete operand or a context with no database; introspection (`tableExists`/`getTableInfo`) throws on a real error instead of masquerading as “table absent”; MySQL throws on partial-index `where`. A failed step aborts the migration rather than marking it applied.
 - **Observable DDL.** Every statement run by a migration is logged as `[masterrecord:migration] …`, **including in production**. Set `MR_SILENT_MIGRATIONS=true` to suppress it.
 
@@ -526,7 +526,7 @@ export default SeedUsers;
 
 Seeds are idempotent — re-running a migration won't create duplicate rows, because MasterRecord emits the database-native "insert or ignore" form (`INSERT OR IGNORE`, `INSERT IGNORE`, or `ON CONFLICT DO NOTHING`). This requires a unique constraint or primary key on the target table. On SQLite and MySQL the same form also leaves out, without an error, a row that breaks another rule, such as NOT NULL.
 
-Give every row of one `bulkSeed()` the same columns: the first row decides which are written.
+Rows of one `bulkSeed()` may have different columns: a column that a row leaves out gets its default (1.55.0). Rows next to each other with the same columns go in one INSERT, so sort them that way when there are many.
 
 Seeds declared on the context (`this.dbset(Role).seed([...])`) are written into the migrations that `add-migration` generates, see [Automatic seed data](../readme.md#automatic-seed-data).
 
@@ -605,9 +605,7 @@ Short names: `em` enable-migrations, `am` add-migration, `ud` update-database, `
 What to know before you use some of them:
 
 - `script` compares with the connected database, and its tables decide which statements it writes. Connect to a database in the same state as the one the SQL is for, and read the SQL first. On an empty database a script of more than one migration does not run as it is. `--idempotent` wraps each migration in a check; only PostgreSQL has it.
-- `add-migration-all` does not bring the snapshot up to date. Running it again, or `add-migration` afterwards, writes the same changes once more. Use `add-migration` for each context.
-- `enable-migrations-all` finds only context files that import from `'masterrecord'`, not from `'masterrecord/context'`.
-- `update-database-target <migrationFileName>` (`udt`) runs `down()` of the newer migrations but keeps their records, so `update-database` does not apply them again. Use [`ctx.database.migrate(name)`](#from-code), which does both.
+- `update-database-target <migrationFileName>` (`udt`) only goes back: it reverts the newer migrations and their records, and applies nothing (1.55.0; before, it kept the records). [`ctx.database.migrate(name)`](#from-code) goes both ways.
 - `update-database-restart` (`udr`) runs `up()` of every migration again and records nothing. Do not use it to apply migrations.
 
 Each migration is applied **atomically** (its DDL and its tracking-table row commit or roll back together) on SQLite and PostgreSQL; MySQL DDL implicitly commits, so a failed MySQL migration may leave earlier statements of that migration applied — re-run after fixing. A generated migration for a removed+added column with the same definition carries a `// POSSIBLE RENAME` advisory with the `renameColumn(...)` call to use instead of the data-destroying drop+add (like EF, renames are never guessed).
@@ -744,7 +742,7 @@ export default AddUserPreferences;
 ## Best practices
 
 1. **Always provide a `down` migration.** Even if it just reverses `createTable` with `dropTable`. It pays off the first time a migration needs to be rolled back.
-2. **Prefer `bulkSeed` over multiple `seed` calls.** It's one INSERT instead of N.
+2. **Prefer `bulkSeed` over multiple `seed` calls.** Rows with the same columns go in one INSERT instead of N.
 3. **Test migrations on every target database.** If your app supports MySQL and Postgres, run both sets of migrations in CI.
 4. **Keep migrations small and focused.** One logical change per migration file.
 5. **Never edit an already-applied migration.** Create a new migration that corrects or rolls back the earlier one.

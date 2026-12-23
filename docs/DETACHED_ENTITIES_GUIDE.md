@@ -376,7 +376,7 @@ Move an entity to this context and mark it as modified. Nothing is written until
 
 **Throws** for `null`, a plain object, and a row returned by `insert()`: these carry no model.
 
-An entity read with `asNoTracking()` can be attached, but its changes are not written. Read it without `asNoTracking()`, or use `update()`.
+An entity read with `asNoTracking()` can be attached too: from then on it is tracked, and the next `saveChanges()` writes it (1.55.0).
 
 **Example:**
 ```javascript
