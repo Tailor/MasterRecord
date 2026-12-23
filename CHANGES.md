@@ -4,7 +4,7 @@
 
 All of it was tested on SQLite, PostgreSQL 16 and MySQL 8.4.
 
-**Fixed: data that was lost or came from the wrong place, without an error**
+**Fixed: data that was lost, came from the wrong place or could not be saved**
 
 | | Before | Now |
 |---|---|---|
@@ -19,7 +19,7 @@ All of it was tested on SQLite, PostgreSQL 16 and MySQL 8.4.
 | `raw()` on an entity whose query filter has a value, on PostgreSQL | gave the rows of every tenant | throws: call `ignoreQueryFilters()` first |
 | `save()`, `delete()`, `attach()`, `remove()` with a row read by `asNoTracking()` | returned `true` and wrote nothing | write |
 | `bulkSeed()` with rows of different columns | dropped the columns that the first row lacks | keeps them; a column that is left out gets its default |
-| A saved child put into the `hasMany()` or `hasOne()` of a new parent | kept its old parent | gets the new one, in the same save |
+| A saved child put into the `hasMany()` or `hasOne()` of a new parent | the save failed on a duplicate key | gets the new parent, in the same save |
 | A variable in a condition, `u => u.email == mail` | compared with the word `mail` and found nothing | throws, and says to write `$$` |
 | `u => u.active == true` on SQLite and MySQL | found nothing on SQLite, and the wrong rows on MySQL | finds the rows |
 | `take(undefined)` | returned no rows | throws |
