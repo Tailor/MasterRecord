@@ -14,6 +14,7 @@
 🔹 **Fluent Query API** - Lambda-based queries with parameterized placeholders
 🔹 **Active Record Pattern** - Entities with `.save()`, `.delete()`, `.reload()` methods
 🔹 **Entity Serialization** - `.toObject()` and `.toJSON()` with circular reference protection
+🔹 **Transactions** - `transaction(fn)`, savepoints and isolation levels, the same on every engine
 🔹 **Lifecycle Hooks** - `beforeSave`, `afterSave`, `beforeDelete`, `afterDelete` hooks
 🔹 **Business Validation** - Built-in validators (required, email, length, pattern, custom)
 🔹 **Bulk Operations** - Efficient `bulkCreate`, `bulkUpdate`, `bulkDelete` APIs
@@ -40,7 +41,10 @@
 - [Quick Start](#quick-start)
 - [Database Configuration](#database-configuration)
 - [Entity Definitions](#entity-definitions)
+- [Relationships](#relationships)
 - [Querying](#querying)
+  - [Loading related rows](#loading-related-rows)
+  - [Chosen columns, joins and groups](#chosen-columns-joins-and-groups)
 - [Full-Text Search](#full-text-search)
 - [Entity Serialization](#entity-serialization)
   - [.toObject()](#toobjectoptions)
@@ -68,10 +72,12 @@
   - [Query Result Caching](#query-result-caching)
   - [Field Transformers](#field-transformers-advanced)
   - [Table Prefixes](#table-prefixes)
-  - [Transactions](#transactions-postgresql)
+  - [Transactions](#transactions)
+  - [Query plans and maintenance](#query-plans-and-maintenance-1480)
   - [Multi-Context Applications](#multi-context-applications)
   - [Raw SQL Queries](#raw-sql-queries)
 - [API Reference](#api-reference)
+- [Guides](#guides)
 - [Examples](#examples)
 - [Performance Tips](#performance-tips)
 - [Security](#security)
@@ -79,7 +85,7 @@
 
 ---
 
-## ⚠️ Best Practices (CRITICAL)
+## Best Practices (CRITICAL)
 
 ### 0. Scope your context per request (not a singleton)
 
@@ -87,37 +93,26 @@ A context is a **unit of work** and must be scoped **per request**, like an Enti
 
 ### 1. Creating Entity Instances
 
-**ALWAYS** use `context.Entity.new()` to create new entity instances:
+Use `context.Entity.new()` for a new row:
 
 ```javascript
-// ✅ CORRECT - Creates proper data instance with getters/setters
-const task = this._qaContext.QaTask.new();
-const annotation = this._qaContext.QaAnnotation.new();
-const project = this._qaContext.QaProject.new();
-
-task.name = "My Task";
-task.status = "active";
-await db.saveChanges();  // ✅ Saves correctly
-
-// ❌ WRONG - Creates schema definition object with function properties
-const task = new QaTask();  // task.name is a FUNCTION, not a property!
-
-task.name = "My Task";  // ❌ Doesn't work - name is a function
-await db.saveChanges();  // ❌ Error: "Type mismatch: Expected string, got function"
+const task = db.QaTask.new();
+task.name = 'My Task';
+task.status = 'active';
+await db.saveChanges();     // .new() has added it already
 ```
 
-**Why?**
-- `new Entity()` creates a **schema definition object** where properties are methods that define the schema
-- `context.Entity.new()` creates a **data instance** with proper getters/setters for storing values
-- Using `new Entity()` causes runtime errors: `"Type mismatch for Entity.field: Expected integer, got function with value undefined"`
+`add()` takes an instance of the class or a plain object, and saves the same row:
 
-**Error Example:**
-```
-Error: INSERT failed: Type mismatch for QaTask.name: Expected string, got function with value undefined
-    at SQLLiteEngine._buildSQLInsertObjectParameterized
+```javascript
+const task = new QaTask();
+task.name = 'My Task';
+db.QaTask.add(task);        // without add() a `new QaTask()` is never saved
+await db.saveChanges();
 ```
 
-**This error means:** You used `new Entity()` instead of `context.Entity.new()`
+Prefer `.new()`. In the class every field is a method that describes its column, so on a `new QaTask()` a field you have not set reads as
+that method, and `JSON.stringify()` throws. On a `.new()` row it reads `undefined`.
 
 ### 2. Saving Changes - ALWAYS use `await`
 
@@ -165,7 +160,7 @@ create(entity) {
 ```javascript
 // Entity Creation
 ✅ const user = db.User.new();           // CORRECT
-❌ const user = new User();              // WRONG - creates schema object
+⚠️ const user = new User();              // needs db.User.add(user), and an unset field reads as a function
 
 // Saving Data
 ✅ await db.saveChanges();               // CORRECT - waits for completion
@@ -239,7 +234,7 @@ MasterRecord supports **both** ORM patterns - choose what feels natural:
 ### Active Record Style (Recommended for beginners)
 ```javascript
 // Entity saves itself
-const user = db.User.findById(1);
+const user = await db.User.findById(1);
 user.name = 'Updated';
 await user.save();  // ✅ Entity knows how to save
 ```
@@ -247,12 +242,12 @@ await user.save();  // ✅ Entity knows how to save
 ### Entity Framework Style (Efficient for batch operations)
 ```javascript
 // Context saves all tracked entities
-const user = db.User.findById(1);
+const user = await db.User.findById(1);
 user.name = 'Updated';
 await db.saveChanges();  // ✅ Batch save
 ```
 
-**Read more:** [Active Record Pattern Guide](./ACTIVE_RECORD_PATTERN.md) | [Detached Entities Guide](./DETACHED_ENTITIES_GUIDE.md)
+**Read more:** [Active Record Pattern Guide](./docs/ACTIVE_RECORD_PATTERN.md) | [Detached Entities Guide](./docs/DETACHED_ENTITIES_GUIDE.md)
 
 ---
 
@@ -334,7 +329,7 @@ user.age = 28;
 await user.save();  // Entity saves itself!
 
 // Read with parameterized query
-const alice = db.User
+const alice = await db.User
     .where(u => u.email == $$, 'alice@example.com')
     .single();
 
@@ -702,6 +697,12 @@ const users = await db.User
 const users = await db.User
     .orderByDescending(u => u.created_at)
     .toList();
+
+// More than one column
+const users = await db.User
+    .orderBy(u => u.role)
+    .thenByDescending(u => u.created_at)
+    .toList();
 ```
 
 ### Pagination
@@ -769,6 +770,56 @@ const matching = await db.User
     .where(u => u.name.like($$), '%john%')
     .toList();
 ```
+
+### Loading related rows
+
+A relation loads when you read it (`await author.Posts`), one query for each row. For a list, load them together:
+
+```javascript
+const authors = await db.Author
+    .asSplitQuery()                 // before include(): one more query for each relation, not for each row
+    .include(a => a.Posts)
+    .toList();
+```
+
+Do not leave `asSplitQuery()` out: a plain `include()` of a `hasMany`, `hasOne` or `belongsTo` relation throws "Cannot read properties of undefined" on
+SQLite and MySQL (known fault, up to 1.54.0). `thenInclude(t => t.category)` loads the next level.
+
+### Chosen columns, joins and groups
+
+These read plain objects, which are not tracked:
+
+```javascript
+// Some columns, under names you choose; of a text column also its start or its length (1.47.0)
+const cards = await db.Post
+    .where(p => p.likes > $$, 0)
+    .orderByDescending(p => p.likes)
+    .take(20)
+    .pick('p => p.id', { name: 'p => p.title', preview: 'p => p.body.slice(0, 300)', size: 'p => p.body.length' })
+    .toList();
+
+// Two tables; leftJoin() keeps rows without a match
+const rows = await db.Post
+    .join(db.Author, p => p.author_id, a => a.id)
+    .where(p => p.likes >= $$, 3)
+    .orderBy(p => p.title)
+    .pick(p => p.title, { author: a => a.name })
+    .toList();
+
+// One value, or one row for each group
+const likes = await db.Post.where(p => p.author_id == $$, 1).sum('likes');      // also avg, min, max, countDistinct
+const perAuthor = await db.Post
+    .groupBy(p => p.author_id)
+    .aggregate({ posts: 'count', likes: ['sum', 'likes'] }, { having: { posts: ['>', 1] }, orderBy: [['posts', 'desc']] });
+
+// Rows that match another query
+const byAnn = await db.Post
+    .where(p => p.author_id.any($$), db.Author.where(a => a.name == $$, 'Ann').select(a => a.id))
+    .toList();
+```
+
+`join()`, `groupBy()` and `countDistinct()` need the foreign key as a column of the model (`author_id(db) { db.integer(); }`), next to the
+`belongsTo()`. Every method and option is in the [methods reference](./docs/METHODS_REFERENCE.md).
 
 ## Full-Text Search
 
@@ -1027,32 +1078,23 @@ class AppContext extends context {
 }
 ```
 
-### Transactions (PostgreSQL)
+### Transactions
+
+One `saveChanges()` is a transaction by itself. For more than one step, use `transaction(fn)`. It works the same on SQLite, PostgreSQL and MySQL:
 
 ```javascript
-import PostgresSyncConnect from 'masterrecord/postgresSyncConnect';
-
-const connection = new PostgresSyncConnect();
-await connection.connect(config);
-
-const result = await connection.transaction(async (client) => {
-    // Insert user
-    const userResult = await client.query(
-        'INSERT INTO User (name, email) VALUES ($1, $2) RETURNING id',
-        ['Alice', 'alice@example.com']
-    );
-
-    // Insert related record
-    await client.query(
-        'INSERT INTO Profile (user_id, bio) VALUES ($1, $2)',
-        [userResult.rows[0].id, 'Software Engineer']
-    );
-
-    return userResult.rows[0].id;
-});
-
-// Automatically commits on success, rolls back on error
+const orderId = await db.transaction(async () => {
+    const order = db.Order.new();
+    order.total = 100;
+    await db.saveChanges();                                        // order.id is set, nothing is permanent yet
+    await db.OrderLine.insert({ order_id: order.id, sku: 'A1' });
+    await db.Stock.where(s => s.sku == $$, 'A1').executeUpdate({ left: { decrement: 1 } });
+    return order.id;
+});     // commits; if the function throws, everything in it is undone and the error is yours
 ```
+
+Without a function: `await db.beginTransaction()`, then `await db.commit()` or `await db.rollback()`. Inside a transaction,
+`createSavepoint(name)`, `rollbackToSavepoint(name)` and `releaseSavepoint(name)` undo a part of it.
 
 ### Transaction options: isolation and SQLite's write lock (1.42.0)
 
@@ -1135,6 +1177,19 @@ db.injectFault({ op: 'write', times: Infinity, error: 'must not write' });   // 
 db.clearFaults();
 ```
 
+### Query plans and maintenance (1.48.0)
+
+```javascript
+// How the database runs each read the function sends, so a test can prove that an index is used
+const plans = await db.database.explain(() => db.Post.where(p => p.author_id == $$, 1).toList());
+plans[0].plan;                                      // the plan, in the engine's own words; also .sql and .params
+
+await db.database.analyze('Post');                  // refresh the planner's statistics after a large load
+await db.database.pragma('journal_mode', 'WAL');    // SQLite only: read or set a pragma
+```
+
+`masterrecord ensure-database AppContext` creates the database on PostgreSQL and MySQL when it is not there.
+
 ### Reading the schema (1.43.0)
 
 `ctx.database.listRelations()` (`[{ name, kind }]`: table, view, materialized view, foreign table), `listViews()`,
@@ -1173,8 +1228,8 @@ Caching is **opt-in** and **request-scoped** like Active Record. Use `.cache()` 
 const db = new AppContext();
 
 // DEFAULT: No caching (always hits database)
-const user = db.User.findById(1);  // DB query
-const user2 = db.User.findById(1);  // DB query again (no cache)
+const user = await db.User.findById(1);  // DB query
+const user2 = await db.User.findById(1);  // DB query again (no cache)
 
 // OPT-IN: Enable caching with .cache()
 const categories = await db.Categories.cache().toList();  // DB query, cached
@@ -1555,6 +1610,17 @@ await context.saveChanges()  // PostgreSQL, MySQL, SQLite (all async)
 context.EntityName.add(entity)
 context.remove(entity)
 
+// Write now, without the change tracker or saveChanges()
+await context.EntityName.insert(row)                       // one row or an array; returns what was stored
+await context.EntityName.upsert(rows, { on: ['email'], update: ['name'] })
+await context.EntityName.where(query, ...params).executeUpdate({ field: value })
+await context.EntityName.where(query, ...params).executeDelete()
+
+// Transactions
+await context.transaction(fn, options)
+await context.beginTransaction(options)                    // then commit() or rollback()
+context.inTransaction                                      // is the running code in this context's transaction?
+
 // Attach detached entities (like Entity Framework's Update())
 context.attach(entity)                        // Attach and mark as modified
 context.attach(entity, { field: value })      // Attach with specific changes
@@ -1580,17 +1646,27 @@ context.setQueryCacheEnabled(bool)   // Enable/disable caching
 .and(query, ...params)           // Add AND condition
 .orderBy(field)                  // Sort ascending
 .orderByDescending(field)        // Sort descending
+.thenBy(field)                   // Next sort column; also thenByDescending(field)
 .skip(number)                    // Skip N records
 .take(number)                    // Limit to N records
+.asSplitQuery()                  // Always before include(): loads each relation in a query of its own
 .include(relationship)           // Eager load
+.asNoTracking()                  // Read only: the context keeps nothing
+.search({ in, query })           // Full-text search
+.join(context.Other, key, key)   // Also leftJoin(); then pick()
+.pick(columns)                   // Plain objects with the columns you name
 .cache()                         // Enable caching for this query (opt-in)
 
 // Terminal methods (execute query - ALL REQUIRE AWAIT)
 await .toList()                  // Return array of all records
 await .single()                  // Return one or null
 await .first()                   // Return first or null
+await .last()                    // Return last or null
 await .count()                   // Return count
-await .any()                     // Return boolean
+await .any()                     // Return boolean, like exists()
+await .pluck(field)              // Return one column as an array
+await .sum(field)                // Also avg, min, max, countDistinct, sumLength
+await .groupBy(field).aggregate({ n: 'count' })   // One plain object for each group
 
 // Convenience methods (REQUIRE AWAIT)
 await .findById(id)              // Find by primary key
@@ -1604,6 +1680,9 @@ entity.clone()                   // Create a copy for duplication (synchronous)
 entity.toObject(options)         // Convert to plain JavaScript object (synchronous)
 entity.toJSON()                  // JSON.stringify compatibility (synchronous)
 ```
+
+These are the common ones. The [methods reference](./docs/METHODS_REFERENCE.md) has all of them, with the version each came in and its
+Entity Framework counterpart.
 
 ---
 
@@ -3221,7 +3300,7 @@ try {
 
 **Lifecycle Hooks:**
 
-Bulk operations execute lifecycle hooks for each entity:
+`bulkCreate()` runs the hooks of each row. `bulkUpdate()` and `bulkDelete()` run none:
 
 ```javascript
 class User {
@@ -3279,7 +3358,7 @@ async function demo() {
     console.log('Created user:', user.id);
 
     // READ
-    const alice = db.User
+    const alice = await db.User
         .where(u => u.email == $$, 'alice@example.com')
         .single();
     console.log('Found user:', alice.name);
@@ -3563,7 +3642,7 @@ async function getUser(userId) {
 
 ```bash
 # Error: Cannot find module 'pg'
-npm install pg@^8.17.2
+npm install pg
 
 # Error: Connection refused
 # Check PostgreSQL is running: sudo service postgresql status
@@ -3615,13 +3694,27 @@ db.User.where(u => u.age > $$ && u.status == $$, 25, 'active');
 // Solution: Check array has values before querying
 const ids = [1, 2, 3];
 if (ids.length > 0) {
-    db.User.where(u => $$.includes(u.id), ids).toList();
+    await db.User.where(u => $$.includes(u.id), ids).toList();
 }
 
 // Error: "Field X cannot be null"
 // Solution: Entity defines field as non-nullable
-user.name = null;  // Error if name is { nullable: false }
+user.name = null;  // Error if name is notNullable()
 ```
+
+## Guides
+
+- [Methods reference](./docs/METHODS_REFERENCE.md): every query and context method
+- [Change tracking and context lifetime](./docs/CHANGE_TRACKING_AND_CONTEXT_LIFETIME.md): one context for each request, pools, transactions
+- [belongsTo and foreign keys](./docs/belongsTo-relationships.md)
+- [Lists of values with `$$.includes()`](./docs/INCLUDES_CLARIFICATION.md)
+- [Active Record](./docs/ACTIVE_RECORD_PATTERN.md) and [detached entities](./docs/DETACHED_ENTITIES_GUIDE.md)
+- [Migrations](./docs/MIGRATIONS_GUIDE.md)
+- [Full-text search](./docs/FULL_TEXT_SEARCH.md)
+- [Query caching](./docs/QUERY_CACHING_GUIDE.md)
+- [PostgreSQL setup](./docs/POSTGRESQL_SETUP.md), with transactions on the driver itself
+- [Security](./docs/SECURITY.md)
+- [Troubleshooting](./docs/TROUBLESHOOTING.md)
 
 ## Changelog
 

@@ -57,7 +57,7 @@ context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 | `.toList()` | Execute and return **all** matching rows as an array (no implicit limit — use `.take(n)`/`.skip(n)` to page) | `.where(...).toList()` |
 | `.single()` | Execute and return one | `.where(...).single()` |
 | `.first()` | Execute and return first | `.where(...).first()` |
-| `.include(lambda)` | Eager load relationships | `.include(u => u.Posts)` |
+| `.asSplitQuery().include(lambda)` | Eager load relationships (a plain `include()` throws on SQLite and MySQL, up to 1.54.0) | `.asSplitQuery().include(u => u.Posts)` |
 | `.raw(sql)` | Execute raw SQL | `.raw("SELECT * FROM User")` |
 
 ### Query & context methods added in 1.6–1.12 (Entity Framework parity)
