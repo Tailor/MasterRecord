@@ -9,6 +9,14 @@
  *   HasCheckConstraint   -> db.check(sql, name)        -> [CONSTRAINT name] CHECK (<expr>)
  */
 
+import { types } from 'node:util';
+import { isoText } from '../Entity/dates.js';
+
+/** A seed value as the inside of a quoted SQL text; a Date in the form a save stores it. */
+export function seedText(value) {
+    return String(types.isDate(value) ? isoText(value, 'a seed') : value).replace(/'/g, "''");
+}
+
 // Defaults that may appear bare; any other expression is parenthesized
 // (SQLite and MySQL require it, Postgres accepts it). MySQL additionally
 // requires even CURRENT_TIMESTAMP to be parenthesized on TEXT/BLOB/JSON
@@ -48,6 +56,17 @@ export function assertDdlOptions(col) {
     if (col.defaultSql !== undefined && col.defaultSql !== null) throw new Error(`masterrecord: column '${col.name}' cannot have both computed() and defaultSql().`);
     if (col.primary) throw new Error(`masterrecord: computed column '${col.name}' cannot be the primary key.`);
     if (col.auto) throw new Error(`masterrecord: computed column '${col.name}' cannot be auto-increment.`);
+}
+
+/**
+ * Is this belongsTo field's foreign key declared as a column of the class too
+ * (`user_id(db){ db.integer(); }` next to `User(db){ db.belongsTo('User'); }`)?
+ * Then that column is the one to make, once, as it is declared.
+ */
+export function hasOwnColumn(table, key) {
+    const col = table[key];
+    return Boolean(col) && col.relationshipType === 'belongsTo' && Boolean(col.foreignKey) && col.foreignKey !== key
+        && Boolean(table[col.foreignKey]) && typeof table[col.foreignKey] === 'object';
 }
 
 /**

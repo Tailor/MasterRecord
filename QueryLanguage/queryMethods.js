@@ -9,6 +9,8 @@ import { readPicks, checkPart, pickSql, pickValue, readColumn } from './pickColu
 import { keepSubquery, moveParameters } from './pendingSubqueries.js';
 import { operationOf, upsertSql, SET_OPS } from './setterOps.js';
 import FieldTransformer from '../Entity/fieldTransformer.js';
+import { isDateColumn, postgresDateText } from '../Entity/dates.js';
+import { toObject } from '../Entity/plainObject.js';
 import insertManager from '../insertManager.js';
 import { isObject, relationOfColumn } from '../parentLinks.js';
 
@@ -42,14 +44,25 @@ function toCountNumber(value) {
 // direct SQL-injection vector. Coerce to a safe, non-negative integer and throw
 // loudly on anything else rather than letting it reach the SQL string.
 function validateRowCount(value, method){
-    if(value === null || value === undefined){
-        return 0; // treated as "not set"
+    // Nothing to skip is fine. Nothing to take is a value that got lost on its
+    // way: read as 0 it gave no rows, read as "no limit" it would give all.
+    if(value === null || value === undefined || value === ''){
+        if(method === 'skip') return 0;
+        throw new Error(`.take() requires a non-negative integer, received: ${JSON.stringify(value)}. For every row, leave .take() out.`);
     }
     const n = typeof value === 'number' ? value : Number(value);
     if(!Number.isInteger(n) || n < 0 || !Number.isSafeInteger(n)){
         throw new Error(`.${method}() requires a non-negative integer, received: ${JSON.stringify(value)}`);
     }
     return n;
+}
+
+/** The lambda of orderBy(): `'name'` is `r => r.name`. */
+function orderLambda(query, method){
+    const text = String(query);
+    if(/=>/.test(text)) return text;
+    if(/^\s*[A-Za-z_]\w*\s*$/.test(text)) return `r => r.${text.trim()}`;
+    throw new TypeError(`masterrecord: ${method}() takes a lambda such as r => r.name, or the name of one column, and got ${JSON.stringify(query)}.`);
 }
 
 /**
@@ -266,7 +279,9 @@ class queryMethods{
         // it is part of the type mapping, NOT a query filter — IgnoreQueryFilters
         // never removes it).
         const tph = this.__entity && this.__entity.__tph;
-        if (tph && tph.isDerived) {
+        // raw() sends the SQL as it was written: no condition can be added to it.
+        const raw = Boolean(this.__queryObject.script && this.__queryObject.script.raw);
+        if (tph && tph.isDerived && !raw) {
             const hasWhere = !!(this.__queryObject.script && this.__queryObject.script.where);
             if (hasWhere) this.and(`r => r.${tph.column} == $$`, tph.value);
             else this.where(`r => r.${tph.column} == $$`, tph.value);
@@ -282,6 +297,11 @@ class queryMethods{
             // Function args are resolved at query time with the context
             // (e.g. the current tenant id held on the context instance).
             const args = (f.args || []).map(a => (typeof a === 'function' ? a(ctx) : a));
+            if (raw) {
+                if (!args.length) continue;
+                throw new Error(`masterrecord: ${this.__entity.__name} has the query filter '${f.name || f.expr}', and raw() sends your SQL without it. `
+                    + 'Write its condition in the SQL and say so with ignoreQueryFilters() before raw().');
+            }
             const hasWhere = !!(this.__queryObject.script && this.__queryObject.script.where);
             if (hasWhere) this.and(f.expr, ...args);
             else this.where(f.expr, ...args);
@@ -584,11 +604,11 @@ class queryMethods{
         return { f, column };
     }
 
-    /** A value as the database stores it: field transformers, and 1/0 for booleans off PostgreSQL. */
+    /** A value as the database stores it: field transformers, a Date's stored form, and 1/0 for booleans off PostgreSQL. */
     __toDbValue(f, col, value){
-        let v = value;
-        if (FieldTransformer.hasTransformer(f)) v = FieldTransformer.toDatabase(v, f, this.__entity.__name, col);
-        if (typeof v === 'boolean' && !this.__context.isPostgres) v = v ? 1 : 0;
+        let v = FieldTransformer.toDatabase(value, f, this.__entity.__name, col);
+        if (this.__context.isPostgres) { if (isDateColumn(f)) v = postgresDateText(v) ?? v; }
+        else if (typeof v === 'boolean') v = v ? 1 : 0;
         return v;
     }
 
@@ -894,7 +914,7 @@ class queryMethods{
         await ctx._ensureReady();
         const run = async () => {
             const affected = await fn(ctx._SQLEngine);
-            ctx._queryCache.invalidateTable(this.__entity.__name);
+            ctx._tableChanged(this.__entity.__name);
             return affected;
         };
         try {
@@ -1183,14 +1203,14 @@ class queryMethods{
     }
 
     orderBy(query,  ...args){
-        let str = query.toString();
+        let str = orderLambda(query, 'orderBy');
         str = this.__validateAndCollectParameters(str, args, 'orderBy');
         this.__queryObject.orderBy(str, this.__entity.__name);
         return this;
     }
 
     orderByDescending(query,  ...args){
-        let str = query.toString();
+        let str = orderLambda(query, 'orderByDescending');
         str = this.__validateAndCollectParameters(str, args, 'orderByDescending');
         this.__queryObject.orderByDesc(str, this.__entity.__name);
         return this;
@@ -1765,6 +1785,32 @@ class queryMethods{
         return await q.single();
     }
 
+    /**
+     * This query in the cache: `result` when it is there, and what the read
+     * tells it. The key has the database, so contexts of two databases or
+     * PostgreSQL schemas never answer each other. In an open transaction the
+     * cache is left alone, both ways: the rows are not everybody's before the
+     * commit. `extra` tells the shapes of a row apart.
+     */
+    async __cached(extra){
+        const ctx = this.__context;
+        const cache = ctx._queryCache;
+        const script = this.__queryObject.script;
+        const table = this.__entity.__name;
+        const key = cache.generateKey(`${ctx._databaseId()}|${JSON.stringify(script)}${this.__includesKey()}${extra}`,
+            script.parameters ? script.parameters.getParams() : [], table);
+        let shared = !ctx.connectionInTransaction;
+        return {
+            // `await` so an async cache (RedisQueryCache) works: without it a
+            // Promise is always truthy and `.cache()` queries returned a
+            // Promise-of-entity instead of the entity.
+            result: shared ? await cache.get(key) : null,
+            // SQLite contexts share one connection: by now somebody else's transaction can be open on it.
+            reading: () => { shared = shared && !ctx.connectionInTransaction; },
+            keep: (result) => { if (shared && !ctx.connectionInTransaction) cache.set(key, result, table); },
+        };
+    }
+
     async single(){
         this.__applyQueryFilters();   // global query filters (soft delete / tenant)
         if(!this.__context._SQLEngine) await this.__context._ensureReady();   // the cache key needs the SQL of every subquery
@@ -1778,38 +1824,22 @@ class queryMethods{
             return (await this.__pickedRows())[0] ?? null;
         }
 
-        // Generate cache key
-        const tableName = this.__entity.__name;
-        const queryString = JSON.stringify(this.__queryObject.script) + this.__includesKey();
-        const params = this.__queryObject.script.parameters ? this.__queryObject.script.parameters.getParams() : [];
-        const cacheKey = this.__context._queryCache.generateKey(queryString, params, tableName);
-
         // Check cache first (if enabled for this query)
-        if (this.__useCache) {
-            // `await` so an async cache (RedisQueryCache) works: without it a
-            // Promise is always truthy and `.cache()` queries returned a
-            // Promise-of-entity instead of the entity.
-            const cached = await this.__context._queryCache.get(cacheKey);
-            if (cached) {
-                this.__reset();
-                // Cached entities already have methods - return directly
-                return cached;
-            }
+        const cache = this.__useCache ? await this.__cached('') : null;
+        if (cache && cache.result) {
+            this.__reset();
+            // Cached entities already have methods - return directly
+            return cache.result;
         }
 
         // Cache miss - execute query
         await this.__context._ensureReady();
         let result = null;
-        if(this.__context.isSQLite){
-            var entityValue = await this.__context._execWithRetry(() => this.__context._SQLEngine.get(this.__queryObject.script, this.__entity, this.__context));
-            result = this.__singleEntityBuilder(entityValue);
-        }
-        else if(this.__context.isMySQL){
-            var entityValue = await this.__context._execWithRetry(() => this.__context._SQLEngine.get(this.__queryObject.script, this.__entity, this.__context));
-            result = this.__singleEntityBuilder(entityValue);
-        }
-        else if(this.__context.isPostgres){
-            var entityValue = await this.__context._execWithRetry(() => this.__context._SQLEngine.get(this.__queryObject.script, this.__entity, this.__context));
+        if(this.__context.isSQLite || this.__context.isMySQL || this.__context.isPostgres){
+            const entityValue = await this.__context._execWithRetry(() => {
+                if (cache) cache.reading();
+                return this.__context._SQLEngine.get(this.__queryObject.script, this.__entity, this.__context);
+            });
             result = this.__singleEntityBuilder(entityValue);
         }
         else {
@@ -1826,9 +1856,7 @@ class queryMethods{
         // this set, or on a different context instance's cache entirely). This
         // is the "claimed idempotency key reads back empty" bug — re-run the
         // cheap lookup against the database instead of trusting a cached miss.
-        if (this.__useCache && result) {
-            this.__context._queryCache.set(cacheKey, result, tableName);
-        }
+        if (cache && result) cache.keep(result);
 
         this.__reset();
         return result;
@@ -1846,30 +1874,22 @@ class queryMethods{
         // and a select() projection under asNoTracking() ('rows').
         const plainMode = this.__plainModeFor();
 
-        // Generate cache key
-        const tableName = this.__entity.__name;
-        const queryString = JSON.stringify(this.__queryObject.script) + this.__includesKey() + (plainMode ? `#plain:${plainMode}` : '');
-        const params = this.__queryObject.script.parameters ? this.__queryObject.script.parameters.getParams() : [];
-        const cacheKey = this.__context._queryCache.generateKey(queryString, params, tableName);
-
         // Check cache first (if enabled for this query)
-        if (this.__useCache) {
-            // `await` so an async cache (RedisQueryCache) works: without it a
-            // Promise is always truthy and `.cache()` queries returned a
-            // Promise-of-entity instead of the entity.
-            const cached = await this.__context._queryCache.get(cacheKey);
-            if (cached) {
-                this.__reset();
-                // Cached entities already have methods - return array directly
-                return cached;
-            }
+        const cache = this.__useCache ? await this.__cached(plainMode ? `#plain:${plainMode}` : '') : null;
+        if (cache && cache.result) {
+            this.__reset();
+            // Cached entities already have methods - return array directly
+            return cache.result;
         }
 
         // Cache miss - execute query
         await this.__context._ensureReady();
         let result = [];
         if(this.__context.isSQLite || this.__context.isMySQL || this.__context.isPostgres){
-            const entityValue = await this.__context._execWithRetry(() => this.__context._SQLEngine.all(this.__queryObject.script, this.__entity, this.__context));
+            const entityValue = await this.__context._execWithRetry(() => {
+                if (cache) cache.reading();
+                return this.__context._SQLEngine.all(this.__queryObject.script, this.__entity, this.__context);
+            });
             let plain;
             if (plainMode === 'object') plain = plainObjects(entityValue, this.__entity);
             else if (plainMode === 'rows') plain = plainRows(entityValue, this.__entity);
@@ -1889,9 +1909,7 @@ class queryMethods{
         // writer's commit (or on a different context instance, whose cache the
         // writer's invalidateTable never touches) keeps serving empty. Skipping
         // empty sets means a "no rows yet" lookup always re-checks the database.
-        if (this.__useCache && result && result.length > 0) {
-            this.__context._queryCache.set(cacheKey, result, tableName);
-        }
+        if (cache && result && result.length > 0) cache.keep(result);
 
         this.__reset();
         return result;
@@ -2055,75 +2073,7 @@ class queryMethods{
         };
 
         // Convert entity to plain JavaScript object
-        newEntity.toObject = function(options = {}) {
-            const includeRelationships = options.includeRelationships !== false;
-            const depth = options.depth || 1;
-            const visited = options._visited || new WeakSet();
-
-            // Prevent circular reference infinite loops
-            if (visited.has(this)) {
-                return { __circular: true, __entityName: this.__name, id: this[this.__primaryKey] };
-            }
-            visited.add(this);
-
-            const plain = {};
-
-            // Iterate through entity definition
-            for (const fieldName in this.__entity) {
-                if (fieldName.startsWith('__')) continue;
-
-                const fieldDef = this.__entity[fieldName];
-                const isRelationship = fieldDef?.type === 'hasMany' ||
-                                       fieldDef?.type === 'hasOne' ||
-                                       fieldDef?.relationshipType === 'belongsTo';
-
-                // Skip relationships in this pass
-                if (!isRelationship) {
-                    try {
-                        plain[fieldName] = this[fieldName];
-                    } catch (_e) {
-                        // Skip fields that throw errors when accessed
-                    }
-                }
-            }
-
-            // Handle relationships recursively with depth limit and cycle detection
-            if (includeRelationships && depth > 0) {
-                for (const fieldName in this.__entity) {
-                    const fieldDef = this.__entity[fieldName];
-                    const isRelationship = fieldDef?.type === 'hasMany' ||
-                                           fieldDef?.type === 'hasOne' ||
-                                           fieldDef?.relationshipType === 'belongsTo';
-
-                    if (isRelationship) {
-                        try {
-                            const value = this[fieldName];
-
-                            if (Array.isArray(value)) {
-                                plain[fieldName] = value.map(item => {
-                                    if (item?.toObject && typeof item.toObject === 'function') {
-                                        return item.toObject({
-                                            depth: depth - 1,
-                                            _visited: visited
-                                        });
-                                    }
-                                    return item;
-                                });
-                            } else if (value?.toObject && typeof value.toObject === 'function') {
-                                plain[fieldName] = value.toObject({
-                                    depth: depth - 1,
-                                    _visited: visited
-                                });
-                            }
-                        } catch (_e) {
-                            // Skip relationships that throw errors when accessed
-                        }
-                    }
-                }
-            }
-
-            return plain;
-        };
+        newEntity.toObject = toObject;
 
         // JSON.stringify compatibility
         newEntity.toJSON = function() {
@@ -2300,6 +2250,7 @@ class queryMethods{
 
     remove(entityValue){
         entityValue.__state = "delete";
+        if (entityValue.__noTracking) entityValue.__noTracking = false;
         entityValue.__entity = this.__entity;
         entityValue.__context = this.__context;
         this.__context.__markDirty(entityValue);   // delete is dirty
@@ -2307,11 +2258,7 @@ class queryMethods{
 
     removeRange(entityValues){
         for (const property in entityValues) {
-            const entityValue = entityValues[property];
-            entityValue.__state = "delete";
-            entityValue.__entity = this.__entity;
-            entityValue.__context = this.__context;
-            this.__context.__markDirty(entityValue);   // delete is dirty
+            this.remove(entityValues[property]);
         }
     }
 

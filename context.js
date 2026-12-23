@@ -15,6 +15,7 @@
 
 // Core dependencies
 import { AsyncLocalStorage } from 'node:async_hooks';
+import crypto from 'node:crypto';
 import modelBuilder from './Entity/entityModelBuilder.js';
 import query from './QueryLanguage/queryMethods.js';
 import { writeSubqueries } from './QueryLanguage/pendingSubqueries.js';
@@ -158,7 +159,7 @@ function _poolKey(type, cfg) {
     // tables in the wrong schemas. Fold the resolved search_path into the key so
     // different-schema contexts get their own pool (same-schema contexts still
     // share one). MySQL needs nothing here — its "database" IS the schema and is
-    // already in the key. (`schema` and an equivalent `searchPath` resolve to the
+    // already in the key. (`schema: 'x'` and `searchPath: 'x'` resolve to the
     // same value, so they correctly share a pool.)
     if (type === 'postgres' || type === 'postgresql') {
         let searchPath = '';
@@ -345,6 +346,14 @@ class ConfigurationError extends ContextError {
     }
 }
 
+const SHOWN_SETTINGS = new Set(['type', 'host', 'port', 'user', 'database', 'schema', 'searchPath', 'tablePrefix']);
+
+/** Connection settings for an error, which often ends in a log: every setting by name, the values of the harmless ones only. */
+function shownSettings(settings) {
+    if (!settings || typeof settings !== 'object') return typeof settings;
+    return Object.fromEntries(Object.entries(settings).map(([k, v]) => [k, SHOWN_SETTINGS.has(k) || v === undefined || v === null ? v : '***']));
+}
+
 /**
  * Database connection errors
  */
@@ -453,6 +462,7 @@ class context {
 
     // Async readiness flag — set by _ensureReady() after _initPromise resolves
     _ready = false;
+    __closed = false;    // set by close()
 
     // Static shared cache - all context instances share the same cache
     static _sharedQueryCache = null;
@@ -548,6 +558,12 @@ class context {
         if (this._ready) return;
         if (this._initPromise) {
             await this._initPromise;
+        }
+        if (!this._SQLEngine && this.__closed) {
+            throw new DatabaseConnectionError(
+                `This context is closed (${this.constructor.name}). Make a new one for more work, or close it later.`,
+                this.isMySQL ? 'MySQL' : this.isPostgres ? 'PostgreSQL' : 'SQLite'
+            );
         }
         if (!this._SQLEngine) {
             const dbType = this.isMySQL ? 'MySQL' :
@@ -677,7 +693,7 @@ class context {
                 throw new DatabaseConnectionError(
                     'MySQL database name is required',
                     DB_TYPES.MYSQL,
-                    { providedConfig: env }
+                    { providedConfig: shownSettings(env) }
                 );
             }
 
@@ -789,7 +805,7 @@ class context {
                 throw new DatabaseConnectionError(
                     'PostgreSQL database name is required',
                     DB_TYPES.POSTGRES,
-                    { providedConfig: env }
+                    { providedConfig: shownSettings(env) }
                 );
             }
 
@@ -2902,6 +2918,7 @@ class context {
         }
 
         // Batch update operations
+        for (const row of unit.linked) if (!toUpdate.includes(row)) toUpdate.push(row);
         if (toUpdate.length > 0) {
             await this._processBatchUpdates(toUpdate, unit);
         }
@@ -3111,7 +3128,7 @@ class context {
         entities.forEach(unit.sending);
         if (entities.length === 1) {
             // Single insert - use existing insertManager (already sets ID)
-            const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities);
+            const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link);
             await insert.init(entities[0]);
         } else {
             // Batch insert. Two write paths used to disagree: the single-insert
@@ -3141,7 +3158,7 @@ class context {
 
             // Children-bearing entities: full single path (row + children).
             for (const entity of relationalEntities) {
-                const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities);
+                const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link);
                 await insert.init(entity);
             }
 
@@ -3149,7 +3166,7 @@ class context {
             if (flatEntities.length > 0) {
                 await this._bulkWithFallback('Bulk insert',
                     async () => {
-                        const manager = new insertManager(this._SQLEngine, this._isModelValid, this.__entities);
+                        const manager = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link);
                         const preparedModels = [];
                         for (const entity of flatEntities) {
                             preparedModels.push(await manager.prepareInsertModel(entity));
@@ -3173,7 +3190,7 @@ class context {
                     async () => {
                         // Fallback to individual inserts
                         for (const entity of flatEntities) {
-                            const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities);
+                            const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link);
                             await insert.init(entity);
                         }
                     }
@@ -3407,6 +3424,11 @@ class context {
         // Retry policy (EF EnableRetryOnFailure) wraps the whole unit of work:
         // a failed attempt rolled back and left entities dirty, so re-running
         // the flush is safe.
+        if (!this._SQLEngine && this.__closed && this.__dirtyEntities.size === 0) {
+            // A closed context let go of its rows: there is nothing to write, which is no error.
+            this._warnForeignDirty('saveChanges()');
+            return true;
+        }
         if (!this._SQLEngine) await this._ensureReady();
         return this._unitOfWork(() => this._execWithRetry(() => this._saveChangesExclusive()));
     }
@@ -3662,9 +3684,12 @@ class context {
         tx.scope.open = false;
         if (tx.outer) tx.outer.loose = null;
         const eng = tx.scope.engine;      // the context may be closed by now
+        const changed = tx.savepoint ? null : eng.__changedInTransaction;
+        if (changed) eng.__changedInTransaction = null;
         try {
             if (how === 'commit') await (tx.savepoint ? eng.releaseSavepoint(tx.savepoint) : eng.endTransaction());
             else await (tx.savepoint ? eng.rollbackToSavepoint(tx.savepoint) : eng.errorTransaction());
+            if (changed) for (const [cache, tables] of changed) for (const table of tables) cache.invalidateTable(table);
         } finally {
             this.__userTx = null;
             this._release(tx);
@@ -3913,6 +3938,12 @@ class context {
             joined: (e) => { join(e); changeSet.push(e); unit.capture(e); },
             /** The row is about to be written: what its hooks changed is part of this save. */
             sending: (e) => { const row = unit.rows.get(e); if (row) row.generation = e.__version || 0; },
+            /** Saved rows that a new row carries (`parent.Kids = [savedChild]`): they are updated in this save. */
+            linked: [],
+            link: (e) => {
+                unit.linked.push(e);
+                if (!unit.rows.has(e)) { changeSet.push(e); unit.capture(e); }
+            },
         };
         changeSet.forEach(unit.capture);
 
@@ -3944,7 +3975,7 @@ class context {
             }
 
             for (const tableName of affectedTables) {
-                this._queryCache.invalidateTable(tableName);
+                this._tableChanged(tableName);
             }
 
             this._reconcileFlushed(unit.rows);
@@ -4295,6 +4326,32 @@ class context {
     }
 
     /**
+     * Rows of a table changed: drop its cached results. In an open transaction
+     * they are dropped once more when it commits: until then others read, and
+     * cache, the rows as they were.
+     */
+    _tableChanged(tableName) {
+        this._queryCache.invalidateTable(tableName);
+        if (!this.connectionInTransaction) return;
+        const changed = this._SQLEngine.__changedInTransaction ||= new Map();
+        if (!changed.has(this._queryCache)) changed.set(this._queryCache, new Set());
+        changed.get(this._queryCache).add(tableName);
+    }
+
+    /** Names the database this context reads (the file, or the server's database and schemas) in the cache of the process, or in one that several processes share. */
+    _databaseId() {
+        const engine = this._SQLEngine;
+        if (!engine.__databaseId) {
+            for (const [key, entry] of _pools) {
+                // A file at the same path can be a new one; a database in memory is nobody else's.
+                if (entry.engine === engine && entry.fileId !== null) engine.__databaseId = `${key}#${entry.fileId || ''}`;
+            }
+            engine.__databaseId ||= crypto.randomUUID();
+        }
+        return engine.__databaseId;
+    }
+
+    /**
      * Bulk create multiple entities at once
      *
      * Creates multiple entity instances and saves them in a single batch operation.
@@ -4426,7 +4483,7 @@ class context {
         const pk = tools.getPrimaryKeyObject(EntityClass.__entity) || 'id';
         const run = async () => {
             const result = await this._SQLEngine.bulkDelete(tableName, ids, pk);
-            this._queryCache.invalidateTable(tableName);
+            this._tableChanged(tableName);
             return (typeof this._SQLEngine.affectedRows === 'function') ? this._SQLEngine.affectedRows(result) : ids.length;
         };
         return this._unitOfWork(run);
@@ -4491,6 +4548,9 @@ class context {
         // only when the context object itself is garbage-collected. This is what
         // makes scoped contexts the bounded-memory answer.
         this.__clearTracked();
+        // Whatever is asked of it from here on says that it is closed.
+        this._ready = false;
+        this.__closed = true;
 
         // Deregister from the live-context registry so it stops appearing in
         // cross-context checks and doesn't linger until GC.
@@ -4732,8 +4792,10 @@ class context {
             if (typeof previous.__unindexIdentity === 'function') previous.__unindexIdentity(entity);
         }
 
-        // Mark entity as modified
+        // Mark entity as modified. A row that was read without tracking is
+        // tracked from here on: that is what attaching it asks for.
         entity.__state = 'modified';
+        if (entity.__noTracking) entity.__noTracking = false;
 
         // If specific changes provided, mark only those fields as dirty
         if (changes && typeof changes === 'object') {
@@ -4918,7 +4980,8 @@ class context {
      * the change set and therefore always flushed.
      *
      * No-tracking entities (AsNoTracking query results) are intentionally ignored
-     * — like EF, mutating a no-tracking entity does not enqueue a write.
+     * — like EF, mutating a no-tracking entity does not enqueue a write. What asks
+     * for one (its save() and delete(), attach(), remove()) takes the mark off first.
      */
     __markDirty(model) {
         if (!model || model.__noTracking) return model;

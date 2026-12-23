@@ -20,12 +20,12 @@ class QueryCache {
 
     /**
      * Generate deterministic cache key from query + params
-     * Like Hibernate's query cache regions
+     * Like Hibernate's query cache regions. The query is taken as it is: its
+     * letter case and spaces can be those of a value ('Ann' is not 'ann').
      */
     generateKey(query, params, tableName) {
-        const normalizedQuery = query.trim().toLowerCase().replace(/\s+/g, ' ');
         const keyData = {
-            query: normalizedQuery,
+            query,
             params: params || [],
             table: tableName
         };

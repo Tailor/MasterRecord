@@ -2,6 +2,9 @@
 // Version 1.0.0
 // Provides SQL injection protection through proper parameterization
 
+import { types } from 'node:util';
+import { isoText } from '../Entity/dates.js';
+
 class QueryParameters {
     constructor() {
         this.params = [];
@@ -25,6 +28,9 @@ class QueryParameters {
         if (ArrayBuffer.isView(value) && !Buffer.isBuffer(value)) {
             value = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
         }
+
+        // A Date is compared in the form it is stored in, whatever the driver makes of one.
+        if (types.isDate(value)) value = isoText(value);
 
         // Add to parameters array
         this.params.push(value);

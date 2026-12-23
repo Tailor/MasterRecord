@@ -131,6 +131,17 @@ class Migrator {
     }
 
     /**
+     * Revert every applied migration that is newer than `targetMigration`, and its
+     * record, newest first. Unlike migrate(target) it applies nothing.
+     * @returns {Promise<string[]>} The migrations it reverted
+     */
+    async revertTo(targetMigration) {
+        const { migrationsToRevert } = await this.plan(targetMigration);
+        for (const id of migrationsToRevert) await this._executeMigration(id, 'down');
+        return migrationsToRevert;
+    }
+
+    /**
      * Run one migration and record it, atomically where the engine allows it
      * (EF applies each migration in its own transaction; MySQL autocommits DDL).
      */
@@ -139,6 +150,7 @@ class Migrator {
         if (!file) throw new Error(`masterrecord: migration '${id}' was recorded or planned but its file is missing.`);
         const MigrationCtor = await this._loadMigration(file);
         const instance = new MigrationCtor(this.dependencies.contextCtor);
+        if (typeof instance[direction] !== 'function') throw new Error(`masterrecord: migration '${id}' has no ${direction}().`);
         const ctx = (instance && instance.context) ? instance.context : this.context;
         const tableObj = await this._tableObject();
 
@@ -302,7 +314,7 @@ class Migrator {
         const { default: Migration } = await import('./migrations.js');
         const helper = new Migration();
         const cleanEntities = helper.cleanEntities(this.context.__entities);
-        return helper.hasChanges(snapshot.schema, cleanEntities, this.context.__contextSeedData || {});
+        return helper.hasChanges(snapshot.schema, cleanEntities, this.context.__contextSeedData || {}, snapshot.seedData);
     }
 
     /**

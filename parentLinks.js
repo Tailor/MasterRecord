@@ -62,6 +62,11 @@ export function linkToOwner(ownerDef, childDef, list) {
     return toOwner[0] || parents.find(r => r.column === list.foreignKey) || null;
 }
 
+/** A row that a query gave or a save wrote: it is in the database, and is changed there, not inserted. */
+export function isSavedRow(row) {
+    return row.__state === 'track' || row.__state === 'modified';
+}
+
 // Row -> foreign-key column -> the parent object that was assigned there, and the key put in its place.
 const takenKeys = new WeakMap();
 

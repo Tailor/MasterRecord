@@ -51,7 +51,7 @@ await context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 | `.remove(entity)` | Track entity for DELETE | `context.User.remove(user);` |
 | `.where(lambda, ...args)` | Filter query. A second `where()` adds its condition with AND | `context.User.where(u => u.id == $$, 1)` |
 | `.and(lambda, ...args)` | Add AND condition | `.where(...).and(u => u.active == $$, true)` |
-| `.orderBy(lambda)` | Sort ascending. It takes a lambda, not a bare column name | `.orderBy(u => u.name)` |
+| `.orderBy(lambda)` | Sort ascending. It takes a lambda or the name of one column, `'name'` (1.55.0) | `.orderBy(u => u.name)` |
 | `.orderByDescending(lambda)` | Sort descending | `.orderByDescending(u => u.created_at)` |
 | `.take(n)` | Limit results; `take(0)` reads none (1.47.0) | `.take(10)` |
 | `.skip(n)` | Offset results | `.skip(20)` |
@@ -60,7 +60,7 @@ await context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 | `.single()` | Execute and return one, or `null` | `.where(...).single()` |
 | `.first()` / `.last()` | First or last row in the query's own order, or by primary key without one; `null` when nothing matches (1.48.0) | `.where(...).first()` |
 | `.include(lambda)` | Load a relation together with the rows: `belongsTo`, `hasOne`, `hasMany`, `hasManyThrough`, `manyToMany`. One more query for each relation, not for each row (1.54.1) | `.include(u => u.Posts)` |
-| `.raw(sql)` | Read this entity's rows with SQL of your own, sent as it is | `.raw("SELECT * FROM User")` |
+| `.raw(sql)` | Read this entity's rows with SQL of your own, sent as it is. With a query filter that has a value, call `ignoreQueryFilters()` first | `.raw("SELECT * FROM User")` |
 
 ### Query & context methods with their Entity Framework counterparts
 
@@ -173,7 +173,7 @@ A row of a query, and a new row once it is saved, has these methods.
 | `await row.delete()` | Mark it for deletion and save |
 | `await row.reload()` | Read the columns again; unsaved changes are gone |
 | `row.clone()` | A new row with the same columns, without the key; it is saved with the next save |
-| `row.toObject({ includeRelationships, depth })` | A plain object with the columns and the relations. Load the relations first, see [Entity serialization](../readme.md#toobjectoptions). A foreign key made by `belongsTo()` is not in it: read `row.author_id` |
+| `row.toObject({ includeRelationships, depth })` | A plain object with the columns and the relations. Only the relations that are loaded, see [Entity serialization](../readme.md#toobjectoptions). A foreign key made by `belongsTo()` is not in it: read `row.author_id` |
 | `row.toJSON()` | `toObject()` without relations, used by `JSON.stringify()` |
 
 ### More context methods
@@ -189,7 +189,7 @@ A row of a query, and a new row once it is saved, has these methods.
 | `ctx.query(sql, params)` / `ctx.execute(sql, params)` | SQL of your own. A SELECT returns an array of rows. Placeholders are the engine's: `?` on SQLite and MySQL, `$1` on PostgreSQL |
 | `ctx.bulkCreate('Card', rows)` | New rows in one save, with hooks. Returns them with their keys |
 | `ctx.bulkDelete('Card', ids)` | One DELETE, without hooks. Returns the number of rows |
-| `ctx.attach(row, [changes])` / `ctx.attachAll(rows)` | Take a row of another context over and mark it as changed. A row read with `asNoTracking()` is not written |
+| `ctx.attach(row, [changes])` / `ctx.attachAll(rows)` | Take a row of another context, or one read with `asNoTracking()`, and mark it as changed: the next `saveChanges()` writes it |
 | `await ctx.update('Card', id, changes)` | Read a row and set the fields; `saveChanges()` writes them |
 | `ctx.detach(row)` | Stop tracking a row and forget its changes |
 | `ctx.linkNavigation(row, 'tags', tag)` / `await ctx.unlinkNavigation(row, 'tags', tag)` | What `entry(row).collection('tags').add()` and `.remove()` do |
@@ -245,7 +245,7 @@ A `belongsTo()` and a `hasOne()` are required until you add `nullable()`.
 |----------|-------------|
 | `NODE_ENV`, or `master` | Picks `env.<name>.json` |
 | `MASTERRECORD_CONNECTION_OVERRIDE` | The connection as JSON, instead of the file; what `--connection` sets |
-| `LOG_SQL=true` | Log every statement. They have the level `debug`, so also call `configureLogging({ level: 'debug' })` |
+| `LOG_SQL=true` | Log every statement. They have the level `debug`, which it turns on (1.55.0) |
 | `MR_SENSITIVE_LOGGING=true` | Show values in the log; without it each is `?` |
 | `MR_SLOW_QUERY_MS=250` | Warn about slower statements |
 | `MR_SILENT_MIGRATIONS=true` | Do not log what a migration runs |
@@ -267,8 +267,8 @@ A `belongsTo()` and a `hasOne()` are required until you add `nullable()`.
 
 Next to these a condition can hold: `==`, `!=`, `<`, `<=`, `>`, `>=` between a column and `$$`, a number, a text in quotes,
 `null` or another column of the row; `+`, `-` and `*` over them (1.37.0); `&&`, `||`, `!` and brackets. Anything else, such as
-`u.email.toLowerCase()`, throws: a condition is read as text and never run as JavaScript. For the same reason a variable cannot stand in it: `u => u.name == name` looks for the
-word `name`. Write `$$` and pass the variable. Pass `true` and `false` that way too: written in the condition, they find no row on SQLite.
+`u.email.toLowerCase()`, throws: a condition is read as text and never run as JavaScript. For the same reason a variable cannot stand in it: `u => u.name == name`
+throws (1.55.0). Write `$$` and pass the variable. Numbers, quoted text, `true`, `false` and `null` can stand in it.
 
 Conditions may nest to any depth: `a && (b || (c && !(d || e)))` (1.46.0). Precedence is JavaScript's: `!`, then `&&`, then `||`. As in SQL, a comparison with a `null` column is neither true nor false, so `!(u.age == $$)` leaves out rows whose `age` is null, like `u.age != $$`.
 

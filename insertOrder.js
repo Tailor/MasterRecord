@@ -12,7 +12,7 @@
  * row's UPDATE.
  */
 import tools from './Tools.js';
-import { changedRelations, isKey, isObject, isThenable, linkToOwner, parentOf, refuseNonParent, relationsOf } from './parentLinks.js';
+import { changedRelations, isKey, isObject, isSavedRow, isThenable, linkToOwner, parentOf, refuseNonParent, relationsOf } from './parentLinks.js';
 
 const nameOf = (row) => (row.__entity && row.__entity.__tph ? row.__entity.__tph.typeName : row.__entity && row.__entity.__name) || 'row';
 
@@ -44,7 +44,7 @@ function family(context, root) {
                 if (!isObject(child)) continue;
                 const isOwnRow = (child.__state === 'insert' && child.__ID != null) || isKey(tools.dataValue(child, tools.getPrimaryKeyObject(set.__entity)));
                 if (col.implicitJoin && isOwnRow) targets.push(child);
-                else visit(child, set.__entity, col.implicitJoin ? null : linkToOwner(def, set.__entity, col)?.field);
+                else if (!isSavedRow(child)) visit(child, set.__entity, col.implicitJoin ? null : linkToOwner(def, set.__entity, col)?.field);
             }
         }
     };

@@ -8,6 +8,7 @@ import sqlquery from './migrationMySQLQuery.js';
 import postgresQuery from './migrationPostgresQuery.js';
 import { _poolKey } from '../context.js';
 import { normalizeDropNotNullSpec, sqliteDropNotNull, mysqlDropNotNull, postgresDropNotNull } from './dropNotNull.js';
+import { hasOwnColumn } from './ddlClauses.js';
 import { normalizeGuardSpec, createGuardStatements, dropGuardStatements, normalizeIndexPredicate, predicateSql } from './guards.js';
 
 const { Pool } = pg;
@@ -424,6 +425,17 @@ class schema{
             if(this.context._SQLEngine.tableExists && await this.context._SQLEngine.tableExists(tableName)){
                 await this.syncTable(table);
             } else {
+                // A declared index the engine refuses (a `where` on MySQL) fails
+                // before the table is made, not after it.
+                const compositeIndexes = (table.__compositeIndexes || []).map(({ name, columns, unique, where }) =>
+                    ({ tableName, columns, indexName: name, unique, where }));
+                for(const index of compositeIndexes){
+                    const checked = this._indexWithPredicate(index);
+                    if(this.context.isMySQL) new sqlquery().createCompositeIndex(checked);
+                }
+
+                await this._prepareOwnSchema(tableName);
+
                 // Resolve FOREIGN KEY constraints for this table's belongsTo
                 // columns (EF always creates FK constraints for relationships).
                 // SQLite: emitted inline in CREATE TABLE (it cannot ADD
@@ -488,20 +500,27 @@ class schema{
                 }
 
                 // Create composite indexes
-                if (table.__compositeIndexes) {
-                    for(const compositeIdx of table.__compositeIndexes){
-                        const indexInfo = {
-                            tableName: tableName,
-                            columns: compositeIdx.columns,
-                            indexName: compositeIdx.name,
-                            unique: compositeIdx.unique
-                        };
-                        await this.createCompositeIndex(indexInfo);
-                    }
-                }
+                for(const index of compositeIndexes) await this.createCompositeIndex(index);
             }
         }else{
             console.log("Table that you're trying to create is undefined. Please check if there are any changes that need to be made");
+        }
+    }
+
+    /**
+     * PostgreSQL with `schema: 'x'`: the schema is there (an open connection can
+     * outlive it), and the table is made in it. Until 1.54.1 the context used the
+     * one of the same name in `public`: say so when there is one, because an app
+     * that kept its rows there starts with an empty table here.
+     */
+    async _prepareOwnSchema(tableName){
+        const schemaName = this.context.isPostgres && this.context._SQLEngine.ownSchema;
+        if(!schemaName) return;
+        await this.context._SQLEngine.query(`CREATE SCHEMA IF NOT EXISTS "${schemaName}"`);
+        if(process.env.MR_SILENT_MIGRATIONS === 'true') return;
+        const found = await this.context._SQLEngine.query("SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = $1", [tableName]);
+        if(found.length){
+            console.log(`[masterrecord:migration] '${tableName}' is made in the schema '${schemaName}'; 'public' has a table of that name too, which this context no longer uses (searchPath: '${schemaName},public' uses it).`);
         }
     }
 
@@ -522,7 +541,7 @@ class schema{
                 // Skip if missing name/type (not a valid column definition)
                 if(!col.name || !col.type) continue;
                 // Skip relationships
-                if(col.type === 'hasOne' || col.type === 'hasMany' || col.type === 'hasManyThrough') continue;
+                if(col.type === 'hasOne' || col.type === 'hasMany' || col.type === 'hasManyThrough' || hasOwnColumn(table, key)) continue;
                 const colName = (col.relationshipType === 'belongsTo' && col.foreignKey) ? col.foreignKey : col.name;
                 if(!existingNames.has(colName)){
                     // add column — carry the WHOLE definition, not just the
@@ -569,7 +588,7 @@ class schema{
             if(typeof table[key] === 'object' && !Array.isArray(table[key])){
                 const col = table[key];
                 if(!col.name || !col.type) continue;
-                if(col.type === 'hasOne' || col.type === 'hasMany' || col.type === 'hasManyThrough') continue;
+                if(col.type === 'hasOne' || col.type === 'hasMany' || col.type === 'hasManyThrough' || hasOwnColumn(table, key)) continue;
                 const colName = (col.relationshipType === 'belongsTo' && col.foreignKey) ? col.foreignKey : col.name;
                 desiredCols.push({ name: colName, col });
             }
@@ -1340,13 +1359,27 @@ class schema{
     }
 
     /**
-     * Bulk seed data insertion (more efficient for multiple rows)
+     * Bulk seed data insertion (more efficient for multiple rows). Rows next to
+     * each other that name the same columns go in one INSERT, so every row
+     * writes its own columns and the others get the column's default.
      * @param {string} tableName - Name of the table
      * @param {Array} rows - Array of data objects
      */
     async bulkSeed(tableName, rows){
         if(!tableName || !rows || rows.length === 0){ return; }
         await this._readyFor('bulkSeed');
+
+        const columnsOf = (row) => Object.keys(row).filter(k => !k.startsWith('__')).sort().join();
+        let from = 0;
+        for(let at = 1; at <= rows.length; at++){
+            if(at < rows.length && columnsOf(rows[at]) === columnsOf(rows[from])) continue;
+            await this._insertSeeds(tableName, rows.slice(from, at));
+            from = at;
+        }
+    }
+
+    /** One INSERT for rows that name the same columns. */
+    async _insertSeeds(tableName, rows){
 
         if(this.context.isSQLite){
                         var queryBuilder = new sqliteQuery();

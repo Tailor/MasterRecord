@@ -1,6 +1,6 @@
 # MasterRecord vs. Entity Framework Core — Gap Analysis
 
-This page compares MasterRecord 1.54.1 with Entity Framework Core 10. The first part is the state today. The [analysis](#the-analysis-of-15) below it was written for 1.5 and explains why each feature was built; its "MISSING" and its line numbers are about 1.5.
+This page compares MasterRecord 1.55.0 with Entity Framework Core 10. The first part is the state today. The [analysis](#the-analysis-of-15) below it was written for 1.5 and explains why each feature was built; its "MISSING" and its line numbers are about 1.5.
 
 ## Where MasterRecord has a counterpart
 

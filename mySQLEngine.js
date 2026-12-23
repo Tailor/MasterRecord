@@ -3,6 +3,7 @@ import { setClause } from './QueryLanguage/setterOps.js';
 import { isLikeFunc, likeSql } from './QueryLanguage/likeSql.js';
 import { arithSql } from './QueryLanguage/arithSql.js';
 import { groupSql } from './QueryLanguage/conditionTree.js';
+import { booleanSql } from './QueryLanguage/literalSql.js';
 import { hasTake } from './QueryLanguage/queryScript.js';
 import { aggregateSql } from './QueryLanguage/aggregateSql.js';
 import tools from './Tools.js';
@@ -691,6 +692,9 @@ class MySQLEngine {
             if (isPlaceholder) {
                 return `${ent}.${$that._qi(field)} ${func} ${arg}`;
             }
+            if (typeof arg === 'boolean') {
+                return `${ent}.${$that._qi(field)} ${func} ${booleanSql(arg, mainQuery[field], 'mysql')}`;
+            }
             const safeArg = (typeof arg === 'string' || arg instanceof String)
                 ? $that._santizeSingleQuotes(arg, { entityName: ent, fieldName: field })
                 : String(arg);
@@ -713,7 +717,8 @@ class MySQLEngine {
     getEntity(name, maps) {
         for (const item in maps) {
             const map = maps[item];
-            if (tools.capitalizeFirstLetter(name) === map.name) {
+            // A table may start with a small letter: a tablePrefix, or dbset(Row, 'rows').
+            if (tools.capitalizeFirstLetter(name) === tools.capitalizeFirstLetter(map.name)) {
                 return map.entity;
             }
         }

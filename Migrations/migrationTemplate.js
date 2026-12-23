@@ -178,12 +178,14 @@ export default ${this.name};
     }
 
     dropCompositeIndex(type, indexInfo){
-        const indexInfoStr = JSON.stringify({
+        const baked = {
             tableName: indexInfo.tableName,
             columns: indexInfo.columns,
             indexName: indexInfo.indexName,
             unique: indexInfo.unique
-        });
+        };
+        if (type !== "up" && indexInfo.where) baked.where = indexInfo.where;    // down() makes it again as it was
+        const indexInfoStr = JSON.stringify(baked);
 
         if(type === "up"){
             this.#up += os.EOL + `     await this.dropCompositeIndex(${indexInfoStr});`
@@ -318,18 +320,17 @@ export default ${this.name};
             }
 
             const pkValue = rollback.value;
-            const _pkKey = rollback.key || 'id';
+            const pkKey = rollback.key || 'id';
 
             // Generate delete code with error handling
             this.#down += os.EOL + `     try {`;
-            this.#down += os.EOL + `         const record = await table.${tableName}.findById(${JSON.stringify(pkValue)});`;
-            this.#down += os.EOL + `         if (record) await record.delete();`;
+            this.#down += os.EOL + `         await this.context.${tableName}.ignoreQueryFilters().where('r => r.${pkKey} == $$', ${JSON.stringify(pkValue)}).executeDelete();`;
             this.#down += os.EOL + `     } catch (e) {`;
 
             if (config.onRollbackError === 'throw') {
                 this.#down += os.EOL + `         throw new Error('Seed rollback failed: ${tableName} id=${pkValue} - ' + e.message);`;
             } else if (config.onRollbackError === 'warn') {
-                this.#down += os.EOL + `         console.warn('Seed rollback: ${tableName} id=${pkValue} not found or error:', e.message);`;
+                this.#down += os.EOL + `         console.warn('Seed rollback failed: ${tableName} id=${pkValue} - ' + e.message);`;
             }
             // else ignore (onRollbackError === 'ignore')
 

@@ -298,15 +298,18 @@ This pattern is consistent throughout MasterRecord and applies to all relationsh
 | `to include 'Posts', the query must read Author.id too` (1.54.1) | `select()` left out the key that connects the two tables. Add it to `select()` |
 | `join('author_id') — 'author_id' is not a column of Post`, and the same from `groupBy()` | Use the name of the relation there: `p => p.Author`. See [Names of a foreign key](./METHODS_REFERENCE.md#names-of-a-foreign-key) |
 | `this subquery was already used. A query runs once` | Build the query again for the next use, for example in a function that returns it |
-| `incomplete input` or a syntax error at `ORDER BY` | `orderBy('name')` is not a lambda. Write `orderBy(u => u.name)`; for a name in a variable, check it against a list of your own and write ``orderBy(`u => u.${name}`)`` |
-| No rows, although there are some | A variable in a condition is compared as the text of its name: `u => u.email == mail` looks for the word `mail`. Use `$$` and pass the variable. `take(undefined)` returns none, and so does an empty list in `any($$)`. A query filter may also leave them out: compare with `ignoreQueryFilters()` |
+| An error from `orderBy()` or `orderByDescending()` | It takes a lambda or the name of one column: `orderBy(u => u.name)`, `orderBy('name')` (1.55.0). Check a name that comes from a request against a list of your own |
+| `'mail' in the condition 'u.email == mail' is no value` | A variable in a condition is only the text of its name. Use `$$` and pass the variable: `where(u => u.email == $$, mail)`. Before 1.55.0 such a condition found no rows, without an error |
+| No rows, although there are some | An empty list in `any($$)` finds none. A query filter may also leave them out: compare with `ignoreQueryFilters()` |
+| `This context is closed` | Something is read or saved after `close()`, often because an `await` is missing before it. Make a new context, or close it later |
 
 ## Errors and surprises in writes
 
 | What you see | Why, and what to do |
 |---|---|
-| Changes are not saved, and there is no error | The row was read with `asNoTracking()`, or by another context. See [DETACHED_ENTITIES_GUIDE.md](./DETACHED_ENTITIES_GUIDE.md). Or `saveChanges()` ran without `await` |
-| A date is `NULL` after an insert | An insert does not store a `Date` object. Set `new Date().toISOString()` or `Date.now()`. An update, `executeUpdate()` and `upsert()` do take a `Date` |
+| Changes are not saved, and there is no error | The row was read with `asNoTracking()` and `saveChanges()` does not look at it: call `row.save()` or `attach(row)`. Or another context read it. See [DETACHED_ENTITIES_GUIDE.md](./DETACHED_ENTITIES_GUIDE.md). Or `saveChanges()` ran without `await` |
+| A date is `NULL` after an insert, or dates sort wrongly | Before 1.55.0 an insert did not store a `Date` object, and PostgreSQL and MySQL kept some dates in local time. Update, and convert the old rows: see [CHANGES.md](../CHANGES.md) |
+| `Expected integer, got a Date` | A `Date` goes into a `date()`, `datetime()`, `timestamp()`, `time()` or `string()` column. In a `bigint()` one, store `date.getTime()` |
 | `Property 'meta' … contains an Object, expected a scalar value`, or `Too few parameter values were provided` in an update | A `json()` column takes text: `JSON.stringify(value)`. Reading gives the object back. `db.owned()` takes an object |
 | `Entity User column Auth is a required Field` | A `hasOne()` or `belongsTo()` is required. Add `.nullable()` when there may be none |
 | `'User' is an unsaved User; save it first or pass its key` | `insert()` writes one table. Save the parent first, or use `new()` with `saveChanges()`, which saves both |
@@ -317,9 +320,9 @@ This pattern is consistent throughout MasterRecord and applies to all relationsh
 
 | What you see | Why, and what to do |
 |---|---|
-| `duplicate column name: author_id` | `belongsTo('Author', 'author_id')` makes the column. Remove the separate `author_id` field from the class |
+| `duplicate column name: author_id` | Before 1.55.0, a class that declares `author_id` and also `belongsTo('Author', 'author_id')` got the column twice. Now it is one column, as `author_id` declares it |
 | `Cannot add a NOT NULL column with default value NULL` | `addColumn()` without `nullable: true` makes a NOT NULL column, and the table has rows. Add `nullable: true` or a `default` |
-| A unique index with `where` refuses rows it should allow | The index was declared on the context or the class, and `createTable()` made it without the `where`. See [Partial indexes](./MIGRATIONS_GUIDE.md#partial-indexes-a-declarative-where-1430) |
+| A unique index with `where` refuses rows it should allow | Before 1.55.0, `createTable()` made an index declared on the context or the class without its `where`. The table keeps that index until a migration drops it and makes it again. See [Partial indexes](./MIGRATIONS_GUIDE.md#partial-indexes-a-declarative-where-1430) |
 
 ---
 

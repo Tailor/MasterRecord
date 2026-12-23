@@ -24,9 +24,9 @@ test('no schema/searchPath → defaults unchanged (null)', () => {
     assert.deepEqual(resolve({ database: 'x' }), { searchPath: null, primarySchema: null });
 });
 
-test('single schema → "<schema>,public", primary is the schema', () => {
+test('single schema → that schema and no other, primary is the schema', () => {
     assert.deepEqual(resolve({ schema: 'tenant1' }), {
-        searchPath: 'tenant1,public',
+        searchPath: 'tenant1',
         primarySchema: 'tenant1',
     });
 });
@@ -60,7 +60,11 @@ test('rejects injection / invalid identifiers (not parameterizable)', () => {
 
 test('underscores and digits (non-leading) are allowed', () => {
     assert.deepEqual(resolve({ schema: '_tenant_2' }), {
-        searchPath: '_tenant_2,public',
+        searchPath: '_tenant_2',
         primarySchema: '_tenant_2',
     });
+});
+
+test('a schema name with capitals is quoted, or PostgreSQL looks for it in lower case', () => {
+    assert.deepEqual(resolve({ schema: 'TenantA' }), { searchPath: '"TenantA"', primarySchema: 'TenantA' });
 });

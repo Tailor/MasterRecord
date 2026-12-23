@@ -2,7 +2,7 @@
 import tools from './Tools.js';
 import queryScript from './QueryLanguage/queryScript.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
-import { isKey, linkToOwner, parentRelations, takeParentKey } from './parentLinks.js';
+import { isKey, isSavedRow, linkToOwner, parentRelations, takeParentKey } from './parentLinks.js';
 
 // Constants
 const TIMESTAMP_FIELDS = {
@@ -58,7 +58,8 @@ class InsertManager {
      * @param {object} errorModel - Validation error collector
      * @param {Array<object>} allEntities - All registered entity definitions
      */
-    constructor(sqlEngine, errorModel, allEntities) {
+    constructor(sqlEngine, errorModel, allEntities, onLinked = null) {
+        this._onLinked = onLinked;      // called with each saved row that got a new row as its parent
         this._SQLEngine = sqlEngine;
         this._errorModel = errorModel;
         this._allEntities = allEntities;
@@ -237,6 +238,10 @@ class InsertManager {
                 return;
             }
 
+            if (isSavedRow(propertyModel)) {
+                this._moveToOwner(propertyModel, currentModel, entityProperty, property, SQL);
+                return;
+            }
             propertyModel.__entity = this._resolveRelated(property, entityProperty, currentModel);
             this._linkToOwner(propertyModel, currentModel, entityProperty, SQL);
             await this.runQueries(propertyModel);
@@ -326,6 +331,10 @@ class InsertManager {
                 propertyModel[propertykey][childPrimaryKey] = primitiveValue;
             }
 
+            if (isSavedRow(propertyModel[propertykey])) {
+                this._moveToOwner(propertyModel[propertykey], currentModel, entityProperty, property, SQL);
+                continue;
+            }
             propertyModel[propertykey].__entity = resolved;
             this._linkToOwner(propertyModel[propertykey], currentModel, entityProperty, SQL);
             await this.runQueries(propertyModel[propertykey]);
@@ -409,6 +418,20 @@ class InsertManager {
         if (tools.dataValue(child, field) === owner) return;        // it points at its owner already, and takes the key itself
         const key = tools.dataValue(owner, tools.getPrimaryKeyObject(owner.__entity));
         child[field] = isKey(key) ? key : SQL.id;
+    }
+
+    /** A saved row in the list of a new one gets that one as its parent. The save writes it with its changed rows. */
+    _moveToOwner(child, owner, list, property, SQL) {
+        if (child.__context !== owner.__context) {
+            throw new RelationshipError(
+                `'${property}' of a new ${owner.__entity.__name} holds a ${child.__entity.__name} of another context. Take it over first: context.attach(row).`,
+                property, { relationshipType: list.type }
+            );
+        }
+        const link = linkToOwner(owner.__entity, child.__entity, list);
+        if (link && parentRelations(child.__entity).some(r => r.field === link.field)) child[link.field] = owner;
+        else this._linkToOwner(child, owner, list, SQL);
+        if (this._onLinked) this._onLinked(child);
     }
 
     _resolveEntityWithFallback(property, targetName) {

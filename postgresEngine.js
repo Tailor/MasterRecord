@@ -3,10 +3,12 @@ import { setClause } from './QueryLanguage/setterOps.js';
 import { isLikeFunc, likeSql } from './QueryLanguage/likeSql.js';
 import { arithSql } from './QueryLanguage/arithSql.js';
 import { groupSql } from './QueryLanguage/conditionTree.js';
+import { booleanSql } from './QueryLanguage/literalSql.js';
 import { hasTake } from './QueryLanguage/queryScript.js';
 import { aggregateSql } from './QueryLanguage/aggregateSql.js';
 import tools from './Tools.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
+import { isDateColumn, postgresDateText } from './Entity/dates.js';
 import { logCommand } from './logging.js';
 import { checkFault } from './faults.js';
 import { isInside } from './transactionFlow.js';
@@ -747,6 +749,9 @@ class postgresEngine {
             if (arg === '?' || /^\$\d+$/.test(arg)) {
                 return `${entityRef}.${$that._q(field)} ${func} ${arg}`;
             }
+            if (typeof arg === 'boolean') {
+                return `${entityRef}.${$that._q(field)} ${func} ${booleanSql(arg, mainQuery && mainQuery[field], 'postgres')}`;
+            }
             // Escape the single quote so a literal can't break out.
             return `${entityRef}.${$that._q(field)} ${func} '${tools.escapeSqlLiteral(arg)}'`;
         };
@@ -991,6 +996,8 @@ class postgresEngine {
                     } catch (transformError) {
                         throw new Error(`UPDATE failed: ${transformError.message}`);
                     }
+                    // As in the insert; text that is no date is stored as given.
+                    if (isDateColumn(model.__entity[dirtyFields[column]])) rawValue = postgresDateText(rawValue) ?? rawValue;
                     sqlParts.push(`${$that._q(dirtyFields[column])} = $${paramIndex++}`);
                     params.push(rawValue);
                 }
@@ -1148,14 +1155,11 @@ class postgresEngine {
             case 'date':
             case 'datetime':
             case 'timestamp': {
-                if (value instanceof Date) {
-                    return value;
-                }
-                const dateVal = new Date(value);
-                if (isNaN(dateVal.getTime())) {
+                const dateText = postgresDateText(value);
+                if (dateText === undefined) {
                     throw new Error(`Field '${entityName}.${fieldName}' must be a valid date, got: ${value}`);
                 }
-                return dateVal;
+                return dateText;
             }
 
             case "binary":

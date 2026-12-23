@@ -2,6 +2,7 @@
 // version : 0.0.9
 import tools from '../Tools.js';
 import FieldTransformer from './fieldTransformer.js';
+import { toObject } from './plainObject.js';
 import { isKey, isObject, parentRelations, refuseNonParent, relationOfColumn } from '../parentLinks.js';
 
 /** An edit of a tracked row: the next save writes `field`. */
@@ -99,7 +100,9 @@ class EntityTrackerModel {
                 throw new Error('Cannot save: entity is not attached to a context');
             }
 
-            // Ensure entity is tracked
+            // Ensure entity is tracked, also one that was read without tracking:
+            // until now its edits were nobody's, and this asks for them.
+            if (this.__noTracking) this.__noTracking = false;
             if (!this.__context.__trackedEntitiesMap.has(this.__ID)) {
                 this.__context.__track(this);
             }
@@ -109,85 +112,7 @@ class EntityTrackerModel {
         };
 
         // Convert entity to plain JavaScript object
-        modelClass.toObject = function(options = {}) {
-            const includeRelationships = options.includeRelationships !== false;
-            const depth = options.depth || 1;
-            const visited = options._visited || new WeakSet();
-
-            // Prevent circular reference infinite loops
-            if (visited.has(this)) {
-                return { __circular: true, __entityName: this.__name, id: this[this.__primaryKey] };
-            }
-            visited.add(this);
-
-            const plain = {};
-
-            // Method 1: Access internal _values property (v0.3.28+ architecture)
-            // This is the FASTEST method - direct access to plain data storage
-            if (this._values && typeof this._values === 'object') {
-                for (const key in this._values) {
-                    if (Object.prototype.hasOwnProperty.call(this._values, key)) {
-                        plain[key] = this._values[key];
-                    }
-                }
-            } else {
-                // Method 2: Fallback - iterate through entity definition (for older versions)
-                for (const fieldName in this.__entity) {
-                    if (fieldName.startsWith('__')) continue;
-
-                    const fieldDef = this.__entity[fieldName];
-                    const isRelationship = fieldDef?.type === 'hasMany' ||
-                                           fieldDef?.type === 'hasOne' ||
-                                           fieldDef?.relationshipType === 'belongsTo';
-
-                    // Skip relationships in this pass
-                    if (!isRelationship) {
-                        try {
-                            plain[fieldName] = this[fieldName];
-                        } catch (_e) {
-                            // Skip fields that throw errors when accessed
-                        }
-                    }
-                }
-            }
-
-            // Handle relationships recursively with depth limit and cycle detection
-            if (includeRelationships && depth > 0) {
-                for (const fieldName in this.__entity) {
-                    const fieldDef = this.__entity[fieldName];
-                    const isRelationship = fieldDef?.type === 'hasMany' ||
-                                           fieldDef?.type === 'hasOne' ||
-                                           fieldDef?.relationshipType === 'belongsTo';
-
-                    if (isRelationship) {
-                        try {
-                            const value = this[fieldName];
-
-                            if (Array.isArray(value)) {
-                                plain[fieldName] = value.map(item => {
-                                    if (item?.toObject && typeof item.toObject === 'function') {
-                                        return item.toObject({
-                                            depth: depth - 1,
-                                            _visited: visited
-                                        });
-                                    }
-                                    return item;
-                                });
-                            } else if (value?.toObject && typeof value.toObject === 'function') {
-                                plain[fieldName] = value.toObject({
-                                    depth: depth - 1,
-                                    _visited: visited
-                                });
-                            }
-                        } catch (_e) {
-                            // Skip relationships that throw errors when accessed
-                        }
-                    }
-                }
-            }
-
-            return plain;
-        };
+        modelClass.toObject = toObject;
 
         // JSON.stringify compatibility - prevents circular reference errors
         modelClass.toJSON = function() {
@@ -203,6 +128,7 @@ class EntityTrackerModel {
             // Mark entity for deletion — dirty, so register it in the dirty index
             // (a delete that isn't in the change set would never be issued).
             this.__state = 'delete';
+            if (this.__noTracking) this.__noTracking = false;
             if (typeof this.__context.__markDirty === 'function') {
                 this.__context.__markDirty(this);
             } else if (!this.__context.__trackedEntitiesMap.has(this.__ID)) {

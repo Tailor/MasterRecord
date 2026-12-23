@@ -10,7 +10,8 @@
  *   slowQueryMs   : 0 (off), or MR_SLOW_QUERY_MS=<n>    — warn when a command
  *                   exceeds n ms, even if logSql is off
  *   migrations    : true unless MR_SILENT_MIGRATIONS=true — log migration DDL
- *   level         : 'info' | 'debug' | 'warn' | 'error' (min level), default 'info'
+ *   level         : 'info' | 'debug' | 'warn' | 'error' (min level), default 'info',
+ *                   and 'debug' while logSql is on: a statement has that level
  *   logger        : { debug, info, warn, error } — default console
  *
  * Previously SQL (with parameter values) was printed whenever NODE_ENV was
@@ -22,7 +23,7 @@ const LEVELS = { debug: 10, info: 20, warn: 30, error: 40, silent: 99 };
 
 const state = {
     logger: console,
-    level: 'info',
+    level: null,    // not set: 'debug' while every statement is logged, else 'info'
     logSql: process.env.LOG_SQL === 'true',
     sensitiveData: process.env.MR_SENSITIVE_LOGGING === 'true',
     slowQueryMs: Number(process.env.MR_SLOW_QUERY_MS) > 0 ? Number(process.env.MR_SLOW_QUERY_MS) : 0,
@@ -48,12 +49,17 @@ function configureLogging(options = {}) {
     return getLoggingConfig();
 }
 
+/** The lowest level that is printed; logging every statement asks for 'debug'. */
+function minimum() {
+    return state.level || (state.logSql ? 'debug' : 'info');
+}
+
 function getLoggingConfig() {
-    return { level: state.level, logSql: state.logSql, sensitiveData: state.sensitiveData, slowQueryMs: state.slowQueryMs, migrations: state.migrations };
+    return { level: minimum(), logSql: state.logSql, sensitiveData: state.sensitiveData, slowQueryMs: state.slowQueryMs, migrations: state.migrations };
 }
 
 function enabled(level) {
-    return (LEVELS[level] || 0) >= (LEVELS[state.level] || 0);
+    return (LEVELS[level] || 0) >= (LEVELS[minimum()] || 0);
 }
 
 function emit(level, message, data) {

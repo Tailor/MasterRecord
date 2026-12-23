@@ -1471,7 +1471,7 @@ const categories3 = await db1.Categories.cache().toList();  // Cache miss, fresh
 console.log(categories3[0].name);  // "Updated"
 ```
 
-Do not use `.cache()` in a process with contexts for two databases that have tables of the same name: the cache does not tell them apart.
+Contexts for two databases never share an entry, also when their tables have the same names (1.55.0). Inside a transaction `.cache()` reads from the database.
 
 ### Multi-Context Applications
 
@@ -1668,8 +1668,7 @@ const shallow = withPosts.toObject({ includeRelationships: false });
 
 The key of a `belongsTo()` is not in the object. Add it when you need it: `{ ...post.toObject(), user_id: post.user_id }`.
 
-Load the relations before you call it, or leave them out: for a relation that is not loaded `.toObject()` sends a query and does not wait for the answer. A
-`manyToMany()` relation that is not loaded is in the object as a Promise (`{}` in JSON), also with `.toJSON()`.
+Load the relations before you call it: `.toObject()` sends no query, so a relation that is not loaded is not in the object (1.55.0).
 
 **Circular Reference Protection:**
 
@@ -2082,12 +2081,12 @@ class AddEmailIndex extends masterrecord.schema {
 
     async down(table) {
         await this.init(table);
-        await this.dropIndex({ tableName: 'User', columnName: 'email', indexName: 'idx_user_email' });   // write this line yourself
+        await this.dropIndex({ tableName: 'User', columnName: 'email', indexName: 'idx_user_email' });
     }
 }
 ```
 
-The generated `down()` does not drop the index. Add the line when you want `masterrecord update-database-down` to remove it.
+The generated `down()` drops the index too (1.55.0). In a migration from an older version, add the line yourself.
 
 ---
 
@@ -2315,8 +2314,7 @@ await this.createCompositeIndex({
 // single-column form: this.createIndex({ tableName, columnName, indexName, unique: true, where })
 ```
 
-Write it in a migration and not as `compositeIndexes` or `compositeIndex()`: a new table gets those without the `where`, so the rule would hold for every
-row. Other common uses: unique email among non-deleted rows (`where: { column: 'deleted_at', isNull: true }`), indexing only active records
+`compositeIndexes` and `compositeIndex()` take the same `where` (before 1.55.0 a new table got such an index without it). Other common uses: unique email among non-deleted rows (`where: { column: 'deleted_at', isNull: true }`), indexing only active records
 (`where: { column: 'status', equals: 'active' }`). The [migrations guide](./docs/MIGRATIONS_GUIDE.md#partial-indexes-a-declarative-where-1430) has every
 form of the condition (1.43.0).
 
@@ -2403,10 +2401,10 @@ class Migration_20250205_123456 extends masterrecord.schema {
 }
 ```
 
-Every later `add-migration` writes all seeds of the context again. For a row with a primary key or a unique value that changes nothing; a row without
-one is inserted once more. Remove a seed from the context when it has been applied, or give it such a value.
+A later `add-migration` writes only the seeds that are new or changed (1.55.0; before, all of them, and a row without a key was inserted once more). The
+row of a changed seed stays as it is when its key exists, unless the seed is an upsert.
 
-A seed is written directly after the table of its entity, so register a parent with `dbset()` before its children.
+The seeds come after all tables, parents before children. Register a parent with `dbset()` before its children all the same: the tables are made in that order.
 
 ### Benefits of context-level seed
 
@@ -2473,7 +2471,7 @@ Idempotency relies on a primary key or unique constraint on the target table —
 ### Best Practices
 
 1. **Use context-level seed** for declarative bootstrap data (admin users, default categories, lookup tables) you want versioned with the schema.
-2. **Use manual `this.seed()` / `this.bulkSeed()`** when you want the seed written explicitly in a specific migration; `bulkSeed` is one INSERT, so prefer it for large datasets.
+2. **Use manual `this.seed()` / `this.bulkSeed()`** when you want the seed written explicitly in a specific migration; `bulkSeed` puts rows with the same columns in one INSERT, so prefer it for large datasets.
 3. **Both are idempotent** for rows with a primary key or a unique value.
 4. **Keep seed data minimal** - only essential bootstrap data.
 5. **Use fixtures/factories** for test data, not seed methods.
@@ -2529,8 +2527,8 @@ async down(table) {
 }
 ```
 
-`this.seedConfig({ generateDownMigrations: true })` generates such code, but it does not work in 1.54.1: each deletion ends in the warning "Seed rollback: … not found or error", and the
-rows stay.
+`this.seedConfig({ generateDownMigrations: true })`, before the `dbset()` calls, generates such code for the seeds with a primary key. In a migration generated before 1.55.0 that
+code deletes nothing: replace it with the line above.
 
 ---
 
@@ -2576,7 +2574,7 @@ class AppContext extends context {
 
 ### 3. Order of the Seeds
 
-Within one table, seeds run in the order you wrote them. Tables run in the order of their first `dbset()`, not by their foreign keys, so register parents first:
+Within one table, seeds run in the order you wrote them. Tables run by their foreign keys, parents first (1.55.0). The tables themselves are made in the order of their first `dbset()`, so register parents first:
 
 ```javascript
 class AppContext extends context {
@@ -3382,7 +3380,7 @@ All operations use parameterized queries:
 
 ### Pagination is validated
 
-`LIMIT` / `OFFSET` can't be parameterized, so `.take()` / `.skip()` validate their input — a non-negative integer (or a clean numeric string) is accepted; anything else (e.g. a value that tries to smuggle extra SQL in after the number) throws before it can reach the SQL string. Give a missing value a default: `take(undefined)` returns no rows.
+`LIMIT` / `OFFSET` can't be parameterized, so `.take()` / `.skip()` validate their input — a non-negative integer (or a clean numeric string) is accepted; anything else (e.g. a value that tries to smuggle extra SQL in after the number) throws before it can reach the SQL string. Give a missing value a default: `take(undefined)` throws (1.55.0).
 
 ```javascript
 await db.User.take(req.query.limit ?? 20).skip(req.query.offset ?? 0).toList();
@@ -3470,8 +3468,8 @@ db.User.where(u => u.age > $$ && u.status == $$, 25, 'active');
 // Solution: the field is notNullable(), so give it a value before saveChanges()
 user.name = null;
 
-// No error, but no rows: a variable cannot stand in a condition
-db.User.where(u => u.email == email);         // ❌ compares with the word "email"
+// Error: "'email' in the condition 'u.email == email' is no value": write $$ and pass the variable
+db.User.where(u => u.email == email);         // ❌
 db.User.where(u => u.email == $$, email);     // ✅
 ```
 

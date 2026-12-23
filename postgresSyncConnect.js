@@ -21,7 +21,9 @@ class PostgresSyncConnect {
      *
      * - `config.searchPath`: explicit, comma-separated list (first entry is
      *   where new tables are created). e.g. `'tenant1,public'`.
-     * - `config.schema`: single schema; expands to `'<schema>,public'`.
+     * - `config.schema`: that schema and no other. With `public` behind it a
+     *   table missing in the schema was read, written and altered in `public`
+     *   (until 1.54.1); `searchPath: 'x,public'` asks for that.
      * - neither: returns nulls → default Postgres behavior (unchanged).
      *
      * Every identifier is validated against a strict pattern because the
@@ -48,7 +50,8 @@ class PostgresSyncConnect {
             if (!validIdent.test(s)) {
                 throw new Error(`PostgreSQL: invalid schema name '${config.schema}' (allowed: letters, digits, underscore; must not start with a digit)`);
             }
-            return { searchPath: `${s},public`, primarySchema: s };
+            // Unquoted, PostgreSQL would look for it in lower case.
+            return { searchPath: /[A-Z]/.test(s) ? `"${s}"` : s, primarySchema: s };
         }
         return { searchPath: null, primarySchema: null };
     }
@@ -131,6 +134,7 @@ class PostgresSyncConnect {
         // Initialize engine
         this.engine = new postgresEngine();
         this.engine.setDB(this.pool, 'postgres');
+        if (!config.searchPath && primarySchema !== 'public') this.engine.ownSchema = primarySchema;
 
         // Set up error handlers
         this.pool.on('error', (err, _client) => {

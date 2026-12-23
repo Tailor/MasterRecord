@@ -136,7 +136,7 @@ this.env({
     database: 'your_database',
     user: 'your_user',
     password: 'your_password',
-    schema: 'tenant1',          // tables created/queried in "tenant1"
+    schema: 'tenant1',          // tables created/queried in "tenant1", and only there
     // or, for an explicit list (first entry is where new tables are created):
     // searchPath: 'tenant1,public'
 });
@@ -146,12 +146,10 @@ How it works:
 - The schema is applied to **every pooled connection** via libpq's `search_path` startup option, so introspection, migrations (DDL), and runtime queries all resolve to it — no per-query schema qualification needed.
 - **Connection pools are keyed by schema.** Two contexts pointed at the same database but different schemas get **separate** pools, so one context's `search_path` can never bleed into another's.
 - On connect, MasterRecord runs `CREATE SCHEMA IF NOT EXISTS "<schema>"`, so a fresh deploy self-creates the schema before any table is created in it.
-- `schema: 'x'` expands to a search_path of `x,public` (so shared objects in `public` remain reachable). Use `searchPath` to control the full list/order.
-- With `public` in the list, a table of the same name in `public` counts as existing: it is not created in your schema, and the context reads and writes the one in `public`. When both schemas have the same tables, name only yours: `searchPath: 'tenant1'`.
+- `schema: 'x'` looks in `x` only (1.55.0; before, it looked in `public` too, and used a table of the same name there). An extension or a table in `public` needs `searchPath: 'x,public'`.
+- With `searchPath`, a table of the same name in a later schema counts as existing: it is not created in the first one. When both have the same tables, use `schema`.
 
 Identifiers are validated (letters, digits, underscore; not starting with a digit) — an invalid schema name throws at connect rather than being interpolated into SQL.
-
-> Do not use [`.cache()`](QUERY_CACHING_GUIDE.md#limits) when one process has contexts for several schemas: the query cache does not tell them apart.
 
 ### Transactions
 
@@ -414,16 +412,15 @@ Key differences when migrating to PostgreSQL:
 4. **Date/Time**:
    - Temporal types (`date`/`time`/`datetime`/`timestamp`) are stored as `TEXT`
      on **every** engine (SQLite, MySQL, PostgreSQL) for cross-engine portability
-   - Use `string()` with ISO 8601 text (`new Date().toISOString()`): it is stored
-     as you write it, and sorts and compares by time. Do not give a new row a
-     `Date` object: it is saved as `NULL`
-   - A `datetime()` column on PostgreSQL stores a new row's value with the offset
-     of the server's time zone (`2026-07-01T08:00:00.000-04:00`), and an updated
-     one as you write it, so comparing and sorting such a column gives wrong
-     results
-   - `created_at` and `updated_at` get the current time (milliseconds as text)
-     when a new row has none. On PostgreSQL this needs a `string()` or `bigint()`
-     column: a `datetime()` one refuses it
+   - A `Date` object is stored as ISO 8601 text in UTC
+     (`2026-07-01T12:00:00.000Z`), on every engine and in every kind of write, so
+     the column sorts and compares by time (1.55.0). Text is stored as you write it
+   - Reading gives that text back: `new Date(row.starts_at)`
+   - `created_at` and `updated_at` get the current time when a new row has none: ISO
+     text in a `date()`, `datetime()` or `timestamp()` column on PostgreSQL,
+     milliseconds elsewhere
+   - Rows written before 1.55.0 may hold local time: [CHANGES.md](../CHANGES.md) has
+     the statement that converts them
 
 5. **RETURNING Clause**:
    - PostgreSQL gives the new key only with `RETURNING id`
