@@ -100,6 +100,7 @@ context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 | `ctx.database.advisoryLock(name)` | — | Named lock until the transaction ends: PostgreSQL xact lock, MySQL GET_LOCK, no-op on SQLite (1.36.0) |
 | `ctx.database.lockTable(tables, { mode })` | `LOCK TABLE` (raw SQL in EF) | Inside a transaction: PostgreSQL `LOCK TABLE … IN <MODE> MODE` (`'access share'` … `'access exclusive'`, the default); SQLite takes the database write lock now; MySQL throws (LOCK TABLES commits the transaction) (1.43.0) |
 | `ctx.connectionInTransaction` | `Database.CurrentTransaction != null` | True when a statement of this context, sent now, would run in an open transaction: its own, or one this code was called from inside (1.49.0: not another request's); `ctx.inTransaction` is this context's own (1.43.0) |
+| `ctx.inTransaction` | `Database.CurrentTransaction != null` | True when this context has a transaction open and the code that asks is in it; false for another caller of a shared context (1.54.0) |
 | `a.transaction(async () => { await b.X.insert(…) })` | `b.Database.UseTransaction(tx)` | Another context on the same connection joins the transaction by itself; its own `transaction()` there is a savepoint (1.45.0) |
 | `await ctx.database.explain(() => reads)` | `ToQueryString` + `EXPLAIN` | How the database runs each read the function sends: `[{ sql, params, plan }]`, the plan in the engine's own words; takes no SQL text (1.48.0) |
 | `await ctx.database.analyze('Card')` | — | `ANALYZE`: refresh the planner's statistics after loading many rows (1.48.0) |

@@ -34,11 +34,24 @@ import { log } from './logging.js';
 import { normalizeFault, addFault, clearFaults } from './faults.js';
 import { runAs, knownInside } from './transactionFlow.js';
 
-// The transaction(fn) scopes the running code is inside, innermost first:
-// { engine, isolation, open, queue, pending, parent }. Contexts made from the same settings
-// share one connection (engine), so work another context does inside fn has to
-// join that transaction: waiting for it would wait forever (1.45.0).
+// The transaction scopes the running code is inside, innermost first. Contexts
+// made from the same settings share one connection (engine), so work another
+// context does inside transaction(fn) has to join that transaction: waiting for
+// it would wait forever (1.45.0). Work that joins has a scope of its own.
+//   engine, isolation
+//   open     takes work
+//   pending  what joined it and is not over; queue: the last of them
+//   parent   the scope around it
+//   done     (joined work) kept when it is over
+//   others   (transaction(fn)) rows that code outside fn made pending since transaction() was called
+//   loose    the scope of a beginTransaction() that is open in it
 const _transactionScopes = new AsyncLocalStorage();
+const newScope = (engine, isolation, parent) => ({ engine, isolation, open: true, pending: new Set(), queue: null, parent, done: null, others: null, loose: null });
+/** Was the running code called from inside this scope? */
+function isInScope(scope) {
+    for (let at = _transactionScopes.getStore(); at; at = at.parent) if (at === scope) return true;
+    return false;
+}
 
 import { globSync } from 'glob';
 import fs from 'node:fs';
@@ -3377,19 +3390,18 @@ class context {
         // The queue is chained SYNCHRONOUSLY (no await before this point): an
         // await here would defer the assignment to a microtask, so concurrent
         // callers would all read the queue before any of them wrote it and run
-        // in parallel. `_saveChangesExclusive()` awaits `_ensureReady()` itself,
-        // and by the time overlapping saves race the engine is already set, so
-        // `this._SQLEngine` is the shared lock host; before init (the very first
-        // save) it falls back to the instance, which is fine — there is nothing
-        // concurrent to serialize against yet.
-        // If THIS context currently holds the engine lock (we're inside
-        // ctx.transaction(fn) or between beginTransaction()/commit()), run the
-        // flush directly — re-entering the mutex would deadlock. The same when
-        // another context's transaction(fn) is what we are inside. The flush uses
-        // a SAVEPOINT in those cases (see _unitOfWork, _saveChangesExclusive).
+        // in parallel. Only a context that is still connecting waits first: the
+        // queue is on the engine, which other contexts may be using already.
+        //
+        // Inside a transaction the save does not queue: it is part of it, under a
+        // SAVEPOINT. Whose transaction it is depends on the calling code: another
+        // caller of this same context, outside transaction(fn), waits for it and
+        // then has a transaction of its own (see _unitOfWork, _ownTransaction).
+        //
         // Retry policy (EF EnableRetryOnFailure) wraps the whole unit of work:
         // a failed attempt rolled back and left entities dirty, so re-running
         // the flush is safe.
+        if (!this._SQLEngine) await this._ensureReady();
         return this._unitOfWork(() => this._execWithRetry(() => this._saveChangesExclusive()));
     }
 
@@ -3415,51 +3427,81 @@ class context {
     }
 
     /**
-     * Run one unit of work on this context's connection: directly when this
-     * context holds the engine lock, inside the transaction(fn) the caller is
-     * in when another context on the same connection opened it, and otherwise
-     * after the units of work queued before it.
+     * Run one unit of work on this context's connection: inside the transaction
+     * the running code is in, whichever context opened it, and otherwise after
+     * the units of work queued before it.
      */
     _unitOfWork(fn) {
-        if (this.__engineLockDepth > 0) return this._asItself(fn);
         const scope = this._surroundingTransaction();
-        return scope ? this._joinScope(scope, fn) : this._withEngineLock(fn);
+        return scope ? this._joinScope(scope, () => this._asItself(fn)) : this._withEngineLock(fn);
     }
 
     /**
-     * The innermost open transaction(fn) on this context's connection that the
-     * running code is inside, whichever context opened it; null when none.
+     * The transaction open on this context, when the running code is in it.
+     * What is called from fn is in transaction(fn), and nothing else: another
+     * caller that shares the context is not. beginTransaction() has no function
+     * to follow, so all that is done with the context until commit() or
+     * rollback() is in that one.
+     */
+    _ownTransaction() {
+        const tx = this.__userTx;
+        return tx && tx.scope.open && (!tx.followed || isInScope(tx.scope)) ? tx : null;
+    }
+
+    /**
+     * The innermost open transaction on this context's connection that the
+     * running code is in, whichever context opened it; null when none.
      * Follows the async call chain, so a transaction another request has open
      * on the same connection is never found (that one is waited for).
      */
     _surroundingTransaction() {
-        for (let scope = _transactionScopes.getStore(); scope; scope = scope.parent) {
-            if (scope.open && scope.engine === this._SQLEngine) return scope;
+        const own = this._ownTransaction();
+        let found = null, at = _transactionScopes.getStore();
+        for (; at && !(own && at === own.scope); at = at.parent) {
+            if (!found && at.open && at.engine === this._SQLEngine) found = at;
         }
-        return null;
+        if (!own) return found;
+        // `at` is set when the running code is known to be inside the context's own transaction.
+        let scope = (at && found) || own.scope;
+        // Another context's beginTransaction() in it keeps the queue until its commit(): go inside.
+        while (scope.loose) scope = scope.loose;
+        return scope;
     }
 
     /**
-     * Run `fn` inside another context's open transaction. Joined work runs one
-     * at a time (savepoints nest, so two at once would release each other's),
-     * and the transaction waits for it before it ends. `fn` gets a scope of its
-     * own, so work it starts does not queue behind it.
+     * Run `fn` inside an open transaction. Joined work runs one at a time
+     * (savepoints nest, so two at once would release each other's), and the
+     * transaction waits for it before it ends. `fn` gets a scope of its own, so
+     * work it starts does not queue behind it. Nothing to wait for: it starts at
+     * once, and takes no turn more than `fn` itself.
      */
     _joinScope(scope, fn) {
-        const inner = { engine: scope.engine, isolation: scope.isolation, open: true, queue: Promise.resolve(), pending: new Set(), parent: scope };
-        const run = scope.queue.then(async () => {
-            try { return await _transactionScopes.run(inner, fn); } finally { await this._closeScope(inner); }
-        });
-        const settled = run.then(() => {}, () => {});
-        scope.queue = settled;
-        scope.pending.add(settled);
-        settled.then(() => scope.pending.delete(settled));
+        const inner = newScope(scope.engine, scope.isolation, isInScope(scope) ? _transactionScopes.getStore() : scope);
+        let over;
+        inner.done = new Promise(resolve => { over = resolve; });
+        const start = () => _transactionScopes.run(inner, fn);
+        const run = scope.pending.size ? scope.queue.then(start) : start();
+        scope.queue = inner.done;
+        scope.pending.add(inner.done);
+        const end = () => {
+            if (inner.pending.size) return Promise.all(inner.pending).then(end);
+            inner.open = false;
+            scope.pending.delete(inner.done);
+            over();
+        };
+        run.then(end, end);
         return run;
     }
 
-    /** Let the work that joined a scope finish, then take no more. */
+    /** Let the work that joined a scope finish, then take no more. Work this is called from ends after it, so that is not waited for. */
     async _closeScope(scope) {
-        while (scope.pending.size) await Promise.all([...scope.pending]);
+        const around = new Set();
+        for (let at = _transactionScopes.getStore(); at; at = at.parent) around.add(at.done);
+        for (;;) {
+            const joined = [...scope.pending].filter(done => !around.has(done));
+            if (!joined.length) break;
+            await Promise.all(joined);
+        }
         scope.open = false;
     }
 
@@ -3477,7 +3519,8 @@ class context {
      * raw queries. Holds the engine lock until commit()/rollback() so no other
      * unit of work on the shared connection can interleave. saveChanges()
      * calls made while the transaction is open run inside it (each protected
-     * by a SAVEPOINT, like EF) and do NOT commit by themselves.
+     * by a SAVEPOINT, like EF) and do NOT commit by themselves. That goes for
+     * every caller of this context: when several share it, use transaction(fn).
      *
      * @example
      * await db.beginTransaction();
@@ -3487,63 +3530,67 @@ class context {
      *   await db.commit();
      * } catch (e) { await db.rollback(); throw e; }
      */
-    async beginTransaction(options) {
+    beginTransaction(options) {
+        return this._begin(options, { followed: false });
+    }
+
+    /**
+     * Open `tx`, for beginTransaction() and transaction(fn) (`followed`: what is
+     * called from fn is in it, and nothing else).
+     */
+    async _begin(options, tx) {
         const txOptions = this._transactionOptions(options);
-        if (this.__userTx) {
+        if (this._ownTransaction()) {
             throw new Error('masterrecord: a transaction is already open on this context (nested transactions are not supported — use createSavepoint()).');
         }
         // Only await readiness if the engine isn't up yet; otherwise acquire the
         // lock SYNCHRONOUSLY below so a save issued right after this call (but
         // before the transaction began) cannot slip in ahead of it.
         if (!this._SQLEngine) await this._ensureReady();
-        // Inside another context's transaction(fn) on the same connection: join
-        // it. A connection has one transaction, so this one is a savepoint in it.
-        const surrounding = this._surroundingTransaction();
-        if (surrounding) return this._beginJoined(surrounding, txOptions);
-        // Acquire the engine lock and keep it until commit/rollback.
-        let acquired;
-        const gate = new Promise(resolve => { acquired = resolve; });
-        let releaseLock;
-        const holding = new Promise(resolve => { releaseLock = resolve; });
-        this._withEngineLock(() => { acquired(); return holding; }).catch(() => {});
-        await gate;
-        this.__engineLockDepth = (this.__engineLockDepth || 0) + 1;
+        const eng = this._SQLEngine;
+        // Inside another context's transaction on the same connection: join it. A
+        // connection has one transaction, so this one is a savepoint in it: commit()
+        // releases it, rollback() undoes back to it, and the rows become permanent
+        // when the surrounding transaction commits.
+        const outer = this._surroundingTransaction();
+        if (outer && txOptions.isolation && !this.isSQLite && txOptions.isolation !== outer.isolation) {
+            throw new Error(`masterrecord: cannot begin a '${txOptions.isolation}' transaction inside another context's transaction on the same connection — its isolation is set when it begins. Pass { isolation: '${txOptions.isolation}' } to the surrounding transaction.`);
+        }
+        tx.outer = outer;
+        tx.scope = newScope(eng, outer ? outer.isolation : txOptions.isolation, _transactionScopes.getStore() || null);
+        if (tx.followed) {
+            // From now on, what other callers make pending is theirs (see __enqueue).
+            tx.scope.others = new Set();
+            (eng.__followedScopes ||= new Set()).add(tx.scope);
+        }
+        // Acquire the lock and keep it until commit/rollback.
+        const holding = new Promise(resolve => { tx.releaseLock = resolve; });
+        await new Promise(acquired => {
+            const hold = () => { acquired(); return holding; };
+            (outer ? this._joinScope(outer, hold) : this._withEngineLock(hold)).catch(() => {});
+        });
         try {
-            await this._SQLEngine.startTransaction(txOptions);
+            if (outer) {
+                tx.savepoint = this._nextSavepoint('mr_tx');
+                await eng.savepoint(tx.savepoint);
+            } else {
+                await eng.startTransaction(txOptions);
+                if (eng._txn) eng._txn.followed = tx.followed;
+            }
         } catch (e) {
-            this.__engineLockDepth--;
-            releaseLock();
+            this._release(tx);
             throw e;
         }
-        this.__userTx = { releaseLock, isolation: txOptions.isolation };
+        if (outer && !tx.followed) outer.loose = tx.scope;
+        this.__userTx = tx;
         return this;
     }
 
-    /**
-     * beginTransaction() inside another context's transaction(fn): a savepoint.
-     * commit() releases it and rollback() undoes back to it; the rows become
-     * permanent when the surrounding transaction commits.
-     */
-    async _beginJoined(scope, txOptions) {
-        if (txOptions.isolation && !this.isSQLite && txOptions.isolation !== scope.isolation) {
-            throw new Error(`masterrecord: cannot begin a '${txOptions.isolation}' transaction inside another context's transaction on the same connection — its isolation is set when it begins. Pass { isolation: '${txOptions.isolation}' } to the surrounding transaction.`);
-        }
-        let begun, releaseLock;
-        const gate = new Promise(resolve => { begun = resolve; });
-        const holding = new Promise(resolve => { releaseLock = resolve; });
-        this._joinScope(scope, () => { begun(); return holding; }).catch(() => {});
-        await gate;
-        const savepoint = this._nextSavepoint('mr_tx');
-        this.__engineLockDepth = (this.__engineLockDepth || 0) + 1;
-        try {
-            await this._SQLEngine.savepoint(savepoint);
-        } catch (e) {
-            this.__engineLockDepth--;
-            releaseLock();
-            throw e;
-        }
-        this.__userTx = { releaseLock, savepoint, isolation: scope.isolation };
-        return this;
+    /** `tx` is over: the next unit of work may begin. Code it started and that runs on writes any row again. */
+    _release(tx) {
+        if (tx.followed) tx.scope.engine.__followedScopes.delete(tx.scope);
+        tx.scope.others = null;
+        tx.releaseLock();
     }
 
     /**
@@ -3596,31 +3643,25 @@ class context {
     }
 
     /** Commit the transaction opened by beginTransaction(). */
-    async commit() {
-        if (!this.__userTx) throw new Error('masterrecord: commit() called with no open transaction.');
-        const tx = this.__userTx;
-        try {
-            if (tx.savepoint) await this._SQLEngine.releaseSavepoint(tx.savepoint);
-            else await this._SQLEngine.endTransaction();
-        } finally {
-            this.__userTx = null;
-            this.__engineLockDepth--;
-            tx.releaseLock();
-        }
-        return this;
-    }
+    commit() { return this._end('commit', this._ownTransaction()); }
 
     /** Roll back the transaction opened by beginTransaction(). */
-    async rollback() {
-        if (!this.__userTx) throw new Error('masterrecord: rollback() called with no open transaction.');
-        const tx = this.__userTx;
+    rollback() { return this._end('rollback', this._ownTransaction()); }
+
+    /** Commit or roll back `tx`, after the work that is still running in it. */
+    async _end(how, tx) {
+        if (!tx || tx.ending) throw new Error(`masterrecord: ${how}() called with no open transaction.`);
+        tx.ending = true;
+        if (tx.scope.pending.size) await this._closeScope(tx.scope);
+        tx.scope.open = false;
+        if (tx.outer) tx.outer.loose = null;
+        const eng = tx.scope.engine;      // the context may be closed by now
         try {
-            if (tx.savepoint) await this._SQLEngine.rollbackToSavepoint(tx.savepoint);
-            else await this._SQLEngine.errorTransaction();
+            if (how === 'commit') await (tx.savepoint ? eng.releaseSavepoint(tx.savepoint) : eng.endTransaction());
+            else await (tx.savepoint ? eng.rollbackToSavepoint(tx.savepoint) : eng.errorTransaction());
         } finally {
             this.__userTx = null;
-            this.__engineLockDepth--;
-            tx.releaseLock();
+            this._release(tx);
         }
         return this;
     }
@@ -3629,8 +3670,12 @@ class context {
     commitTransaction() { return this.commit(); }
     rollbackTransaction() { return this.rollback(); }
 
-    /** True while a user transaction (beginTransaction/transaction(fn)) is open on THIS context. */
-    get inTransaction() { return !!this.__userTx; }
+    /**
+     * True while a user transaction (beginTransaction/transaction(fn)) is open on
+     * THIS context and the running code is in it: false for another caller that
+     * shares the context, whose own transaction() waits its turn (1.54.0).
+     */
+    get inTransaction() { return !!this._ownTransaction(); }
 
     /**
      * True while a statement of this context, sent now, would run in an open
@@ -3684,7 +3729,8 @@ class context {
      * Other contexts on the same connection join it: what `fn` does through
      * them (saves, insert, executeUpdate, their own transaction()) is part of
      * this transaction and is undone with it. Only code called from `fn`
-     * joins; another request using the connection waits for this to end.
+     * joins; another request using the connection waits for this to end, also
+     * when it uses this same context (1.54.0), and keeps the rows it adds.
      *
      * @example
      * await db.transaction(async (tx) => {
@@ -3694,28 +3740,22 @@ class context {
      */
     async transaction(fn, options) {
         if (typeof fn !== 'function') throw new TypeError('masterrecord: transaction(fn) expects a function.');
-        await this.beginTransaction(options);
-        const scope = {
-            engine: this._SQLEngine, isolation: this.__userTx.isolation, open: true,
-            queue: Promise.resolve(), pending: new Set(), parent: _transactionScopes.getStore() || null,
-        };
-        // Only what `fn` calls is in this transaction, so it can be followed.
-        const txn = this._SQLEngine._txn;
-        if (txn) txn.followed = true;
+        const tx = { followed: true };
+        await this._begin(options, tx);
         try {
             let result;
-            try { result = await runAs(txn, true, () => _transactionScopes.run(scope, () => fn(this))); } finally { await this._closeScope(scope); }
-            await this.commit();
+            try { result = await runAs(this._SQLEngine._txn, true, () => _transactionScopes.run(tx.scope, () => fn(this))); } finally { await this._closeScope(tx.scope); }
+            await this._end('commit', tx);
             return result;
         } catch (error) {
-            if (this.__userTx) { try { await this.rollback(); } catch (_) { /* keep original error */ } }
+            if (!tx.ending) { try { await this._end('rollback', tx); } catch (_) { /* keep original error */ } }
             throw error;
         }
     }
 
     /** `fn` in a transaction of its own, or in a savepoint of the one already open here: what it did is undone if it throws. */
     async _allOrNothing(fn) {
-        if (!this.__userTx) return this.transaction(fn);
+        if (!this._ownTransaction()) return this.transaction(fn);
         const name = `all_or_nothing_${this.__savepoints = (this.__savepoints || 0) + 1}`;
         await this.createSavepoint(name);
         try {
@@ -3731,7 +3771,7 @@ class context {
     /** Create a named savepoint inside the open transaction (EF CreateSavepoint). */
     async createSavepoint(name) {
         const sp = this._savepointName(name);   // validate first (fail fast)
-        if (!this.__userTx) throw new Error('masterrecord: createSavepoint() requires an open transaction.');
+        if (!this._ownTransaction()) throw new Error('masterrecord: createSavepoint() requires an open transaction.');
         await this._SQLEngine.savepoint(sp);
         return this;
     }
@@ -3739,7 +3779,7 @@ class context {
     /** Roll back to a named savepoint, keeping the transaction open (EF RollbackToSavepoint). */
     async rollbackToSavepoint(name) {
         const sp = this._savepointName(name);
-        if (!this.__userTx) throw new Error('masterrecord: rollbackToSavepoint() requires an open transaction.');
+        if (!this._ownTransaction()) throw new Error('masterrecord: rollbackToSavepoint() requires an open transaction.');
         await this._SQLEngine.rollbackToSavepoint(sp);
         return this;
     }
@@ -3747,7 +3787,7 @@ class context {
     /** Release a named savepoint (EF ReleaseSavepoint). */
     async releaseSavepoint(name) {
         const sp = this._savepointName(name);
-        if (!this.__userTx) throw new Error('masterrecord: releaseSavepoint() requires an open transaction.');
+        if (!this._ownTransaction()) throw new Error('masterrecord: releaseSavepoint() requires an open transaction.');
         await this._SQLEngine.releaseSavepoint(sp);
         return this;
     }
@@ -3798,14 +3838,23 @@ class context {
         // O(total tracked). A read-heavy context can track tens of thousands of
         // clean rows; none of them are scanned here. (Self-heals if a clean
         // entity ever lingers in the index.)
+        //
+        // In a transaction(fn), what other callers of this context made pending
+        // since is not ours to write: a rollback would take it along, and they
+        // save it themselves when it is their turn.
+        const others = [];
+        for (let at = _transactionScopes.getStore(); at; at = at.parent) if (at.others && at.engine === this._SQLEngine) others.push(at.others);
+        const isTheirs = (e) => others.some(rows => rows.has(e));
+        const theirs = new Set(others.flatMap(rows => [...rows]));
+
         // EF DetectChanges for owned/complex (JSON) properties: nested mutations
         // don't go through a column setter, so compare serialized values first.
-        this._detectOwnedChanges();
+        this._detectOwnedChanges(isTheirs);
 
         const collectChangeSet = () => {
             const cs = [];
             for (const e of this.__dirtyEntities) {
-                if (e && e.__state && e.__state !== 'track') cs.push(e);
+                if (e && e.__state && e.__state !== 'track') { if (!isTheirs(e)) cs.push(e); }
                 else this.__dirtyEntities.delete(e);
             }
             return cs;
@@ -3819,10 +3868,12 @@ class context {
 
         // A new or changed row may point at a new parent nobody added (`child.Parent =
         // new Parent()`): it is saved too, as if it had been added.
+        // One that another caller added stays pending when this save fails.
+        const join = (parent) => { if (!theirs.has(parent)) joined.push(parent); };
         const joinParents = async () => {
-            const before = joined.length;
-            await joinNewParents(this, changeSet, (parent) => joined.push(parent));
-            if (joined.length > before) changeSet = collectChangeSet();
+            let more = false;
+            await joinNewParents(this, changeSet, (parent) => { more = true; join(parent); });
+            if (more) changeSet = collectChangeSet();
         };
         await joinParents();
 
@@ -3853,7 +3904,7 @@ class context {
                 if (e.__name) affectedTables.add(e.__name);
             },
             /** A parent that a beforeSave hook brought along joins the unit of work. */
-            joined: (e) => { joined.push(e); changeSet.push(e); unit.capture(e); },
+            joined: (e) => { join(e); changeSet.push(e); unit.capture(e); },
             /** The row is about to be written: what its hooks changed is part of this save. */
             sending: (e) => { const row = unit.rows.get(e); if (row) row.generation = e.__version || 0; },
         };
@@ -3863,7 +3914,7 @@ class context {
             // Atomicity: wrap the change set in a single transaction so a partial
             // failure rolls it back.
             if (this.isSQLite || this.isMySQL || this.isPostgres) {
-                if (this.__userTx || this._surroundingTransaction()) {
+                if (this._surroundingTransaction()) {
                     // Inside a user transaction (beginTransaction/transaction(fn), ours or the one we joined):
                     // do NOT begin/commit our own. Protect this flush with a
                     // SAVEPOINT so a failure rolls back only this save and
@@ -4004,10 +4055,10 @@ class context {
      * compared with the loaded one and the field is marked modified when it
      * differs. Pending inserts write everything anyway and are skipped.
      */
-    _detectOwnedChanges() {
+    _detectOwnedChanges(isTheirs = () => false) {
         const asJson = (v) => (v === undefined || v === null) ? null : (typeof v === 'string' ? v : JSON.stringify(v));
         for (const e of this.__trackedEntitiesMap.values()) {
-            if (!e || !e.__entity || e.__noTracking || e.__state === 'insert' || e.__state === 'delete') continue;
+            if (!e || !e.__entity || e.__noTracking || e.__state === 'insert' || e.__state === 'delete' || isTheirs(e)) continue;
             const def = e.__entity;
             for (const k of Object.keys(def)) {
                 const f = def[k];
@@ -4832,10 +4883,25 @@ class context {
         // how an entity gets tracked (setter, add/remove, or a direct __track
         // after a state change) — a dirty entity can never be tracked yet missed
         // by the change set.
-        if (model.__state && model.__state !== 'track' && !model.__noTracking) {
-            this.__dirtyEntities.add(model);
+        if (model.__state && model.__state !== 'track' && !model.__noTracking && !this.__dirtyEntities.has(model)) {
+            this.__enqueue(model);
         }
         return model;
+    }
+
+    /**
+     * Put a changed entity in the dirty index, and note whose change it is: a
+     * transaction(fn) writes what its own code changes, and leaves a row that
+     * only other callers made pending since it was called (see _saveWithParents).
+     */
+    __enqueue(model) {
+        const isNew = !this.__dirtyEntities.has(model);
+        this.__dirtyEntities.add(model);
+        const scopes = this._SQLEngine && this._SQLEngine.__followedScopes;
+        if (scopes) for (const scope of scopes) {
+            if (isInScope(scope)) scope.others.delete(model);
+            else if (isNew) scope.others.add(model);
+        }
     }
 
     /**
@@ -4854,7 +4920,7 @@ class context {
         // entity into the dirty index, which would mask the transition here.
         const wasDirty = this.__dirtyEntities.has(model);
         this.__track(model);
-        this.__dirtyEntities.add(model);
+        this.__enqueue(model);
         if (!wasDirty) this._emit('stateChanged', { context: this, entity: model, state: model.__state });
         return model;
     }
