@@ -803,7 +803,10 @@ A table that already held rows when the index was made: `await this.rebuildFullT
 columns: ['title', 'body'] })` indexes them (SQLite FTS5 `rebuild`; PostgreSQL recomputes the tsvector; MySQL no-op,
 1.43.0).
 
-`.search()` composes with `.where()`, `.take()`, `.skip()`, and `.orderBy()`. Engine-specific query syntax (FTS5's `NEAR` / prefix, Postgres `to_tsquery` operators, MySQL boolean mode), ranking semantics, and engine caveats are documented in [docs/FULL_TEXT_SEARCH.md](./docs/FULL_TEXT_SEARCH.md).
+A search box: `.search({ in: ['title', 'body'], query: typed, prefix: true })` finds words by how they begin, the same on
+every engine (1.52.0; on PostgreSQL make the index with `config: 'simple'`).
+
+`.search()` composes with `.where()`, `.take()`, `.skip()`, `.orderBy()`, `.count()`, the aggregates, `.executeUpdate()` and `.executeDelete()`. Engine-specific query syntax (FTS5's `NEAR` / prefix, Postgres `to_tsquery` operators, MySQL boolean mode), ranking semantics, and engine caveats are documented in [docs/FULL_TEXT_SEARCH.md](./docs/FULL_TEXT_SEARCH.md).
 
 ## Migrations
 

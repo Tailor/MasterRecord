@@ -19,6 +19,7 @@
 
 import { writeSubqueries } from './pendingSubqueries.js';
 import { readColumn, readPicks, checkPart, pickSql, pickValue } from './pickColumns.js';
+import { filterSql, ownParams } from './filterSql.js';
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -181,17 +182,20 @@ export default class JoinQuery {
     }
 
     /** One query's conditions as SQL without the WHERE keyword (or ''), its parameters in order. */
-    __conditionsOf(q){
+    __conditionsOf(q, alias){
         if(!q) return { sql: '', params: [] };
         const script = q.__queryObject.script;
-        if(!script.where && !(script.and && script.and.length)) return { sql: '', params: [] };
-        if(script.entityMap.length === 0) q.__queryObject.skipClause(q.__entity.__name);
+        if(!script.where && !(script.and && script.and.length) && !script.search) return { sql: '', params: [] };
+        if(script.entityMap.length === 0){
+            // Only a search(), so no lambda named the table: it has the join's name.
+            q.__queryObject.skipClause(q.__entity.__name);
+            script.entityMap[0].entity = alias;
+        }
         const engine = this.__context._SQLEngine;
         writeSubqueries(script, engine);
-        const where = String(engine.buildWhere(script, q.__entity) || '').trim().replace(/^WHERE\s+/i, '');
-        const and = String(engine.buildAnd(script, q.__entity) || '').trim().replace(/^AND\s+/i, '');
-        const sql = [where, and].filter(Boolean).map(s => `(${s})`).join(' AND ');
-        return { sql, params: script.parameters ? [...script.parameters.getParams()] : [] };
+        const params = ownParams(script);
+        const sql = filterSql(engine, script, q.__entity, params).replace(/^WHERE\s+/i, '');
+        return { sql: sql && `(${sql})`, params };
     }
 
     /** Renumber $1.. of one query's SQL after the parameters already collected (PostgreSQL). */
@@ -234,15 +238,15 @@ export default class JoinQuery {
         for(const part of this.__parts.slice(1)){
             const { left, right } = part.on;
             let on = `${right.alias}.${this.__q(right.column)} = ${left.alias}.${this.__q(left.column)}`;
-            const own = this.__place(this.__conditionsOf(part.query), params);
+            const own = this.__place(this.__conditionsOf(part.query, part.alias), params);
             if(own) on += ` AND ${own}`;
             pieces.push(`${part.kind} ${this.__q(part.query.__entity.__name)} AS ${part.alias} ON ${on}`);
         }
         const where = [];
-        const mainOwn = this.__place(this.__conditionsOf(main.query), params);
+        const mainOwn = this.__place(this.__conditionsOf(main.query, main.alias), params);
         if(mainOwn) where.push(mainOwn);
         for(const part of this.__parts){
-            const post = this.__place(this.__conditionsOf(part.post), params);
+            const post = this.__place(this.__conditionsOf(part.post, part.alias), params);
             if(post) where.push(post);
         }
         let sql = `SELECT ${select} ${pieces.join(' ')}`;
