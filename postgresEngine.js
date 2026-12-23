@@ -11,6 +11,7 @@ import { logCommand } from './logging.js';
 import { checkFault } from './faults.js';
 import { isInside } from './transactionFlow.js';
 import pg from 'pg';
+import { filterSql, ownParams, isRanked } from './QueryLanguage/filterSql.js';
 
 const { Pool } = pg;
 
@@ -142,8 +143,8 @@ class postgresEngine {
 
     async executeUpdate(query, entity, setters){
         const alias = this.getEntity(entity.__name, query.entityMap) || entity.__name;
-        const whereSql = `${this.buildWhere(query, entity)} ${this.buildAnd(query, entity)}`.trim();
-        const whereParams = query.parameters ? query.parameters.getParams() : [];
+        const whereParams = ownParams(query);
+        const whereSql = filterSql(this, query, entity, whereParams);
         const params = [...whereParams];
         const setSql = setClause(setters, (c) => this._q(c), (v) => { params.push(v); return `$${params.length}`; });
         const sql = `UPDATE ${this._q(entity.__name)} AS ${alias} SET ${setSql} ${whereSql}`;
@@ -152,8 +153,8 @@ class postgresEngine {
 
     async executeDelete(query, entity){
         const alias = this.getEntity(entity.__name, query.entityMap) || entity.__name;
-        const whereSql = `${this.buildWhere(query, entity)} ${this.buildAnd(query, entity)}`.trim();
-        const whereParams = query.parameters ? query.parameters.getParams() : [];
+        const whereParams = ownParams(query);
+        const whereSql = filterSql(this, query, entity, whereParams);
         const sql = `DELETE FROM ${this._q(entity.__name)} AS ${alias} ${whereSql}`;
         return this.affectedRows(await this._runWithParams(sql, whereParams));
     }
@@ -180,7 +181,7 @@ class postgresEngine {
             // (EF/Npgsql does the same). SUM/AVG must NOT be cast — they can be fractional.
             ...aggs.map(a => `${aggregateSql(a, col, place)}${a.fn === 'COUNT' ? '::int' : ''} AS ${qi(a.alias)}`),
         ].join(', ');
-        let sql = `SELECT ${sel} ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)} GROUP BY ${groups.map(g => `${alias}.${qi(g.column)}`).join(', ')}`;
+        let sql = `SELECT ${sel} ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)} GROUP BY ${groups.map(g => `${alias}.${qi(g.column)}`).join(', ')}`;
         if (having && having.length) {
             sql += ' HAVING ' + having.map(h => { const e = aggregateSql(h.agg, col, place); return `${e} ${h.op} ${place(h.value)}`; }).join(' AND ');
         }
@@ -193,8 +194,8 @@ class postgresEngine {
     async getAggregate(queryObject, entity, fn, column){
         const q = queryObject.script;
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
-        const sql = `SELECT ${fn === 'COUNT_DISTINCT' ? 'COUNT(DISTINCT ' : fn === 'SUM_LENGTH' ? 'SUM(CHAR_LENGTH(' : fn + '('}${alias}.${this._q(column)})${fn === 'SUM_LENGTH' ? ')' : ''} AS value ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)}`;
-        const params = q.parameters ? q.parameters.getParams() : [];
+        const params = ownParams(q);
+        const sql = `SELECT ${fn === 'COUNT_DISTINCT' ? 'COUNT(DISTINCT ' : fn === 'SUM_LENGTH' ? 'SUM(CHAR_LENGTH(' : fn + '('}${alias}.${this._q(column)})${fn === 'SUM_LENGTH' ? ')' : ''} AS value ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)}`;
         const result = await this._runWithParams(sql, params);
         const row = result && result.rows ? result.rows[0] : null;
         return row ? row.value : null;
@@ -205,8 +206,8 @@ class postgresEngine {
         const q = queryObject.script;
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
         const col = `${alias}.${this._q(column)}`;
-        const sql = `SELECT OCTET_LENGTH(${col}) AS size, SUBSTRING(${col} FROM ${start + 1} FOR ${length}) AS bytes ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)} ${this.buildOrderBy(q, entity)} LIMIT 1`;
-        const params = q.parameters ? q.parameters.getParams() : [];
+        const params = ownParams(q);
+        const sql = `SELECT OCTET_LENGTH(${col}) AS size, SUBSTRING(${col} FROM ${start + 1} FOR ${length}) AS bytes ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)} ${this.buildOrderBy(q, entity)} LIMIT 1`;
         const result = await this._runWithParams(sql, params);
         return result && result.rows && result.rows[0] ? result.rows[0] : null;
     }
@@ -406,9 +407,10 @@ class postgresEngine {
                 const _entityAlias = this.getEntity(entity.__name, query.entityMap);
                 // Include buildAnd so chained .and() calls survive into the
                 // COUNT SQL. Without this they were silently dropped.
+                const params = ownParams(query);
                 queryString = {
-                    query: `SELECT ${this.buildCount(query, entity)} ${this.buildFrom(query, entity)} ${this.buildWhere(query, entity)} ${this.buildAnd(query, entity)}`,
-                    params: query.parameters ? query.parameters.getParams() : []
+                    query: `SELECT ${this.buildCount(query, entity)} ${this.buildFrom(query, entity)} ${filterSql(this, query, entity, params)}`,
+                    params
                 };
             }
 
@@ -524,32 +526,25 @@ class postgresEngine {
      */
     buildQuery(query, entity, _context) {
         const _entityStr = this.getEntity(entity.__name, query.entityMap);
-        const params = query.parameters ? query.parameters.getParams() : [];
+        const params = ownParams(query);
 
         // Standard SQL clause order: SELECT ... FROM ... WHERE ... AND ... ORDER BY ... LIMIT ... OFFSET ...
         // The previous order placed LIMIT/OFFSET before ORDER BY, which Postgres rejects as a syntax error.
         let selectClause = this.buildSelectString(query, entity);
-        let whereClause = this.buildWhere(query, entity);
+        const whereClause = filterSql(this, query, entity, params);
         let orderByClause = this.buildOrderBy(query, entity);
 
-        // Postgres tsvector search bolted onto the assembled clauses.
-        // Adds ts_rank as __rank, the @@ predicate, and orders by rank DESC
-        // by default. Param binding happens via `_buildSearch` (it pushes
-        // the term into params and returns $N placeholders).
-        const fts = this._buildSearch(query, entity, params);
-        if (fts) {
-            selectClause = `${selectClause}, ${fts.rankSelect}`;
-            if (whereClause && whereClause.trim().length > 0) {
-                whereClause = `${whereClause} AND ${fts.predicate}`;
-            } else {
-                whereClause = `WHERE ${fts.predicate}`;
-            }
+        // A search adds its rank as __rank and sorts by it, unless the query
+        // has an order of its own.
+        if (isRanked(query)) {
+            params.push(this._searchTerm(query));
+            selectClause = `${selectClause}, ts_rank(${this._searchColumn(query, entity)}, ${this._searchQuery(query, params.length)}) AS __rank`;
             if (!orderByClause || orderByClause.trim().length === 0) {
-                orderByClause = fts.defaultOrder;
+                orderByClause = 'ORDER BY __rank DESC';
             }
         }
 
-        const sql = `SELECT ${query.distinct ? 'DISTINCT ' : ''}${selectClause} ${this.buildFrom(query, entity)} ${whereClause} ${this.buildAnd(query, entity)} ${orderByClause} ${this.buildLimit(query)} ${this.buildSkip(query)}${this.buildLock(query, entity)}`;
+        const sql = `SELECT ${query.distinct ? 'DISTINCT ' : ''}${selectClause} ${this.buildFrom(query, entity)} ${whereClause} ${orderByClause} ${this.buildLimit(query)} ${this.buildSkip(query)}${this.buildLock(query, entity)}`;
 
         return {
             query: sql,
@@ -557,32 +552,32 @@ class postgresEngine {
         };
     }
 
+    /** The tsvector column that createFullTextIndex made (migrationPostgresQuery._ftsColumnName()). */
+    _searchColumn(query, entity) {
+        return `${this.getEntity(query.parentName || entity.__name, query.entityMap)}.${this._q('__tsv')}`;
+    }
+
     /**
-     * Build the Postgres tsvector search plumbing for the current query if
-     * a `.search()` clause was chained. Returns null otherwise.
-     *
-     * Pushes the search term onto the live params array (twice — once for
-     * SELECT, once for WHERE) and returns the corresponding $N placeholders
-     * inline. Caller is responsible for splicing the returned fragments
-     * into the right SELECT/WHERE/ORDER BY positions.
+     * What is bound for the search. With `prefix` it is `sec:* & rev:*`: its
+     * words are letters and digits only (see search()), so none is an operator.
      */
-    _buildSearch(query, entity, params) {
-        if (!query.search) return null;
-        const alias = this.getEntity(query.parentName || entity.__name, query.entityMap);
-        const tsvCol = '__tsv'; // matches migrationPostgresQuery._ftsColumnName()
+    _searchTerm(query) {
+        const { prefix } = query.search;
+        return prefix ? prefix.map(word => `${word}:*`).join(' & ') : query.search.query;
+    }
 
-        // Push the search term twice with sequential $N indices.
-        const baseIndex = params.length;
-        params.push(query.search.query);
-        params.push(query.search.query);
-        const phSelect = `$${baseIndex + 1}`;
-        const phWhere = `$${baseIndex + 2}`;
+    /** The tsquery of the value at place `n`. */
+    _searchQuery(query, n) {
+        const { prefix } = query.search;
+        // A stemming config would shorten the beginning somebody typed as well.
+        const config = query.search.config || (prefix ? 'simple' : null);
+        return `${prefix ? 'to_tsquery' : 'plainto_tsquery'}(${config ? `'${config}'::regconfig, ` : ''}$${n})`;
+    }
 
-        return {
-            rankSelect: `ts_rank(${alias}.${this._q(tsvCol)}, plainto_tsquery(${phSelect})) AS __rank`,
-            predicate: `${alias}.${this._q(tsvCol)} @@ plainto_tsquery(${phWhere})`,
-            defaultOrder: `ORDER BY __rank DESC`,
-        };
+    /** The search as a condition (see QueryLanguage/filterSql.js). */
+    searchCondition(query, entity, params) {
+        params.push(this._searchTerm(query));
+        return `${this._searchColumn(query, entity)} @@ ${this._searchQuery(query, params.length)}`;
     }
 
     /**

@@ -311,6 +311,18 @@ test('Postgres search composes with prior .where() (parameter ordering preserved
     assert.equal(out.params[2], 'login');
 });
 
+test('a search written twice from one query (a retry) binds its values once each time', () => {
+    for (const Engine of [SQLiteEngine, MySQLEngine, PostgresEngine]) {
+        const { script, entity } = buildScript((ctx) =>
+            ctx.MemoryDoc.where('d => d.workspaceId == $$', 42).search({ in: ['title', 'body'], query: 'login' }));
+        const engine = new Engine();
+        const first = engine.buildQuery(script, entity, {});
+        const again = engine.buildQuery(script, entity, {});
+        assert.deepEqual(again.params, first.params, Engine.name);
+        assert.equal(again.query, first.query, Engine.name);
+    }
+});
+
 test('MySQL search clauses appear in correct SQL order (WHERE before ORDER BY before LIMIT)', () => {
     const { script, entity } = buildScript((ctx) =>
         ctx.MemoryDoc.search({ in: ['title', 'body'], query: 'login' }).take(5)

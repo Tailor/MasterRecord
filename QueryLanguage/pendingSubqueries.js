@@ -20,13 +20,14 @@ export function writeSubqueries(script, engine){
     if(!list || !list.length) return;
     for(const { token, script: inner, entity, context } of list.splice(0)){
         writeSubqueries(inner, engine);
-        script.subqueries[token] = moveParameters(engine.buildQuery(inner, entity, context).query, inner, script.parameters);
+        const { query, params } = engine.buildQuery(inner, entity, context);
+        script.subqueries[token] = moveParameters(query, params, script.parameters);
     }
 }
 
 /** A PostgreSQL subquery as one line, its $n renumbered to the places its values get in `parameters`. */
-export function moveParameters(query, inner, parameters){
-    const places = (inner.parameters ? inner.parameters.getParams() : []).map(v => parameters.addParam(v, 'postgres'));
+export function moveParameters(query, params, parameters){
+    const places = params.map(v => parameters.addParam(v, 'postgres'));
     return String(query).replace(/\s+/g, ' ').trim()
         .replace(/\$(\d+)\b/g, (m, n) => (places[Number(n) - 1] !== undefined ? places[Number(n) - 1] : m));
 }

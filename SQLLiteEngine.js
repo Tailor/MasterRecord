@@ -9,6 +9,7 @@ import tools from './Tools.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
 import { logCommand } from './logging.js';
 import { checkFault } from './faults.js';
+import { filterSql, ownParams, isRanked } from './QueryLanguage/filterSql.js';
 
 class SQLLiteEngine {
 
@@ -79,8 +80,8 @@ class SQLLiteEngine {
 
     async executeUpdate(query, entity, setters){
         const alias = this.getEntity(entity.__name, query.entityMap) || entity.__name;
-        const whereSql = `${this.buildWhere(query, entity)} ${this.buildAnd(query, entity)}`.trim();
-        const whereParams = query.parameters ? query.parameters.getParams() : [];
+        const whereParams = ownParams(query);
+        const whereSql = filterSql(this, query, entity, whereParams);
         const setParams = [];
         const setSql = setClause(setters, (c) => `[${c}]`, (v) => { setParams.push(v); return '?'; });
         const sql = `UPDATE [${entity.__name}] AS ${alias} SET ${setSql} ${whereSql}`;
@@ -89,8 +90,8 @@ class SQLLiteEngine {
 
     async executeDelete(query, entity){
         const alias = this.getEntity(entity.__name, query.entityMap) || entity.__name;
-        const whereSql = `${this.buildWhere(query, entity)} ${this.buildAnd(query, entity)}`.trim();
-        const whereParams = query.parameters ? query.parameters.getParams() : [];
+        const whereParams = ownParams(query);
+        const whereSql = filterSql(this, query, entity, whereParams);
         const sql = `DELETE FROM [${entity.__name}] AS ${alias} ${whereSql}`;
         return this.affectedRows(this._runWithParams(sql, whereParams));
     }
@@ -117,7 +118,7 @@ class SQLLiteEngine {
         ].join(', ');
         const params = [...selParams, ...(q.parameters ? q.parameters.getParams() : [])];
         const place = (v) => { params.push(v); return '?'; };
-        let sql = `SELECT ${sel} ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)} GROUP BY ${groups.map(g => `${alias}.[${g.column}]`).join(', ')}`;
+        let sql = `SELECT ${sel} ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)} GROUP BY ${groups.map(g => `${alias}.[${g.column}]`).join(', ')}`;
         if (having && having.length) {
             sql += ' HAVING ' + having.map(h => { const e = aggregateSql(h.agg, col, place); return `${e} ${h.op} ${place(h.value)}`; }).join(' AND ');
         }
@@ -130,8 +131,8 @@ class SQLLiteEngine {
     async getAggregate(queryObject, entity, fn, column){
         const q = queryObject.script;
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
-        const sql = `SELECT ${fn === 'COUNT_DISTINCT' ? 'COUNT(DISTINCT ' : fn === 'SUM_LENGTH' ? 'SUM(LENGTH(' : fn + '('}${alias}.[${column}])${fn === 'SUM_LENGTH' ? ')' : ''} AS value ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)}`;
-        const params = q.parameters ? q.parameters.getParams() : [];
+        const params = ownParams(q);
+        const sql = `SELECT ${fn === 'COUNT_DISTINCT' ? 'COUNT(DISTINCT ' : fn === 'SUM_LENGTH' ? 'SUM(LENGTH(' : fn + '('}${alias}.[${column}])${fn === 'SUM_LENGTH' ? ')' : ''} AS value ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)}`;
         const row = this._observed(sql, params, () => this.db.prepare(sql).get(...this._bind(params)));
         return row ? row.value : null;
     }
@@ -145,8 +146,8 @@ class SQLLiteEngine {
         const q = queryObject.script;
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
         const col = `CAST(${alias}.[${column}] AS BLOB)`;
-        const sql = `SELECT LENGTH(${col}) AS size, SUBSTR(${col}, ${start + 1}, ${length}) AS bytes ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)} ${this.buildOrderBy(q, entity)} LIMIT 1`;
-        const params = q.parameters ? q.parameters.getParams() : [];
+        const params = ownParams(q);
+        const sql = `SELECT LENGTH(${col}) AS size, SUBSTR(${col}, ${start + 1}, ${length}) AS bytes ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)} ${this.buildOrderBy(q, entity)} LIMIT 1`;
         return this._observed(sql, params, () => this.db.prepare(sql).get(...this._bind(params))) || null;
     }
 
@@ -247,8 +248,7 @@ class SQLLiteEngine {
                 }
             }
             if(queryString.query){
-                // Get parameters from query script
-                const params = query.parameters ? query.parameters.getParams() : [];
+                const params = queryString.params || ownParams(query);
                 const queryReturn = this._observed(queryString.query, params, () => this.db.prepare(queryString.query).get(...this._bind(params)));
                 return Promise.resolve(queryReturn);
             }
@@ -319,12 +319,12 @@ class SQLLiteEngine {
                 // Include buildAnd so chained .and() calls (separate from
                 // .where()) survive into the COUNT SQL. Without this they
                 // were silently dropped.
-                queryString.query = `SELECT ${this.buildCount(query, entity)} ${this.buildFrom(query, entity)} ${this.buildWhere(query, entity)} ${this.buildAnd(query, entity)}`
+                queryString.params = ownParams(query);
+                queryString.query = `SELECT ${this.buildCount(query, entity)} ${this.buildFrom(query, entity)} ${filterSql(this, query, entity, queryString.params)}`;
             }
             if(queryString.query){
                 const queryCount = queryString.query
-                // Get parameters from query script
-                const params = query.parameters ? query.parameters.getParams() : [];
+                const params = queryString.params || ownParams(query);
                 const queryReturn = this._observed(queryCount, params, () => this.db.prepare(queryCount).get(...this._bind(params)));
                 return Promise.resolve(queryReturn);
             }
@@ -350,8 +350,7 @@ class SQLLiteEngine {
                 selectQuery = this.buildQuery(query, entity, context);
             }
             if(selectQuery.query){
-                // Get parameters from query script
-                const params = query.parameters ? query.parameters.getParams() : [];
+                const params = selectQuery.params || ownParams(query);
                 const queryReturn = this._observed(selectQuery.query, params, () => this.db.prepare(selectQuery.query).all(...this._bind(params)));
                 return Promise.resolve(queryReturn);
             }
@@ -394,6 +393,8 @@ class SQLLiteEngine {
     }
 
     buildQuery(query, entity, context, _limit){
+        const params = ownParams(query);
+        const ranked = isRanked(query);
 
         const queryObject = {};
         queryObject.entity = this.getEntity(entity.__name, query.entityMap);
@@ -401,61 +402,55 @@ class SQLLiteEngine {
         queryObject.count = this.buildCount(query, entity);
         queryObject.from = this.buildFrom(query, entity);
         queryObject.include = this.buildInclude(query, entity, context, queryObject);
-        queryObject.where = this.buildWhere(query, entity);
-        queryObject.and = this.buildAnd(query, entity);
+        queryObject.where = filterSql(this, query, entity, params, ranked);
         queryObject.take = this.buildTake(query);
         queryObject.skip = this.buildSkip(query);
         queryObject.orderBy = this.buildOrderBy(query, entity);
 
-        // FTS5 full-text search bolted on top of the assembled query.
-        // The FTS5 virtual table is joined by rowid==id; we add a `__rank`
-        // column, a MATCH predicate against the search query, and default
-        // to ordering by rank if the user didn't chain their own .orderBy().
-        const fts = this._buildSearch(query, entity);
-        if (fts) {
-            queryObject.select = queryObject.select.replace(/\s*$/, `, ${fts.rankSelect} `);
-            queryObject.from = `${queryObject.from} ${fts.join}`;
-            if (queryObject.where && queryObject.where.trim().length > 0) {
-                queryObject.where = `${queryObject.where} AND ${fts.predicate}`;
-            } else {
-                queryObject.where = `WHERE ${fts.predicate}`;
-            }
+        // A search adds its rank as __rank and sorts by it, unless the query
+        // has an order of its own. FTS5 knows the rank only where its table is
+        // joined and matched.
+        if (ranked) {
+            const fts = this._searchTable(entity);
+            queryObject.select = queryObject.select.replace(/\s*$/, `, ${fts}.rank AS __rank `);
+            queryObject.from = `${queryObject.from} JOIN ${fts} ON ${fts}.rowid = ${this.getEntity(query.parentName || entity.__name, query.entityMap)}.id`;
             if (!queryObject.orderBy || queryObject.orderBy.trim().length === 0) {
-                queryObject.orderBy = fts.defaultOrder;
+                // bm25: the lowest is the best.
+                queryObject.orderBy = `ORDER BY ${fts}.rank`;
             }
         }
 
-        const queryString = `${queryObject.select} ${queryObject.count} ${queryObject.from} ${queryObject.include} ${queryObject.where} ${queryObject.and} ${queryObject.orderBy} ${queryObject.take} ${queryObject.skip}`;
+        const queryString = `${queryObject.select} ${queryObject.count} ${queryObject.from} ${queryObject.include} ${queryObject.where} ${queryObject.orderBy} ${queryObject.take} ${queryObject.skip}`;
         return {
                 query : queryString,
+                params,
                 entity : this.getEntity(entity.__name, query.entityMap)
         }
 
     }
 
     /**
-     * Build the FTS5 plumbing fragments for the current query if a
-     * `.search()` clause was chained. Returns null if not.
+     * The FTS5 table that createFullTextIndex made. Written by its real name,
+     * without brackets and without an alias: `[_fts] MATCH ?` and an aliased
+     * table both fail with `no such column`.
      */
-    _buildSearch(query, entity){
-        if (!query.search) return null;
-        const alias = this.getEntity(query.parentName || entity.__name, query.entityMap);
-        const ftsTable = `${entity.__name}_fts`;
-        // FTS5's MATCH operator does not work with bracket-quoted aliases —
-        // `[_fts] MATCH ?` errors with `no such column: _fts`. We must use
-        // the FTS5 table name (or an unbracketed alias) directly in MATCH.
-        // Aliasing the FTS5 table also breaks MATCH; reference the table by
-        // its real name throughout the JOIN and WHERE.
-        const placeholder = query.parameters
-            ? query.parameters.addParam(query.search.query, 'sqlite')
-            : '?';
-        return {
-            rankSelect: `${ftsTable}.rank AS __rank`,
-            join: `JOIN ${ftsTable} ON ${ftsTable}.rowid = ${alias}.id`,
-            predicate: `${ftsTable} MATCH ${placeholder}`,
-            // FTS5 rank is bm25; lower = more relevant. ASC gives best-first.
-            defaultOrder: `ORDER BY ${ftsTable}.rank`,
-        };
+    _searchTable(entity){ return `${entity.__name}_fts`; }
+
+    /**
+     * What is bound for the search. With `prefix` it is `"sec"* "rev"*`: every
+     * word, by how it begins, quoted so that AND, OR, NOT and NEAR are words.
+     */
+    _searchTerm(query){
+        const { prefix } = query.search;
+        return prefix ? (prefix.map(word => `"${word}"*`).join(' ') || '""') : query.search.query;
+    }
+
+    /** The search as a condition (see QueryLanguage/filterSql.js). */
+    searchCondition(query, entity, params, joined){
+        params.push(this._searchTerm(query));
+        const fts = this._searchTable(entity);
+        if(joined) return `${fts} MATCH ?`;
+        return `${this.getEntity(query.parentName || entity.__name, query.entityMap)}.id IN (SELECT rowid FROM ${fts} WHERE ${fts} MATCH ?)`;
     }
 
     buildOrderBy(query, entity){

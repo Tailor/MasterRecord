@@ -109,7 +109,7 @@ chunk.Document = newDocumentId;
 chunk.document_id = newDocumentId;
 ```
 
-Either also takes the parent itself, new or saved, as for a new row (since **v1.52.0**): `chunk.Document = newDocument`. A new parent is
+Either also takes the parent itself, new or saved, as for a new row (since **v1.53.0**): `chunk.Document = newDocument`. A new parent is
 saved first. The property you assign last counts. It works on a queried row and on a row you added and saved.
 
 Both push the same canonical name (`Document`) to `__dirtyFields` and store the value where the engine UPDATE builders read it. Before v1.1.3, `chunk.document_id = newDocumentId` on a loaded entity crashed with `Cannot read properties of undefined (reading 'set')` because the tracker's setter dereferenced `__entity['document_id'].set` — and `__entity` only has the relationship property `Document`, not a separate `document_id` field. That forced users into the `context.db` raw-SQL escape hatch for UPDATE-by-FK.
