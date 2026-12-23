@@ -33,8 +33,7 @@ function relationsOf(def) {
             const column = col.foreignKey || col.name || field;
             // `declared`: the model has the foreign key as a column of its own too, which is written by itself.
             found.parents.push({ field, column, table: col.foreignTable, declared: column !== field && isObject(def[column]) });
-        }
-        else if (col.type === 'hasMany' || col.type === 'hasOne' || col.type === 'hasManyThrough') found.children.push({ field, col });
+        } else if (col.type === 'hasMany' || col.type === 'hasOne' || col.type === 'hasManyThrough') found.children.push({ field, col });
     }
     relationsCache.set(def, found);
     return found;
@@ -79,6 +78,11 @@ export function setForeignKey(row, { column, declared }, key, parent = null) {
         takenKeys.get(row).set(column, { parent, key });
     }
     row[column] = key;
+}
+
+/** The row is saved: its foreign keys mean the keys they hold. */
+export function forgetParents(row) {
+    takenKeys.delete(row);
 }
 
 /**

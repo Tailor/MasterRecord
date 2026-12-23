@@ -1,5 +1,29 @@
 # MasterRecord Changelog
 
+## v1.51.0 — a new row that points at a new parent gets its key
+
+**Fixed: the foreign key was saved as NULL, without an error,** when a new row was given its parent as an object:
+
+| `child` is new and… | Before | Now |
+|---|---|---|
+| `child.parent_id = new Parent()` | parent saved, `parent_id` NULL | |
+| `child.Parent = new Parent()` | parent not saved after `add()`, `parent_id` NULL | |
+| the same, and the parent is added too | `parent_id` NULL; with `child.parent_id` and `add()` the parent was saved twice | one parent, and its key |
+| `child.parent_id = savedParent` after `add()` | `parent_id` NULL | the key |
+
+It works on `add()`, `.new()` and `bulkCreate()`, alone and in a batch, on SQLite, PostgreSQL and MySQL. Afterwards the parent object
+has its new key, and `child.parent_id` reads it.
+
+- **A new parent is saved as if you had added it**, with its own new parents, whatever the order you added the rows in. Rows that share
+  one parent object share one row. In a batch, the rows of one table keep the order they were added in.
+- **`insert()` still never saves a parent.** It takes the key of a saved one, also of a plain row that `insert()` gave. For a new parent
+  it now throws "is an unsaved Parent; save it first or pass its key", where a parent that was never added was stored as NULL.
+- An object with a key that nobody added is looked up first: a row that is there is linked, not saved again.
+- A parent and a child that name each other (`parent.Child = [child]`, `child.Parent = parent`) can both be added. It failed on a duplicate key.
+
+**Now an error, where NULL was stored:** new rows that need each other's keys in a circle, a Promise (a forgotten `await`), an array or a date
+in place of a parent, and a parent that has no key after it is saved.
+
 ## v1.50.0 — `db.set()` runs for nullable columns of a new row
 
 **Fixed: a nullable column's setter was skipped on insert.** It ran only for `notNullable()` columns, while an update ran

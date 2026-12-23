@@ -542,6 +542,18 @@ class Post {
 }
 ```
 
+A new row can be given its parent as a key or as an object, on the navigation or on the foreign key. A parent that is new too is
+saved first, with or without an `add()` of its own:
+
+```javascript
+const user = Object.assign(new User(), { name: 'Alice' });
+db.Post.add(Object.assign(new Post(), { title: 'First', User: user }));      // or user_id: user
+db.Post.add(Object.assign(new Post(), { title: 'Second', User: user }));
+await db.saveChanges();     // one user, two posts with its key; user.id is set
+```
+
+`insert()` writes only its own row: give it a saved parent or its key.
+
 ### Field Transformers
 
 Store complex JavaScript types in simple database columns:

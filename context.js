@@ -23,7 +23,7 @@ import DatabaseFacade from './Migrations/DatabaseFacade.js';
 import SQLLiteEngine from './SQLLiteEngine.js';
 import MySQLEngine from './mySQLEngine.js';
 import insertManager from './insertManager.js';
-import { insertWaves, joinNewParents } from './insertOrder.js';
+import { forgetParents, insertWaves, joinNewParents } from './insertOrder.js';
 import deleteManager from './deleteManager.js';
 import EntityTrackerModel from './Entity/entityTrackerModel.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
@@ -3846,6 +3846,7 @@ class context {
     _reconcileFlushed(captured) {
         const detach = [];
         for (const { entity, generation, wasDelete } of captured) {
+            forgetParents(entity);
             if ((entity.__version || 0) !== generation) {
                 // A mutation landed during the flush; keep the new pending change.
                 continue;
