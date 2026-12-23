@@ -4,67 +4,90 @@
 
 When you define a `belongsTo` relationship in MasterRecord, the ORM creates **two separate properties** on your model instances:
 
-1. **The foreign key field** (e.g., `document_id`) - the actual database column value
-2. **The relationship property** (e.g., `Document`) - for accessing/setting the related object or ID
+1. **The foreign key field** (e.g., `document_id`) - the value of the database column
+2. **The relationship property** (e.g., `Document`) - for loading the related row, or setting it
 
 ## How belongsTo Works Internally
 
 ### Entity Definition
 
 ```javascript
-// DocumentChunk entity
-DocumentChunk(db) {
-  db.integer("id").primary().notNull().autoIncrement();
-  db.string("content");
-  db.belongsTo("Document", "document_id");  // Creates both Document and document_id properties
+class DocumentChunk {
+    id(db) { db.integer().primary().auto(); }
+    content(db) { db.text(); }
+    Document(db) { db.belongsTo('Document', 'document_id'); }
 }
 ```
 
-The `belongsTo("Document", "document_id")` call:
-- **Does NOT** create a separate `document_id` field definition
-- Tells MasterRecord that `document_id` is a foreign key to the `Document` entity
-- Creates a relationship property named `Document`
+The `belongsTo('Document', 'document_id')` call:
+- Tells MasterRecord that the column `document_id` holds the key of a `Document` row
+- Creates that column in the table, with a `FOREIGN KEY` constraint. Do **not** declare `document_id` as a field too: creating the table then fails with "duplicate column name"
+- Creates a relationship property with the name of the method, here `Document`
+
+Without the second argument the column is the parent's name in lower case plus `_id`: `document_id`.
+
+The column is `NOT NULL`, and deleting the document deletes its chunks. To change that:
+
+```javascript
+Document(db) { db.belongsTo('Document').nullable().onDelete('setNull'); }  // or 'restrict', 'noAction', 'cascade'
+```
 
 ### Model Instance Properties
 
 When you query records or create new instances, **both properties are available**:
 
 ```javascript
-const chunk = context.DocumentChunk.where("r => r.id == 1").single();
+const chunk = await context.DocumentChunk.where(c => c.id == $$, 1).single();
 
-// Both of these work:
-console.log(chunk.document_id);  // Accesses the foreign key value (e.g., 5)
-console.log(chunk.Document);     // Accesses the relationship (object or ID)
+console.log(chunk.document_id);          // The foreign key value (e.g., 5)
+
+const document = await chunk.Document;   // Loads the document with one query, the first time
+console.log(document.title);
 ```
+
+For a list, load all parents with one query and read them without `await`:
+
+```javascript
+const chunks = await context.DocumentChunk.include(c => c.Document).toList();
+console.log(chunks[0].Document.title);
+```
+
+See [Loading related rows](../readme.md#loading-related-rows) in the readme.
+
+`JSON.stringify(chunk)` and `chunk.toObject()` leave the key out. Add it when you send the row: `{ ...chunk.toObject(), document_id: chunk.document_id }`.
 
 ## Usage Patterns
 
 ### Pattern 1: INSERT Operations (Setting Foreign Keys)
 
-Both the relationship property name and the foreign-key column name work (since **v1.1.3** — before that, only the relationship property reliably tracked the assignment).
+Both the relationship property name and the foreign-key column name work:
 
 ```javascript
-// Option A — relationship property name (always worked)
+// Option A — relationship property name
 const chunk = context.DocumentChunk.new();
 chunk.content = "Sample content";
 chunk.Document = documentId;
 await chunk.save();
+```
 
-// Option B — foreign-key column name (fixed in v1.1.3)
+```javascript
+// Option B — foreign-key column name
 const chunk = context.DocumentChunk.new();
 chunk.content = "Sample content";
 chunk.document_id = documentId;
 await chunk.save();
 ```
 
-Both paths produce identical state internally — the FK setter aliases to the relationship property's tracking. Pick whichever feels more natural for your call site. Useful when you only have the ID handy and don't want the noise of "set the relationship property" semantics for what is effectively a scalar assignment.
+Both do the same.
 
 #### Giving the parent as an object
 
-Either property also takes the parent itself (since **v1.51.0** for a new parent):
+Either property also takes the parent itself, new or saved:
 
 ```javascript
 const document = Object.assign(new Document(), { title: 'Report' });
+const chunk = context.DocumentChunk.new();
+chunk.content = 'Sample content';
 chunk.Document = document;          // or chunk.document_id = document
 await context.saveChanges();        // the document first, then the chunk with its key
 document.id;                        // set
@@ -82,8 +105,8 @@ When **reading or filtering records**, use the **foreign key field name**:
 
 ```javascript
 // ✅ CORRECT - Use foreign key for filtering
-const chunks = context.DocumentChunk
-  .where(`r => r.document_id == ${docId}`)
+const chunks = await context.DocumentChunk
+  .where(c => c.document_id == $$, docId)
   .toList();
 
 // ✅ CORRECT - Use foreign key in JavaScript filters
@@ -95,11 +118,23 @@ if (chunk.document_id === targetId) {
 }
 ```
 
-**Why?** When records are loaded from the database, the raw column data includes `document_id`. The `build` method (`Entity/entityTrackerModel.js`) creates getters/setters for all non-relationship fields from the database result.
+**Why?** `document_id` is the column in the table. `where(c => c.Document == $$, …)` fails with "no such column".
+
+`where()` and `select()` know the column. `orderBy()`, `pluck()`, `join()`, `groupBy()` and `executeUpdate()` take only fields that the model declares, and refuse `document_id`. When you need them, give the relationship the name of the column:
+
+```javascript
+class DocumentChunk {
+    id(db) { db.integer().primary().auto(); }
+    content(db) { db.text(); }
+    document_id(db) { db.belongsTo('Document', 'document_id'); }
+}
+```
+
+Then there is one property, `document_id`: it is the key, or the document itself after `include(c => c.document_id)`.
 
 ### Pattern 3: UPDATE Operations
 
-For updates, both properties are equivalent (since **v1.1.3**):
+For updates, both properties are equivalent:
 
 ```javascript
 // Using relationship property
@@ -107,12 +142,14 @@ chunk.Document = newDocumentId;
 
 // Using foreign key directly
 chunk.document_id = newDocumentId;
+
+await context.saveChanges();
 ```
 
-Either also takes the parent itself, new or saved, as for a new row (since **v1.53.0**): `chunk.Document = newDocument`. A new parent is
+Either also takes the parent itself, new or saved, as for a new row: `chunk.Document = newDocument`. A new parent is
 saved first. The property you assign last counts. It works on a queried row and on a row you added and saved.
 
-Both push the same canonical name (`Document`) to `__dirtyFields` and store the value where the engine UPDATE builders read it. Before v1.1.3, `chunk.document_id = newDocumentId` on a loaded entity crashed with `Cannot read properties of undefined (reading 'set')` because the tracker's setter dereferenced `__entity['document_id'].set` — and `__entity` only has the relationship property `Document`, not a separate `document_id` field. That forced users into the `context.db` raw-SQL escape hatch for UPDATE-by-FK.
+Both mark the relationship as changed under the same name: `chunk.__dirtyFields` lists `Document` in either case.
 
 ## Code References
 
@@ -122,31 +159,24 @@ Both push the same canonical name (`Document`) to `__dirtyFields` and store the 
 - `Entity/entityTrackerModel.js` defines the properties: `_defineTrackedColumn()` for `document_id` (from the database column) and
   `_defineNavigation()` for `Document`. A queried row and a row that was added and saved get the same ones.
 
-## Real-World Example from bookbag-ce
-
-In `bookbag-ce`, the `UserChat` entity demonstrates this pattern:
+## Example: Messages of a Chat
 
 ```javascript
 // Entity definition
-UserChat(db) {
-  db.integer("id").primary().notNull().autoIncrement();
-  db.belongsTo("Chat", "chat_id");  // Only defines relationship, not chat_id field
+class UserChat {
+    id(db) { db.integer().primary().auto(); }
+    Chat(db) { db.belongsTo('Chat', 'chat_id'); }
 }
 
-// Controller usage (chatController.js:66)
-const messages = context.UserChat
-  .where(`r => r.chat_id == ${chatId}`)  // ✅ Uses foreign key for filtering
+// Controller usage
+const messages = await context.UserChat
+  .where(m => m.chat_id == $$, chatId)  // ✅ Uses foreign key for filtering
   .toList();
 ```
 
-Even though `chat_id` is never explicitly defined as a field, it's accessible because:
-1. The database returns `chat_id` as a column
-2. `entityTrackerModel.build()` creates properties for all columns from the result
-3. The `belongsTo` relationship doesn't prevent the foreign key from being accessible
+`chat_id` is not declared as a field of its own. It is there because `belongsTo` creates the column, and a row that is read from the database gets a property for each of its columns.
 
 ## Foreign Key Column Type
-
-> Behavior since **v1.1.2**.
 
 The foreign-key column's SQL type is **automatically resolved from the parent entity's primary-key type**. You do not declare a type on the FK; it inherits from the parent.
 
@@ -171,21 +201,23 @@ This matters across engines:
 | `bigint`       | INTEGER         | BIGINT            | BIGINT            |
 | `uuid`         | TEXT            | VARCHAR(36)       | UUID              |
 
-Before v1.1.2, every belongsTo FK was declared INTEGER regardless of the parent's PK type. SQLite tolerated the mismatch (dynamic typing), but Postgres and MySQL rejected inserts of string IDs into INTEGER columns. The resolver is order-independent: register child and parent entities in either order via `dbset()`.
+The order in which you register the child and the parent with `dbset()` does not matter.
 
 ## Summary
 
 | Operation | Property to Use | Example |
 |-----------|----------------|---------|
-| **INSERT** (setting FK) | Relationship property | `chunk.Document = docId` |
+| **INSERT** (setting FK) | Either | `chunk.document_id = docId` |
 | **READ** (accessing FK) | Foreign key field | `chunk.document_id` |
-| **FILTER** (where clauses) | Foreign key field | `r.document_id == 5` |
-| **UPDATE** (changing FK) | Either (prefer relationship) | `chunk.Document = newId` |
+| **READ** (loading the parent) | Relationship property | `await chunk.Document` |
+| **FILTER** (where clauses) | Foreign key field | `c => c.document_id == $$` |
+| **UPDATE** (changing FK) | Either | `chunk.document_id = newId` |
 
 ## Key Takeaways
 
 1. **belongsTo creates TWO properties**, not one
-2. The **foreign key column** (`document_id`) is automatically available from database results
-3. The **relationship property** (`Document`) is created by the ORM for setting relationships
-4. **Use the relationship property for INSERT**, foreign key field for READ/FILTER
-5. Both properties reference the same underlying foreign key value in the database
+2. The **foreign key column** (`document_id`) comes with every row, and is the one to filter by
+3. The **relationship property** (`Document`) loads the parent: with `await`, or for many rows with `include()`
+4. Set **either** one, with a key or with the parent itself
+5. Both stand for the same foreign key value in the database
+
