@@ -26,7 +26,6 @@ class queryScript{
         select : false,
         where: false,
         and : [],
-        include : [],
         raw: false,
         entity : "",
         entityMap : [],
@@ -53,7 +52,6 @@ class queryScript{
             select : false,
             where: false,
             and : [],
-            include : [],
             raw: false,
             entity : "",
             entityMap : [],
@@ -109,11 +107,6 @@ class queryScript{
         return this.script;
     }
 
-    include(text, entityName){
-        this.buildScript(text, "include", this.script, entityName);
-        return this.script;
-    }
-
     select(text, entityName){
         this.buildScript(text, "select", this.script, entityName);
         return this.script;
@@ -151,20 +144,9 @@ class queryScript{
         // lets break the string into a list of functions
         this.buildFields(text, cachedExpr);
 
-        if(type === "include"){
-            if(cachedExpr.selectFields){
-                if(!this.isMapped(cachedExpr.selectFields[0], obj.entityMap)){
-                    obj.entityMap.push({
-                        name: tools.capitalizeFirstLetter(cachedExpr.selectFields[0]),
-                        entity : tools.getRandomLetter(1, obj.entityMap)
-                    });
-                }
-            };
-        }
-
         this.describeExpressionParts(cachedExpr[entityName], type === "where" || type === "and");
         this.describeExpressionPartsFunctions(cachedExpr[entityName], querySections.functions);
-        if(type === "include" || type === "and"){
+        if(type === "and"){
             obj[type].push(cachedExpr);
         }
         else if(type === "where"){
@@ -343,52 +325,6 @@ class queryScript{
 
                 // is the function name white listed
                 if(this.isFunction(part.name)){
-                    const scriptInner =  {
-                        select : false,
-                        where: false,
-                        and : [],
-                        include : [],
-                        raw: false,
-                        entity : "",
-                        entityMap : [],
-                        take : null,   // null: no limit; 0: no rows
-                        skip: 0,
-                        orderBy : false,
-                        orderByDesc : false
-                    };
-                    
-                    if(part.name === "where"){
-                        // TODO: we need to Get this working 
-                        // recall to parse inner query of function that is being called 
-                        this.buildScript(part.inside, part.name, scriptInner, part.parentFeild);
-                        part.parentName = scriptInner.parentName;
-                        part.entity = scriptInner.where.entity;
-                        part.expr = scriptInner.where.expr;
-                        part.selectFields = scriptInner.where.selectFields;
-                        part[scriptInner.parentName] = scriptInner.where[scriptInner.parentName];
-                    }
-                    if(part.name === "include"){
-                        // TODO: we need to Get this working 
-                        // recall to parse inner query of function that is being called 
-                        this.buildScript(part.inside, part.name, scriptInner, part.parentFeild);
-                        part.parentName = scriptInner.parentName;
-                        part.entity = scriptInner.include.entity;
-                        part.expr = scriptInner.include.expr;
-                        part.selectFields = scriptInner.include.selectFields;
-                        part[scriptInner.parentName] = scriptInner.include[scriptInner.parentName];
-    
-                    }
-                    if(part.name === "select"){
-                        // TODO: we need to Get this working 
-                        // recall to parse inner query of function that is being called 
-                        this.buildScript(part.inside, part.name, scriptInner, part.parentFeild);
-                        part.parentName = scriptInner.parentName;
-                        part.entity = scriptInner.select.entity;
-                        part.expr = scriptInner.select.expr;
-                        part.selectFields = scriptInner.select.selectFields;
-                        part[scriptInner.parentName] = scriptInner.select[scriptInner.parentName];
-                    }
-
                     // will search multiple values in a field
                     if(part.name === "any"){
                         // var members = data.memberContext.Member.where(r => r.first_name.any($$), "Rich, james, Oliver" ).toList();
@@ -422,7 +358,7 @@ class queryScript{
 
                 }
                 else{
-                throw "Cannot have inner functions unless its a Where, Include, Select or Like caluse"
+                throw "Cannot have inner functions unless its a like, ilike or any call"
                 }  
             }
         }
@@ -529,8 +465,6 @@ class queryScript{
         return false;
     }
 
-    //const res1 = extractInside(`User.include(a => a.Profile.where(r => r.name.startWith(i))).single()`, 'where');
-    // const res2 = extractInside(`User.include(a => a.Profile.select(r => r.name === "rick")).single()`, 'select');
     extractInside(str, fname) {
         if(this.isFunction(fname)){
             const startIndex = str.indexOf(fname) + fname.length;
@@ -554,7 +488,7 @@ class queryScript{
     }
     
     isFunction(func){
-        const funcList = [ "include", "like", "ilike", "any"]
+        const funcList = [ "like", "ilike", "any"]
         for(let i =0; i < funcList.length; i++){
             if(funcList[i] === func){
                 return true

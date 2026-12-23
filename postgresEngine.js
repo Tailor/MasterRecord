@@ -754,7 +754,7 @@ class postgresEngine {
         return groupSql(exprs, exprToSql);
     }
 
-    /** FOR UPDATE [SKIP LOCKED | NOWAIT] for forUpdate(); only the main table, so an include()'s outer join is allowed. */
+    /** FOR UPDATE [SKIP LOCKED | NOWAIT] for forUpdate(); only the main table's rows are locked. */
     buildLock(query, entity) {
         if (!query.lock) return '';
         const alias = this.getEntity(entity.__name, query.entityMap) || entity.__name;

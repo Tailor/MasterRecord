@@ -436,7 +436,7 @@ class MySQLEngine {
     /**
      * Build complete SELECT query
      */
-    buildQuery(query, entity, context) {
+    buildQuery(query, entity, _context) {
         if (!entity) {
             console.log("Error: Entity object is blank");
             return { query: "" };
@@ -447,7 +447,6 @@ class MySQLEngine {
             entity: this.getEntity(entity.__name, query.entityMap),
             select: this.buildSelect(query, entity),
             from: this.buildFrom(query, entity),
-            include: this.buildInclude(query, entity, context, {}),
             where: filterSql(this, query, entity, params),
             orderBy: this.buildOrderBy(query, entity),
             take: this.buildTake(query),
@@ -465,7 +464,7 @@ class MySQLEngine {
             }
         }
 
-        const queryString = `${queryObject.select} ${queryObject.from} ${queryObject.include} ${queryObject.where} ${queryObject.orderBy} ${queryObject.take} ${queryObject.skip}${query.lock ? ` FOR UPDATE${query.lock.skipLocked ? ' SKIP LOCKED' : query.lock.noWait ? ' NOWAIT' : ''}` : ''}`;
+        const queryString = `${queryObject.select} ${queryObject.from} ${queryObject.where} ${queryObject.orderBy} ${queryObject.take} ${queryObject.skip}${query.lock ? ` FOR UPDATE${query.lock.skipLocked ? ' SKIP LOCKED' : query.lock.noWait ? ' NOWAIT' : ''}` : ''}`;
         return {
             query: queryString,
             params,
@@ -615,48 +614,6 @@ class MySQLEngine {
         return "";
     }
 
-    buildInclude(query, entity, context) {
-        const includeQueries = [];
-        const $that = this;
-
-        for (const part in query.include) {
-            const includeEntity = query.include[part];
-            if (includeEntity) {
-                const parentObj = includeEntity[query.parentName];
-                let currentContext = "";
-                if (includeEntity.selectFields) {
-                    currentContext = context[tools.capitalizeFirstLetter(includeEntity.selectFields[0])];
-                }
-
-                if (parentObj) {
-                    parentObj.entityMap = query.entityMap;
-                    let foreignKey = $that.getForeignKey(entity.__name, currentContext.__entity);
-                    let mainPrimaryKey = $that.getPrimarykey(entity);
-                    let mainEntity = $that.getEntity(entity.__name, query.entityMap);
-
-                    if (currentContext.__entity[entity.__name].type === "hasManyThrough") {
-                        const foreignTable = tools.capitalizeFirstLetter(currentContext.__entity[entity.__name].foreignTable);
-                        foreignKey = $that.getPrimarykey(currentContext.__entity);
-                        mainPrimaryKey = context[foreignTable].__entity[currentContext.__entity.__name].foreignKey;
-                        mainEntity = $that.getEntity(foreignTable, query.entityMap);
-                    }
-
-                    if (parentObj.select) {
-                        parentObj.select.selectFields.push(foreignKey);
-                    } else {
-                        parentObj.select = {
-                            selectFields: [foreignKey]
-                        };
-                    }
-
-                    const innerQuery = $that.buildQuery(parentObj, currentContext.__entity, context);
-                    includeQueries.push(`LEFT JOIN (${innerQuery.query}) AS ${innerQuery.entity} ON ${mainEntity}.\`${mainPrimaryKey}\` = ${innerQuery.entity}.\`${foreignKey}\``);
-                }
-            }
-        }
-        return includeQueries.join(' ');
-    }
-
     buildWhere(query, mainQuery) {
         const whereEntity = query.where;
         if (!whereEntity) {
@@ -743,12 +700,6 @@ class MySQLEngine {
         return groupSql(exprs, exprToSql);
     }
 
-    getForeignKey(name, entity) {
-        if (entity && name) {
-            return entity[name].foreignKey;
-        }
-    }
-
     getPrimarykey(entity) {
         for (const item in entity) {
             if (entity[item].primary) {
@@ -756,12 +707,6 @@ class MySQLEngine {
                     return entity[item].name;
                 }
             }
-        }
-    }
-
-    getForeignTable(name, entity) {
-        if (entity && name) {
-            return entity[name].foreignTable;
         }
     }
 

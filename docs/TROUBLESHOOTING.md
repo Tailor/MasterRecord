@@ -2,6 +2,12 @@
 
 This guide covers common issues and potential pitfalls when using MasterRecord.
 
+- [Navigation Properties vs Regular Properties](#navigation-properties-vs-regular-properties)
+- [Errors and surprises in queries](#errors-and-surprises-in-queries)
+- [Errors and surprises in writes](#errors-and-surprises-in-writes)
+- [Errors when tables are created](#errors-when-tables-are-created)
+- The other sections have the message of the error as their title.
+
 ## Navigation Properties vs Regular Properties
 
 ### Understanding the Difference
@@ -10,26 +16,31 @@ MasterRecord provides **two different ways** to access related entities, and mix
 
 #### 1. Navigation Properties (Lazy Loading)
 
-When you access a related entity using a **capital letter that matches the entity name**, MasterRecord treats it as a navigation property with lazy loading:
+A navigation property is a relation that the entity class declares, under the name it has there:
 
 ```javascript
-// Accessing with capital letter triggers lazy loading
+class User {
+    id(db)   { db.integer().primary().auto(); }
+    Auth(db) { db.hasOne('Auth').nullable(); }   // the navigation property is user.Auth
+}
+
+// Reading it triggers lazy loading
 const auth = await user.Auth;  // Executes a database query
 ```
 
 **How it works:**
 - MasterRecord looks up the entity definition in your context
 - Executes a SQL query to load the related record
-- Returns a **Promise** that must be awaited
+- Returns a **Promise** that must be awaited. Once it is loaded, by `await` or by `include()`, `user.Auth` is the row itself (or `null`)
 - Defined in your entity's relationship configuration (hasOne, hasMany, belongsTo)
 
 #### 2. Regular Properties (Direct Access)
 
-When you manually attach an object to an entity as a regular property, you access it directly:
+When you put an object on an entity under a name that the class does not declare, it is an ordinary property:
 
 ```javascript
-// Attach as regular property (any case except navigation property name)
-user.auth = someAuthObject;  // lowercase
+// Any name the class does not declare
+user.auth = someAuthObject;  // lowercase: not the relation Auth
 
 // Access directly - no query, just returns the object
 console.log(user.auth.password_hash);  // Immediate access
@@ -43,7 +54,7 @@ console.log(user.auth.password_hash);  // Immediate access
 // In authService.js - attaching as regular property (lowercase)
 async findAuthByEmail(email, context) {
     var user = await context.User
-        .where(r => r.email.toLowerCase() == $$, email.toLowerCase())
+        .where(r => r.email == $$, email)
         .single();
 
     var auth = await context.Auth
@@ -55,20 +66,20 @@ async findAuthByEmail(email, context) {
     return user;
 }
 
-// In credentialsController.js - accessing as navigation property (capital)
+// In credentialsController.js - reading the relation (Auth)
 async login(req) {
     var authObj = await req.authService.authenticate(email, password, req.userContext);
 
-    // ❌ BUG: Accessing as capital triggers navigation property!
+    // ❌ BUG: Auth is the relation, and it is not loaded!
     authObj.user.Auth.temp_access_token = refreshToken;  // Returns Promise, not auth object!
-    req.userContext.saveChanges();  // Doesn't save - Promise isn't resolved
+    await req.userContext.saveChanges();  // Doesn't save - the value was set on the Promise
 }
 ```
 
 **What happens:**
 1. `findAuthByEmail()` attaches auth as `user.auth` (lowercase regular property)
-2. `credentialsController` tries to access `user.Auth` (capital navigation property)
-3. MasterRecord sees the capital letter and thinks "navigation property!"
+2. `credentialsController` tries to access `user.Auth` (the relation)
+3. MasterRecord finds `Auth` declared as a relation that is not loaded
 4. It executes a lazy loading query and returns a Promise
 5. The Promise isn't awaited, so you get `undefined` or the Promise object itself
 6. Your data doesn't save, properties return undefined, bcrypt fails with "Illegal arguments"
@@ -86,7 +97,7 @@ user.auth = auth;
 // Access as lowercase regular property
 authObj.user.auth.temp_access_token = refreshToken;
 authObj.user.auth.login_counter = authObj.user.auth.login_counter + 1;
-req.userContext.saveChanges();
+await req.userContext.saveChanges();
 ```
 
 **Benefits:**
@@ -108,7 +119,7 @@ req.userContext.saveChanges();
 const auth = await authObj.user.Auth;  // Must await!
 auth.temp_access_token = refreshToken;
 auth.login_counter = auth.login_counter + 1;
-req.userContext.saveChanges();
+await req.userContext.saveChanges();
 ```
 
 **Benefits:**
@@ -116,7 +127,7 @@ req.userContext.saveChanges();
 - ✅ Works without manual queries
 
 **Drawbacks:**
-- ❌ Extra database query (even if you already loaded it)
+- ❌ One more database query for each row, the first time you read the relation
 - ❌ Must remember to await
 - ❌ Async only
 
@@ -124,6 +135,18 @@ req.userContext.saveChanges();
 - You want lazy loading behavior
 - You haven't already loaded the related entity
 - You're okay with the extra database query
+
+#### Option 3: Load the relation with the rows
+
+**✅ CORRECT:**
+
+```javascript
+const user = await context.User.where(r => r.email == $$, email).include(r => r.Auth).single();
+user.Auth.temp_access_token = refreshToken;   // no await: it is loaded
+await context.saveChanges();
+```
+
+**Use when:** you read many rows and need the relation of each. There is one more query for the relation, not one for each row.
 
 ### Best Practice: Be Consistent
 
@@ -153,7 +176,7 @@ async findAuthByEmail(email, context) {
 }
 
 // Access with await
-const auth = await authObj.user.Auth;  // capital + await
+const auth = await authObj.user.Auth;
 auth.temp_access_token = refreshToken;
 ```
 
@@ -167,8 +190,8 @@ This bug was found in a production authentication system where login succeeded b
 user.auth = auth;  // Attaching as lowercase
 
 // credentialsController.js - Line 287-288
-authObj.user.Auth.temp_access_token = refreshToken;  // ❌ Accessing as capital!
-req.userContext.saveChanges();
+authObj.user.Auth.temp_access_token = refreshToken;  // ❌ The relation, not loaded!
+await req.userContext.saveChanges();
 ```
 
 **What happened:**
@@ -184,7 +207,7 @@ req.userContext.saveChanges();
 // credentialsController.js - Line 287-288
 authObj.user.auth.temp_access_token = refreshToken;  // ✅ lowercase matches attachment
 authObj.user.auth.login_counter = authObj.user.auth.login_counter + 1;
-req.userContext.saveChanges();  // Now it actually saves!
+await req.userContext.saveChanges();  // Now it actually saves!
 ```
 
 ### Debugging Tips
@@ -206,37 +229,30 @@ console.log('Value:', user.Auth);
 ```
 
 2. Look for:
-   - Capital letter access (`user.Auth`, `auth.User`) without `await`
-   - Mixing lowercase attachment with capital access
+   - A relation (`user.Auth`, `auth.User`) read without `await` or `include()`
+   - An object put on one name and read from another
    - Accessing navigation properties in non-async contexts
 
 3. Fix by:
-   - Making access match attachment (both lowercase)
-   - OR using `await` with capital navigation properties
+   - Reading the name you put the object on
+   - OR using `await` or `include()` for the relation
    - OR explicitly loading entities instead of relying on lazy loading
 
 ### Additional Examples
 
 #### Creating New Entities with Relationships
 
-When creating new entities, you can use capital letters during construction:
+Put the new row on the relation. Both are saved, in the right order, and the relation is loaded, so you can read it without `await`:
 
 ```javascript
-// ✅ This is fine - entity not yet persisted
-var user = new userEntity();
-var auth = new authEntity();
-user.Auth = auth;  // Capital is OK here
+const user = context.User.new();
+const auth = new Auth();
+user.Auth = auth;
 auth.password_hash = bcrypt.hashSync(password, salt);
-context.User.add(user);
 await context.saveChanges();
 
-// ❌ After saveChanges, use regular property or reload
-// Store reference to avoid navigation property
-auth.temp_access_token = refreshToken;  // Use stored reference
+user.Auth.temp_access_token = refreshToken;   // the same row as auth
 await context.saveChanges();
-
-// ❌ DON'T DO THIS after saveChanges:
-user.Auth.temp_access_token = refreshToken;  // Triggers navigation property!
 ```
 
 #### Working with Loaded Entities
@@ -251,23 +267,59 @@ user.auth = auth;  // lowercase
 console.log(user.auth.password_hash);  // Direct access
 
 // ✅ Option 2: Use navigation property with await
-const auth = await user.Auth;  // capital + await
+const auth = await user.Auth;
 console.log(auth.password_hash);
 
 // ❌ DON'T MIX:
 user.auth = await context.Auth.where(a => a.user_id == $$, user.id).single();
-console.log(user.Auth.password_hash);  // Wrong! This is navigation property
+console.log(user.Auth.password_hash);  // Wrong! This is the relation, and it is not loaded
 ```
 
 ## Summary
 
-- **Navigation properties** (capital letter) = lazy loading = returns Promise = must await
-- **Regular properties** (lowercase or any non-entity name) = direct access = immediate value
+- **Navigation properties** (declared as a relation in the class) = lazy loading = returns Promise = must await, unless they are loaded
+- **Regular properties** (any other name) = direct access = immediate value
 - **Never mix them** - be consistent in how you attach and access related entities
-- **When in doubt**, explicitly load entities and use lowercase regular properties
+- **When in doubt**, load the relation with `include()`
 - **Add debug logging** to catch Promise objects being treated as entities
 
-This pattern is consistent throughout MasterRecord and applies to all relationship types: `hasOne`, `hasMany`, `belongsTo`, and `hasManyThrough`.
+This pattern is consistent throughout MasterRecord and applies to all relationship types: `hasOne`, `hasMany`, `belongsTo`, `hasManyThrough` and `manyToMany`.
+
+---
+
+## Errors and surprises in queries
+
+| What you see | Why, and what to do |
+|---|---|
+| `Cannot have inner functions unless its a like, ilike or any call` | A condition is read as text and turned into SQL; it never runs as JavaScript, so `u.email.toLowerCase()` or `u.name.startsWith('A')` cannot work. Use `ilike($$)` to ignore case, `like($$)` with `'A%'`, or prepare the value before the query. See [what a condition can hold](./METHODS_REFERENCE.md#lambda-expression-functions) |
+| `expected 1 value(s) for parameter placeholders, but received 0` | Every `$$` needs its value after the condition: `where(u => u.id == $$, id)` |
+| `no such column: x` | The condition names a field that the class does not declare |
+| `include() loads the whole relation 'Posts' and takes no condition…` (1.54.1) | Read the related rows with a query of their own, or give the entity a [query filter](./CHANGE_TRACKING_AND_CONTEXT_LIFETIME.md#global-query-filters-efs-hasqueryfilter) |
+| `to include 'Posts', the query must read Author.id too` (1.54.1) | `select()` left out the key that connects the two tables. Add it to `select()` |
+| `join('author_id') — 'author_id' is not a column of Post`, and the same from `groupBy()` | Use the name of the relation there: `p => p.Author`. See [Names of a foreign key](./METHODS_REFERENCE.md#names-of-a-foreign-key) |
+| `this subquery was already used. A query runs once` | Build the query again for the next use, for example in a function that returns it |
+| `incomplete input` or a syntax error at `ORDER BY` | `orderBy('name')` is not a lambda. Write `orderBy(u => u.name)`; for a name in a variable, check it against a list of your own and write ``orderBy(`u => u.${name}`)`` |
+| No rows, although there are some | A variable in a condition is compared as the text of its name: `u => u.email == mail` looks for the word `mail`. Use `$$` and pass the variable. `take(undefined)` returns none, and so does an empty list in `any($$)`. A query filter may also leave them out: compare with `ignoreQueryFilters()` |
+
+## Errors and surprises in writes
+
+| What you see | Why, and what to do |
+|---|---|
+| Changes are not saved, and there is no error | The row was read with `asNoTracking()`, or by another context. See [DETACHED_ENTITIES_GUIDE.md](./DETACHED_ENTITIES_GUIDE.md). Or `saveChanges()` ran without `await` |
+| A date is `NULL` after an insert | An insert does not store a `Date` object. Set `new Date().toISOString()` or `Date.now()`. An update, `executeUpdate()` and `upsert()` do take a `Date` |
+| `Property 'meta' … contains an Object, expected a scalar value`, or `Too few parameter values were provided` in an update | A `json()` column takes text: `JSON.stringify(value)`. Reading gives the object back. `db.owned()` takes an object |
+| `Entity User column Auth is a required Field` | A `hasOne()` or `belongsTo()` is required. Add `.nullable()` when there may be none |
+| `'User' is an unsaved User; save it first or pass its key` | `insert()` writes one table. Save the parent first, or use `new()` with `saveChanges()`, which saves both |
+| `ConcurrencyError` | Another writer changed or deleted the row. See [Optimistic concurrency](./CHANGE_TRACKING_AND_CONTEXT_LIFETIME.md#optimistic-concurrency-efs-concurrency-tokens) |
+| Nothing goes on inside `transaction(fn)` | `fn` waits for a save that other code makes on the same connection, and that save waits for the transaction. Call the save from `fn`, or do not wait for it there (1.54.0) |
+
+## Errors when tables are created
+
+| What you see | Why, and what to do |
+|---|---|
+| `duplicate column name: author_id` | `belongsTo('Author', 'author_id')` makes the column. Remove the separate `author_id` field from the class |
+| `Cannot add a NOT NULL column with default value NULL` | `addColumn()` without `nullable: true` makes a NOT NULL column, and the table has rows. Add `nullable: true` or a `default` |
+| A unique index with `where` refuses rows it should allow | The index was declared on the context or the class, and `createTable()` made it without the `where`. See [Partial indexes](./MIGRATIONS_GUIDE.md#partial-indexes-a-declarative-where-1430) |
 
 ---
 
@@ -285,7 +337,7 @@ await step.save();
 
 **Fix:** upgrade to **v1.1.3 or later**. Both `step.Run = id` and `step.run_id = id` are now safe and produce identical persisted state.
 
-If you can't upgrade, the workaround is to use the navigation property: `step.Run = id`, or to drop to raw SQL via `ctx.db`.
+If you can't upgrade, the workaround is to use the navigation property: `step.Run = id`, or to send the SQL yourself with `ctx.execute()`.
 
 ---
 
@@ -305,7 +357,7 @@ step.created_at = String(Date.now());  // ← stored as a plain JS prop, INSERT 
 
 **Fix:** restart the Node process. There is no library-level fix; this is how Node module loading works.
 
-Until restart, the workaround is to set the field via the engine-agnostic raw escape hatch — `await ctx.execute('INSERT INTO Step (...) VALUES (?, ?)', [...])` (works on every engine) — or, for fields that exist in the DB but not the class definition, lazy-load the entity (which iterates the DB row's actual columns and creates setters for them on the instance, even if the class doesn't declare them).
+Until restart, the workaround is to set the field via the engine-agnostic raw escape hatch: `await ctx.execute('INSERT INTO Step (...) VALUES (?, ?)', [...])` (`$1, $2` on PostgreSQL). A query reads only the columns that the class declares.
 
 ---
 
@@ -324,8 +376,13 @@ server restarted, because the server then no longer remembers who signed in. Set
 **Fix:** use the engine-agnostic raw-SQL escape hatch (since v1.2.7):
 
 ```javascript
-const rows = await ctx.query('SELECT * FROM "User" WHERE id = $1', [id]);   // returns rows, all engines
-await ctx.execute('UPDATE "User" SET name = ? WHERE id = ?', ['Alice', id]);
+// SQLite and MySQL: ?
+const rows = await ctx.query('SELECT * FROM User WHERE id = ?', [id]);
+await ctx.execute('UPDATE User SET name = ? WHERE id = ?', ['Alice', id]);
+
+// PostgreSQL: $1, $2
+const rows = await ctx.query('SELECT * FROM "User" WHERE id = $1', [id]);
+await ctx.execute('UPDATE "User" SET name = $1 WHERE id = $2', ['Alice', id]);
 ```
 
 Better still, prefer the ORM (`ctx.User.where(u => u.id == $$, id).single()`), which is portable by construction. On a non-SQLite engine, `ctx.db.prepare()` now throws a descriptive error pointing you to `ctx.query()`.

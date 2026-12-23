@@ -1,9 +1,11 @@
-# Query Caching Guide - Like Active Record
+# Query Caching Guide
 
-MasterRecord's query caching works like **Active Record** in Rails:
+MasterRecord can keep the result of a query in memory and answer the same query from there:
 - **Opt-in** with `.cache()`
-- **Request-scoped** (cleared after each request)
-- **Automatic invalidation** on data changes
+- **Short-lived**: 5 seconds by default, and cleared by `endRequest()`
+- **Automatic invalidation** when this process changes the table
+
+There is **one cache for the process**, shared by every context. Read [Limits](#limits) before you use it for data that other processes or raw SQL change.
 
 ---
 
@@ -17,13 +19,14 @@ import AppContext from './models/AppContext.js';
 
 const app = express();
 
-// Middleware: Create context per request, auto-clear cache
+// Middleware: one context per request
 app.use((req, res, next) => {
     req.db = new AppContext();
 
-    // Clear cache when request ends (like Active Record)
-    res.on('finish', () => {
+    // When the request ends: clear the cache, give the connection back
+    res.on('close', () => {
         req.db.endRequest();
+        req.db.close();
     });
 
     next();
@@ -34,12 +37,11 @@ app.get('/api/categories', async (req, res) => {
     // Opt-in caching with .cache()
     const categories = await req.db.Categories.cache().toList();
     res.json(categories);
-    // Cache auto-cleared after response
 });
 
-app.get('/api/users/:id', (req, res) => {
+app.get('/api/users/:id', async (req, res) => {
     // No .cache() = always fresh (default)
-    const user = req.db.User.findById(req.params.id);
+    const user = await req.db.User.findById(req.params.id);
     res.json(user);
 });
 
@@ -54,34 +56,42 @@ app.listen(3000);
 
 ```javascript
 // Without .cache() - always hits database
-const user1 = db.User.findById(1);  // DB query
-const user2 = db.User.findById(1);  // DB query again (no cache)
+const user1 = await db.User.findById(1);  // DB query
+const user2 = await db.User.findById(1);  // DB query again (no cache)
 ```
 
 ### Opt-In Caching
 
 ```javascript
 // With .cache() - caches result
-const categories1 = db.Categories.cache().toList();  // DB query, cached
-const categories2 = db.Categories.cache().toList();  // Cache hit!
+const categories1 = await db.Categories.cache().toList();  // DB query, cached
+const categories2 = await db.Categories.cache().toList();  // Cache hit!
 ```
 
-### Request-Scoped (Auto-Clear)
+`.cache()` may stand anywhere in the query. It works for `toList()`, `first()`, `single()`, `findById()`, `exists()` and `pluck()`. `count()`, `sum()`, the other aggregates and `groupBy()` always ask the database, and `pick()` after `cache()` throws. A result without rows is not cached.
+
+### Read-Only Results
+
+Every caller of a cached query gets the same row objects. Do not change them: other callers would see the change, and `saveChanges()` on another context would not save it. Read the row again without `.cache()` to edit it.
+
+### Shared by the Process
 
 ```javascript
 // Request 1
-app.get('/route1', (req, res) => {
-    const cats = req.db.Categories.cache().toList();  // DB query
+app.get('/route1', async (req, res) => {
+    const cats = await req.db.Categories.cache().toList();  // DB query
     res.json(cats);
-    // Cache cleared after response
 });
 
-// Request 2 - starts with empty cache
-app.get('/route2', (req, res) => {
-    const cats = req.db.Categories.cache().toList();  // DB query again (fresh)
+// Request 2
+app.get('/route2', async (req, res) => {
+    // DB query, or a cache hit when request 1 is still running
+    const cats = await req.db.Categories.cache().toList();
     res.json(cats);
 });
 ```
+
+`endRequest()` clears the whole cache, also for the other requests that are running. `close()` does not clear it. Without `endRequest()`, a result lives until its time (TTL) is over.
 
 ---
 
@@ -91,34 +101,28 @@ app.get('/route2', (req, res) => {
 
 ```javascript
 // Reference data (rarely changes)
-const categories = db.Categories.cache().toList();
-const countries = db.Countries.cache().toList();
-const settings = db.Settings.cache().toList();
-
-// Expensive aggregations (within a request)
-const totalOrders = db.Orders
-    .where(o => o.status == $$, 'completed')
-    .cache()
-    .count();
+const categories = await db.Categories.cache().toList();
+const countries = await db.Countries.cache().toList();
+const settings = await db.Settings.cache().toList();
 
 // Lookup tables
-const roles = db.Roles.cache().toList();
-const permissions = db.Permissions.cache().toList();
+const roles = await db.Roles.cache().toList();
+const permissions = await db.Permissions.cache().toList();
 ```
 
 ### ❌ DON'T use .cache() for:
 
 ```javascript
-// User-specific data (default is safe)
-const user = db.User.findById(userId);  // No .cache()
+// Rows you want to edit, and user-specific data
+const user = await db.User.findById(userId);  // No .cache()
 
 // Real-time data
-const liveOrders = db.Orders
+const liveOrders = await db.Orders
     .where(o => o.status == $$, 'pending')
     .toList();  // No .cache()
 
 // Financial/sensitive data
-const transactions = db.Transactions
+const transactions = await db.Transactions
     .where(t => t.user_id == $$, userId)
     .toList();  // No .cache()
 ```
@@ -130,78 +134,62 @@ const transactions = db.Transactions
 ### Example 1: E-Commerce API
 
 ```javascript
-import express from 'express';
-import AppContext from './models/AppContext.js';
-
-const app = express();
-
-// Middleware: Request-scoped caching
-app.use((req, res, next) => {
-    req.db = new AppContext();
-    res.on('finish', () => req.db.endRequest());
-    next();
-});
+// With the middleware from Quick Start
 
 // Categories - cache (rarely changes)
-app.get('/api/categories', (req, res) => {
-    const categories = req.db.Categories
-        .cache()  // Cache for this request
+app.get('/api/categories', async (req, res) => {
+    const categories = await req.db.Categories
+        .cache()
         .toList();
     res.json(categories);
 });
 
-// Products - cache (within request)
-app.get('/api/products', (req, res) => {
-    const products = req.db.Products
-        .where(p => p.active == true)
-        .cache()  // Cache for this request
+// Products - cache
+app.get('/api/products', async (req, res) => {
+    const products = await req.db.Products
+        .where(p => p.active == $$, true)
+        .cache()
         .toList();
     res.json(products);
 });
 
 // User profile - NO cache (user-specific)
-app.get('/api/profile', (req, res) => {
-    const user = req.db.User.findById(req.user.id);  // No .cache()
+app.get('/api/profile', async (req, res) => {
+    const user = await req.db.User.findById(req.user.id);  // No .cache()
     res.json(user);
 });
 
 // Cart - NO cache (real-time)
-app.get('/api/cart', (req, res) => {
-    const cart = req.db.Cart
+app.get('/api/cart', async (req, res) => {
+    const cart = await req.db.Cart
         .where(c => c.user_id == $$, req.user.id)
         .toList();  // No .cache()
     res.json(cart);
 });
-
-app.listen(3000);
 ```
 
 ### Example 2: Admin Dashboard
 
 ```javascript
 app.get('/admin/dashboard', async (req, res) => {
-    const db = new AppContext();
+    const db = req.db;
 
-    // Multiple queries with caching
     const stats = {
-        // Cache expensive aggregations
-        totalUsers: db.User.cache().count(),
-        totalOrders: db.Orders.cache().count(),
+        // Counts always ask the database
+        totalUsers: await db.User.count(),
+        totalOrders: await db.Orders.count(),
 
         // Cache reference data
-        categories: db.Categories.cache().toList(),
+        categories: await db.Categories.cache().toList(),
 
         // No cache for real-time data
-        recentOrders: db.Orders
+        recentOrders: await db.Orders
             .orderByDescending(o => o.created_at)
             .take(10)
             .toList()  // No .cache() - always fresh
     };
 
     res.render('dashboard', stats);
-
-    // Clear cache after response
-    db.endRequest();
 });
 ```
 
@@ -211,21 +199,21 @@ app.get('/admin/dashboard', async (req, res) => {
 // Cron job - process orders
 cron.schedule('*/5 * * * *', async () => {
     const db = new AppContext();
+    try {
+        // Get pending orders (no cache - real-time)
+        const orders = await db.Orders
+            .where(o => o.status == $$, 'pending')
+            .toList();  // No .cache()
 
-    // Get pending orders (no cache - real-time)
-    const orders = db.Orders
-        .where(o => o.status == $$, 'pending')
-        .toList();  // No .cache()
+        for (const order of orders) {
+            await processOrder(order);
+            order.status = 'processed';
+        }
 
-    for (const order of orders) {
-        await processOrder(order);
-        order.status = 'processed';
+        await db.saveChanges();  // Drops cached results of Orders
+    } finally {
+        await db.close();
     }
-
-    await db.saveChanges();  // Invalidates cache
-
-    // Clear cache after job
-    db.endRequest();
 });
 ```
 
@@ -233,27 +221,41 @@ cron.schedule('*/5 * * * *', async () => {
 
 ## Cache Invalidation
 
-Cache is automatically invalidated when you modify data:
+Changing a table through MasterRecord drops the cached results of that table, for every context in the process:
 
 ```javascript
-app.post('/api/categories', (req, res) => {
-    const db = new AppContext();
+app.post('/api/categories', async (req, res) => {
+    const db = req.db;
 
     // Cache categories
-    const cats = db.Categories.cache().toList();  // DB query, cached
+    const cats = await db.Categories.cache().toList();  // DB query, cached
 
     // Add new category
     const newCat = db.Categories.new();
     newCat.name = req.body.name;
-    db.saveChanges();  // Automatically invalidates Categories cache!
+    await db.saveChanges();  // Drops the cached results of Categories
 
     // Next query hits database (fresh)
-    const freshCats = db.Categories.cache().toList();  // DB query (not cached)
+    const freshCats = await db.Categories.cache().toList();  // DB query
 
     res.json(newCat);
-    db.endRequest();
 });
 ```
+
+`saveChanges()`, `insert()`, `upsert()`, `executeUpdate()`, `executeDelete()` and the bulk methods all do this.
+
+### Limits
+
+In these cases a cached result stays old until its TTL is over or `endRequest()` runs:
+
+- Another process changed the table. Several processes can share one cache through Redis: see [Redis-Based Distributed Caching](../readme.md#redis-based-distributed-caching-production) in the readme
+- Raw SQL changed it: `db.execute('UPDATE …')`. Call `db.clearQueryCache()` after it
+- A related table changed. `db.Categories.include(c => c.Products).cache()` is dropped when `Categories` changes, not when `Products` changes. The same goes for a table used only in a subquery
+
+Do not use `.cache()` in these two cases:
+
+- Inside a transaction. After a rollback, the cache still has the rows that were read in it
+- In a process with contexts for several databases or PostgreSQL schemas that have the same tables. The cache does not tell them apart, so a query can get the rows of the other database
 
 ---
 
@@ -276,10 +278,10 @@ end
 
 ```javascript
 // Express route
-app.get('/categories', (req, res) => {
+app.get('/categories', async (req, res) => {
     // Opt-in caching with .cache()
-    const categories = req.db.Categories
-        .where(c => c.active == true)
+    const categories = await req.db.Categories
+        .where(c => c.active == $$, true)
         .cache()  // Explicitly opt-in
         .toList();
     res.json(categories);
@@ -288,9 +290,10 @@ app.get('/categories', (req, res) => {
 ```
 
 **Key differences:**
-- Active Record: Cache **enabled by default** for all queries
-- MasterRecord: Cache **opt-in** with `.cache()` (safer)
-- Both: **Request-scoped** (cleared after each request)
+- Active Record: Cache **enabled by default** for all queries of a request
+- MasterRecord: Cache **opt-in** with `.cache()`
+- Active Record: Each request has its own cache
+- MasterRecord: One cache for the process, cleared by `endRequest()` and by the TTL
 
 ---
 
@@ -299,21 +302,14 @@ app.get('/categories', (req, res) => {
 ### Environment Variables
 
 ```bash
-# .env
-QUERY_CACHE_TTL=5000               # 5 seconds (request-scoped)
-QUERY_CACHE_SIZE=1000              # Max 1000 cached queries
-QUERY_CACHE_ENABLED=true           # Enable caching
+QUERY_CACHE_TTL=5000               # Milliseconds a result is kept (default 5000)
+QUERY_CACHE_SIZE=1000              # Cached queries; the least recently used is dropped (default 1000)
+QUERY_CACHE_ENABLED=true           # "false" turns .cache() off (default true)
 ```
 
-### Custom TTL per Query
+They are read once, when the first context is created. MasterRecord does not read an `.env` file by itself: start your app with `node --env-file=.env app.js`, or set them before the first `new AppContext()`.
 
-```javascript
-// Use default TTL (5 seconds)
-const cats = db.Categories.cache().toList();
-
-// For longer-lived cache, increase TTL in config:
-// QUERY_CACHE_TTL=60000  // 1 minute
-```
+The TTL is the same for every query. `db.setQueryCacheEnabled(false)` turns the cache off while the process runs, for all contexts.
 
 ---
 
@@ -322,7 +318,8 @@ const cats = db.Categories.cache().toList();
 ### Unit Tests
 
 ```javascript
-import { describe, test, beforeEach, afterEach } from 'node:test';
+import { describe, it, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
 import AppContext from '../models/AppContext.js';
 
 describe('Category API', () => {
@@ -330,117 +327,91 @@ describe('Category API', () => {
 
     beforeEach(() => {
         db = new AppContext();
+        db.clearQueryCache();
     });
 
-    afterEach(() => {
-        db.endRequest();  // Clear cache after each test
+    afterEach(async () => {
+        await db.close();
     });
 
-    it('caches category queries', () => {
-        const cats1 = db.Categories.cache().toList();
-        const cats2 = db.Categories.cache().toList();
+    it('caches category queries', async () => {
+        const before = db.getCacheStats().hits;
+        await db.Categories.cache().toList();
+        await db.Categories.cache().toList();
 
-        const stats = db.getCacheStats();
-        expect(stats.hits).toBe(1);  // Second query hit cache
+        assert.equal(db.getCacheStats().hits, before + 1);  // Second query hit cache
     });
 
-    it('does not cache without .cache()', () => {
-        const cats1 = db.Categories.toList();  // No .cache()
-        const cats2 = db.Categories.toList();  // No .cache()
+    it('does not cache without .cache()', async () => {
+        await db.Categories.toList();
+        await db.Categories.toList();
 
-        const stats = db.getCacheStats();
-        expect(stats.size).toBe(0);  // Nothing cached
+        assert.equal(db.getCacheStats().size, 0);  // Nothing cached
     });
 });
 ```
+
+The first test needs at least one category in the table, because a result without rows is not cached.
 
 ---
 
 ## Best Practices
 
 ### ✅ DO:
-- Use middleware to auto-clear cache per request
 - Cache reference data (categories, settings, countries)
-- Cache within a request for duplicate queries
-- Call `db.endRequest()` at end of request
+- Call `db.endRequest()` and `db.close()` at the end of a request
+- Treat cached rows as read-only
 - Monitor cache stats in development
 
 ### ❌ DON'T:
 - Cache user-specific data
 - Cache real-time data
 - Cache financial/sensitive data
-- Forget to call `endRequest()` in long-running processes
 - Use `.cache()` on frequently updated tables
+- Use `.cache()` inside a transaction
 
 ---
 
 ## Troubleshooting
 
-### Cache not clearing between requests
+### Stale data
 
 ```javascript
-// ❌ BAD: No cache clearing
-app.use((req, res, next) => {
-    req.db = new AppContext();
-    next();
-});
+// How long can a result live? Unset means 5000 (5 seconds)
+console.log(process.env.QUERY_CACHE_TTL);
 
-// ✅ GOOD: Auto-clear cache
-app.use((req, res, next) => {
-    req.db = new AppContext();
-    res.on('finish', () => req.db.endRequest());  // Clear cache
-    next();
-});
+// Clear the cache now
+db.clearQueryCache();
 ```
 
-### Stale data across requests
-
-```javascript
-// Check TTL - should be short (5 seconds default)
-console.log(process.env.QUERY_CACHE_TTL);  // Should be 5000
-
-// Make sure endRequest() is called
-db.endRequest();  // Clears cache
-```
+Then compare the case with the [Limits](#limits) above. Is `endRequest()` called when a request ends?
 
 ### Low cache hit rate
 
 ```javascript
-// Check if queries are actually using .cache()
-const stats = db.getCacheStats();
-console.log(stats);
-// {
-//   size: 0,      // No cached queries?
-//   hits: 0,      // No cache hits?
-//   misses: 10    // All misses?
-// }
-
-// Make sure to use .cache()
-const cats = db.Categories.cache().toList();  // Must have .cache()!
+console.log(db.getCacheStats());
+// { size: 1, maxSize: 1000, hits: 1, misses: 1, hitRate: '50.00%', enabled: true }
 ```
+
+Only queries with `.cache()` count. When `hits` and `misses` are both 0, no query used `.cache()`. Many misses and few hits mean that the query or its values differ each time, that the table changes often, or that the cache is cleared before the second read.
 
 ---
 
 ## Summary
 
-**MasterRecord caching = Active Record style:**
+1. **Opt-in** with `.cache()`, for reference data that you only read
+2. **One cache per process**: 5 seconds by default, cleared by `endRequest()`
+3. **Automatic invalidation** when this process changes the table through MasterRecord
 
-1. **Opt-in** with `.cache()` (safer than default-on)
-2. **Request-scoped** with `endRequest()` (auto-clear)
-3. **Automatic invalidation** on `saveChanges()`
-
-**Use it like this:**
 ```javascript
 // Setup (once)
 app.use((req, res, next) => {
     req.db = new AppContext();
-    res.on('finish', () => req.db.endRequest());
+    res.on('close', () => { req.db.endRequest(); req.db.close(); });
     next();
 });
 
 // Use (in routes)
-const categories = req.db.Categories.cache().toList();  // Cached
-const user = req.db.User.findById(id);  // Not cached (default)
+const categories = await req.db.Categories.cache().toList();  // Cached
+const user = await req.db.User.findById(id);  // Not cached (default)
 ```
-
-**It just works!** ✅

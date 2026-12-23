@@ -392,7 +392,7 @@ class SQLLiteEngine {
             }
     }
 
-    buildQuery(query, entity, context, _limit){
+    buildQuery(query, entity, _context){
         const params = ownParams(query);
         const ranked = isRanked(query);
 
@@ -401,7 +401,6 @@ class SQLLiteEngine {
         queryObject.select = this.buildSelect(query, entity);
         queryObject.count = this.buildCount(query, entity);
         queryObject.from = this.buildFrom(query, entity);
-        queryObject.include = this.buildInclude(query, entity, context, queryObject);
         queryObject.where = filterSql(this, query, entity, params, ranked);
         queryObject.take = this.buildTake(query);
         queryObject.skip = this.buildSkip(query);
@@ -420,7 +419,7 @@ class SQLLiteEngine {
             }
         }
 
-        const queryString = `${queryObject.select} ${queryObject.count} ${queryObject.from} ${queryObject.include} ${queryObject.where} ${queryObject.orderBy} ${queryObject.take} ${queryObject.skip}`;
+        const queryString = `${queryObject.select} ${queryObject.count} ${queryObject.from} ${queryObject.where} ${queryObject.orderBy} ${queryObject.take} ${queryObject.skip}`;
         return {
                 query : queryString,
                 params,
@@ -645,48 +644,6 @@ class SQLLiteEngine {
         return groupSql(exprs, exprToSql);
     }
 
-    buildInclude( query, entity, context){
-        const includeQueries = [];
-        for (const part in query.include) {
-            const includeEntity = query.include[part];
-            const $that = this;
-            if(includeEntity){
-                const parentObj = includeEntity[query.parentName];
-                let currentContext = "";
-                if(includeEntity.selectFields){
-                    currentContext = context[tools.capitalizeFirstLetter(includeEntity.selectFields[0])];
-                }
-
-                if(parentObj){
-                    parentObj.entityMap = query.entityMap;
-                    let foreignKey = $that.getForeignKey(entity.__name, currentContext.__entity);
-                    let mainPrimaryKey = $that.getPrimarykey(entity);
-                    var mainEntity = $that.getEntity(entity.__name, query.entityMap);
-                    if(currentContext.__entity[entity.__name].type === "hasManyThrough"){
-                        const foreignTable = tools.capitalizeFirstLetter(currentContext.__entity[entity.__name].foreignTable); //to uppercase letter
-                        foreignKey = $that.getPrimarykey(currentContext.__entity);
-                        mainPrimaryKey = context[foreignTable].__entity[currentContext.__entity.__name].foreignKey;
-                        var mainEntity = $that.getEntity(foreignTable,query.entityMap);
-                    }
-                    // add foreign key to select so that it picks it up
-                    if(parentObj.select){
-                        parentObj.select.selectFields.push(foreignKey);
-                    }else{
-                        parentObj.select = {};
-                        parentObj.select.selectFields = [];
-                        parentObj.select.selectFields.push(foreignKey);
-                    }
-
-                    const innerQuery = $that.buildQuery(parentObj, currentContext.__entity, context);
-
-                    includeQueries.push(`LEFT JOIN (${innerQuery.query}) AS ${innerQuery.entity} ON ${ mainEntity}.${mainPrimaryKey} = ${innerQuery.entity}.${foreignKey}`);
-
-                }
-            }
-        }
-        return includeQueries.join(' ');
-    }
-
     buildFrom(query, entity){
         const entityName = this.getEntity(entity.__name, query.entityMap);
         if(entityName ){
@@ -719,12 +676,6 @@ class SQLLiteEngine {
         return `${select} ${arr.join(', ')} `;
     }
 
-    getForeignKey(name, entity){
-        if(entity && name){
-           return entity[name].foreignKey;
-        }
-    }
-
     getPrimarykey(entity){
             for (const item in entity) {
                 if(entity[item].primary){
@@ -733,26 +684,6 @@ class SQLLiteEngine {
                     }
                 }
             };
-    }
-
-    getForeignTable(name, entity){
-        if(entity && name){
-           return entity[name].foreignTable;
-        }
-    }
-
-    getInclude(name, query){
-        const include = query.include;
-        if(include){
-            for (const part in include) {
-                if(tools.capitalizeFirstLetter(include[part].selectFields[0]) === name){
-                    return include[part];
-                }
-            }
-        }
-        else{
-            return "";
-        }
     }
 
     getEntity(name, maps){

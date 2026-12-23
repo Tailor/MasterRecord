@@ -1,26 +1,28 @@
 # Active Record Pattern - entity.save()
 
-MasterRecord now supports **both** patterns:
+A changed row can be saved in two ways:
 
-1. **Entity Framework style** - `context.saveChanges()`
-2. **Active Record style** - `entity.save()` ✨ NEW!
+1. **Entity Framework style** - `await context.saveChanges()`
+2. **Active Record style** - `await entity.save()`
+
+Both do the same work: `entity.save()` calls `saveChanges()` of the context the row belongs to.
 
 ---
 
-## Active Record Style (NEW)
+## Active Record Style
 
 ### Basic Usage
 
 ```javascript
 // Load entity
-const task = db.Task.findById(1);
+const task = await db.Task.findById(1);
 
 // Modify
 task.status = 'completed';
-task.completed_at = new Date();
+task.completed_at = new Date().toISOString();
 
-// Save (like Active Record!)
-await task.save();  // ✅ Entity saves itself!
+// Save
+await task.save();
 ```
 
 ### Create New Entity
@@ -32,7 +34,7 @@ task.name = 'New Task';
 task.status = 'pending';
 
 // Save
-await task.save();  // ✅ Like Active Record!
+await task.save();
 
 console.log(task.id);  // Auto-generated ID
 ```
@@ -40,65 +42,77 @@ console.log(task.id);  // Auto-generated ID
 ### Update Multiple Fields
 
 ```javascript
-const user = db.User.findById(userId);
+const user = await db.User.findById(userId);
 user.name = 'Updated Name';
 user.email = 'new@example.com';
-user.updated_at = new Date();
+user.updated_at = new Date().toISOString();
 
-await user.save();  // ✅ All changes saved
+await user.save();  // One UPDATE with the three columns
 ```
+
+### Delete
+
+```javascript
+const task = await db.Task.findById(1);
+await task.delete();
+```
+
+`delete()` marks the row as deleted and saves, so it also writes every other pending change of the context.
 
 ---
 
 ## Solving the Detached Entity Problem
 
-### Before (Manual attach)
+A row is *detached* from your point of view when another context loaded it, for example in a service with a context of its own. `saveChanges()` on your context does not write it.
+
+### With attach()
 
 ```javascript
-// ❌ Required manual attach
 const task = await taskService.getTask(taskId);
 task.status = 'completed';
-db.attach(task);  // Manual attach
+db.attach(task);  // Move the row to this context
 await db.saveChanges();
 ```
 
-### After (Active Record style)
+### With save()
 
 ```javascript
-// ✅ Just call .save()!
 const task = await taskService.getTask(taskId);
 task.status = 'completed';
-await task.save();  // Entity saves itself!
+await task.save();  // Saves through the context that loaded it
 ```
 
 **Why this works:**
-- Entity has `__context` reference
-- `.save()` automatically tracks the entity
-- No manual `attach()` needed!
+- The row knows the context that loaded it
+- `.save()` calls `saveChanges()` of that context, so no `attach()` is needed
+
+That context must still be open. After its `close()`, `.save()` throws; attach the row to an open context instead. See the [Detached Entities Guide](DETACHED_ENTITIES_GUIDE.md).
 
 ---
 
-## Your Original Problem - SOLVED
+## Example: Two Services, Two Contexts
 
-### Your Original Code (BROKEN)
+### The Problem
 
 ```javascript
 class AnnotationService {
     async createAnnotation(taskId, data) {
-        const task = await this._taskService.getTask(taskId);
+        const task = await this._taskService.getTask(taskId);  // loaded by another context
 
         const annotation = this._qaContext.Annotation.new();
         annotation.task_id = taskId;
-        this._qaContext.Annotation.add(annotation);
+        annotation.data = data;
 
-        task.status = 'completed';  // ❌ Not tracked
+        task.status = 'completed';  // ❌ Tracked by the other context
 
-        await this._qaContext.saveChanges();  // ❌ Task not saved
+        await this._qaContext.saveChanges();  // ❌ Saves the annotation, not the task
     }
 }
 ```
 
-### Solution 1: Active Record Style (EASIEST) ✨
+`saveChanges()` prints a warning in this case that names the row it will not save.
+
+### Solution 1: Active Record Style
 
 ```javascript
 class AnnotationService {
@@ -111,14 +125,15 @@ class AnnotationService {
 
         task.status = 'completed';
 
-        // Save both (Active Record style!)
         await annotation.save();  // ✅ Saves annotation
-        await task.save();         // ✅ Saves task
+        await task.save();        // ✅ Saves task
 
         return annotation;
     }
 }
 ```
+
+These are two transactions: when the second `save()` fails, the annotation stays saved.
 
 ### Solution 2: Entity Framework Style
 
@@ -129,35 +144,39 @@ class AnnotationService {
 
         const annotation = this._qaContext.Annotation.new();
         annotation.task_id = taskId;
-        this._qaContext.Annotation.add(annotation);
+        annotation.data = data;
 
         task.status = 'completed';
-        this._qaContext.attach(task);  // Attach detached entity
+        this._qaContext.attach(task);  // Move the task to this context
 
-        await this._qaContext.saveChanges();  // Save all
+        await this._qaContext.saveChanges();  // Saves both in one transaction
         return annotation;
     }
 }
 ```
 
-### Solution 3: Pure Active Record
+### Solution 3: save() inside one transaction
 
 ```javascript
 class AnnotationService {
     async createAnnotation(taskId, data) {
-        const task = await this._taskService.getTask(taskId);
-        task.status = 'completed';
-        await task.save();  // Save task first
+        return this._qaContext.transaction(async () => {
+            const task = await this._taskService.getTask(taskId);
+            task.status = 'completed';
+            await task.save();
 
-        const annotation = this._qaContext.Annotation.new();
-        annotation.task_id = taskId;
-        annotation.data = data;
-        await annotation.save();  // Save annotation
+            const annotation = this._qaContext.Annotation.new();
+            annotation.task_id = taskId;
+            annotation.data = data;
+            await annotation.save();
 
-        return annotation;
+            return annotation;
+        });
     }
 }
 ```
+
+A context with the same database settings joins the open transaction, so both rows are saved or neither is. See [Transactions](../readme.md#transactions) in the readme.
 
 ---
 
@@ -167,32 +186,30 @@ class AnnotationService {
 
 ```javascript
 // Load entities
-const user = db.User.findById(1);
-const task = db.Task.findById(2);
+const user = await db.User.findById(1);
+const task = await db.Task.findById(2);
 
 // Modify both
 user.name = 'Updated';
 task.status = 'completed';
 
 // Save all at once
-await db.saveChanges();  // Batch save
+await db.saveChanges();
 ```
 
 **Pros:**
-- ✅ Batch operations (efficient)
-- ✅ Transaction-like behavior
+- ✅ One transaction: every change is saved, or none
 - ✅ One save call for multiple entities
 
 **Cons:**
-- ❌ Less intuitive
-- ❌ Need to track which context has which entities
+- ❌ You need to know which context has which entities
 
-### Active Record Style (NEW)
+### Active Record Style
 
 ```javascript
 // Load entities
-const user = db.User.findById(1);
-const task = db.Task.findById(2);
+const user = await db.User.findById(1);
+const task = await db.Task.findById(2);
 
 // Modify and save individually
 user.name = 'Updated';
@@ -203,14 +220,12 @@ await task.save();  // Save task
 ```
 
 **Pros:**
-- ✅ More intuitive (entity saves itself)
-- ✅ No detached entity issues
-- ✅ Works across contexts
+- ✅ Saves the row wherever it was loaded
 - ✅ Familiar to Rails developers
 
 **Cons:**
-- ❌ Multiple database calls
-- ❌ No automatic batching
+- ❌ A transaction for each call
+- ❌ When a later save fails, the earlier ones stay saved, unless `context.transaction(fn)` is around them
 
 ---
 
@@ -219,30 +234,31 @@ await task.save();  // Save task
 ### Use `entity.save()` when:
 
 ✅ Working with single entities
-✅ Entity from external service (detached)
-✅ Quick updates to one entity
-✅ Familiar with Active Record (Rails)
-✅ Want explicit control
+✅ The entity comes from a service with its own context
 
 ```javascript
 // Single entity updates
-const user = db.User.findById(userId);
-user.last_login = new Date();
-await user.save();  // Clear and simple
+const user = await db.User.findById(userId);
+user.last_login = new Date().toISOString();
+await user.save();
 ```
 
 ### Use `context.saveChanges()` when:
 
-✅ Batch operations (multiple entities)
-✅ Need transaction-like behavior
-✅ Performance critical (fewer DB calls)
-✅ Familiar with Entity Framework
+✅ Several entities change together
+✅ All of them must be saved, or none
 
 ```javascript
-// Batch updates
-const users = db.User.where(u => u.active == false).toList();
-users.forEach(u => u.deleted_at = new Date());
-await db.saveChanges();  // One batch save
+const users = await db.User.where(u => u.active == $$, false).toList();
+users.forEach(u => u.deleted_at = new Date().toISOString());
+await db.saveChanges();
+```
+
+When every row gets the same values, one statement does it without loading the rows. It runs no hooks and writes at once:
+
+```javascript
+await db.User.where(u => u.active == $$, false)
+    .executeUpdate({ deleted_at: new Date().toISOString() });
 ```
 
 ---
@@ -254,35 +270,36 @@ await db.saveChanges();  // One batch save
 ```javascript
 async function registerUser(data) {
     const db = new AppContext();
+    try {
+        // Create user
+        const user = db.User.new();
+        user.email = data.email;
+        user.name = data.name;
+        user.password_hash = await hash(data.password);
 
-    // Create user
-    const user = db.User.new();
-    user.email = data.email;
-    user.name = data.name;
-    user.password_hash = await hash(data.password);
+        // Save
+        await user.save();
 
-    // Save (Active Record style)
-    await user.save();  // ✅
+        // Send welcome email
+        await sendWelcomeEmail(user);
 
-    // Send welcome email
-    await sendWelcomeEmail(user);
-
-    return user;
+        return user;
+    } finally {
+        await db.close();
+    }
 }
 ```
 
 ### Example 2: Task Completion
 
 ```javascript
-async function completeTask(taskId) {
-    const db = new AppContext();
+async function completeTask(db, taskId) {
+    const task = await db.Task.findById(taskId);
+    if (!task) return null;
 
-    const task = db.Task.findById(taskId);
     task.status = 'completed';
-    task.completed_at = new Date();
-
-    // Save (Active Record style)
-    await task.save();  // ✅
+    task.completed_at = new Date().toISOString();
+    await task.save();
 
     // Notify user
     await notifyUser(task.user_id, 'Task completed');
@@ -291,24 +308,23 @@ async function completeTask(taskId) {
 }
 ```
 
-### Example 3: Bulk Update (Entity Framework style)
+### Example 3: Several Rows (Entity Framework style)
 
 ```javascript
-async function archiveOldTasks() {
-    const db = new AppContext();
+async function archiveOldTasks(db) {
+    const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
 
-    const oldTasks = db.Task
+    const oldTasks = await db.Task
         .where(t => t.status == $$, 'completed')
-        .where(t => t.completed_at < $$, thirtyDaysAgo)
+        .and(t => t.completed_at < $$, thirtyDaysAgo)
         .toList();
 
     oldTasks.forEach(task => {
         task.archived = true;
-        task.archived_at = new Date();
+        task.archived_at = new Date().toISOString();
     });
 
-    // Batch save (Entity Framework style)
-    await db.saveChanges();  // ✅ Efficient batch update
+    await db.saveChanges();  // All of them in one transaction
 
     return oldTasks.length;
 }
@@ -317,25 +333,22 @@ async function archiveOldTasks() {
 ### Example 4: Mixed Pattern
 
 ```javascript
-async function processOrder(orderId) {
-    const db = new AppContext();
-
+async function processOrder(db, orderId, items) {
     // Load order
-    const order = db.Order.findById(orderId);
+    const order = await db.Order.findById(orderId);
     order.status = 'processing';
     await order.save();  // Save immediately (Active Record)
 
     // Create line items
-    const items = order.items.map(item => {
-        const lineItem = db.LineItem.new();
+    for (const item of items) {
+        const lineItem = db.LineItem.new();  // new() tracks the row
         lineItem.order_id = orderId;
         lineItem.product_id = item.productId;
         lineItem.quantity = item.quantity;
-        return lineItem;
-    });
+    }
 
-    // Batch save line items (Entity Framework)
-    await db.saveChanges();  // ✅ Efficient for multiple items
+    // Save the line items together (Entity Framework)
+    await db.saveChanges();
 
     return order;
 }
@@ -366,18 +379,17 @@ user.destroy
 
 ```javascript
 // Create
-const user = db.User.new();
-user.name = 'John';
-await user.save();
+const created = db.User.new();
+created.name = 'John';
+await created.save();
 
 // Update
-const user = db.User.findById(1);
+const user = await db.User.findById(1);
 user.name = 'Jane';
 await user.save();
 
 // Delete
-db.remove(user);
-await db.saveChanges();  // Or await user.save()
+await user.delete();
 ```
 
 ---
@@ -389,54 +401,63 @@ await db.saveChanges();  // Or await user.save()
 ```javascript
 const db = new AppContext();
 
-const user1 = db.User.findById(1);
+const user1 = await db.User.findById(1);
 user1.name = 'Updated 1';
 
-const user2 = db.User.findById(2);
+const user2 = await db.User.findById(2);
 user2.name = 'Updated 2';
 
 // Calling save() on either entity saves BOTH
 await user1.save();  // Saves user1 AND user2!
 ```
 
-**Why?** `.save()` calls `context.saveChanges()`, which saves all tracked entities in that context.
+**Why?** `.save()` calls `context.saveChanges()`, which saves all changed entities of that context in one transaction. When one of them cannot be saved, none is.
 
-**To save only one entity:** Use separate contexts or save immediately:
+**To save only one entity:** save it before you change the next one, or use separate contexts:
 
 ```javascript
-// Option 1: Separate contexts
+// Option 1: Save before the next change
+const user1 = await db.User.findById(1);
+user1.name = 'Updated 1';
+await user1.save();  // Only user1 has changes
+
+const user2 = await db.User.findById(2);
+user2.name = 'Updated 2';
+await user2.save();  // Only user2 has changes
+```
+
+```javascript
+// Option 2: Separate contexts
 const db1 = new AppContext();
-const user1 = db1.User.findById(1);
-user1.name = 'Updated 1';
-await user1.save();  // Only saves user1
-
 const db2 = new AppContext();
-const user2 = db2.User.findById(2);
-user2.name = 'Updated 2';
-await user2.save();  // Only saves user2
 
-// Option 2: Save immediately
-const db = new AppContext();
-const user1 = db.User.findById(1);
+const user1 = await db1.User.findById(1);
 user1.name = 'Updated 1';
-await user1.save();  // Saves and clears tracking
-
-const user2 = db.User.findById(2);
+const user2 = await db2.User.findById(2);
 user2.name = 'Updated 2';
-await user2.save();  // Only user2 tracked at this point
+
+await user1.save();  // Only saves user1
 ```
 
-### 2. Entity must have `__context`
+### 2. Which rows have `.save()`
 
 ```javascript
-// ✅ WORKS: Entity loaded through MasterRecord
-const user = db.User.findById(1);
-await user.save();  // Has __context reference
+// ✅ Rows from new() and from tracked queries
+const user = await db.User.findById(1);
+await user.save();
 
-// ❌ ERROR: Plain object
-const user = { id: 1, name: 'Test' };
-await user.save();  // Error: no __context
+// ❌ A plain object, and what insert() returns
+const plain = { id: 1, name: 'Test' };
+await plain.save();  // TypeError: plain.save is not a function
+
+// ❌ A class instance given to add(): save it with the context
+const added = new User();
+added.name = 'Test';
+db.User.add(added);
+await db.saveChanges();
 ```
+
+A row read with `asNoTracking()` is not tracked: `save()` on it returns `true` and writes nothing. Read the row without `asNoTracking()` when you want to change it.
 
 ### 3. Async/await required
 
@@ -444,7 +465,7 @@ await user.save();  // Error: no __context
 // ✅ GOOD
 await user.save();
 
-// ❌ BAD: Doesn't wait for save
+// ❌ BAD: Doesn't wait for save, and an error becomes an unhandled rejection
 user.save();
 ```
 
@@ -452,26 +473,14 @@ user.save();
 
 ## Summary
 
-**MasterRecord now supports Active Record style!** 🎉
-
 ```javascript
-// Both patterns work:
-
-// Active Record (NEW)
+// Active Record: the row's own context saves
 await entity.save();
 
-// Entity Framework
+// Entity Framework: this context saves
 await context.saveChanges();
-
-// Choose what feels natural for your use case!
 ```
 
-**Solves the detached entity problem:**
-- No need for manual `attach()`
-- Entity knows its context
-- Just call `.save()`!
-
-**Best of both worlds:** ✨
-- Active Record: Intuitive entity-level saves
-- Entity Framework: Efficient batch operations
-- You choose which to use!
+- Both write every pending change of one context, in one transaction, and run the same [lifecycle hooks](../readme.md#lifecycle-hooks)
+- `entity.save()` needs no `attach()` for a row that another open context loaded
+- For several contexts that must succeed or fail together, use `context.transaction(fn)`

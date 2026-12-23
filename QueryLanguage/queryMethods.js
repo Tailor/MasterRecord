@@ -239,12 +239,9 @@ class queryMethods{
         // Global query filters: applied once per execution unless ignored.
         this.__ignoredFilters = null;   // null = apply all; true = ignore all; Set = ignore these names
         this.__filtersApplied = false;
-        // EF split query: navigation paths loaded AFTER the main query, one
-        // batched (IN-list) query per level — used by thenInclude(),
-        // asSplitQuery() and include() of implicit many-to-many navigations.
-        this.__postIncludes = [];       // [['tags', 'category'], ['author']]
-        this.__splitQuery = false;
-        this.__lastSqlIncludeNav = null;
+        // The relations include() and thenInclude() name: loaded AFTER the main
+        // query, with one batched (IN-list) query per level (EF's split query).
+        this.__includes = [];       // [['tags', 'category'], ['author']]
     }
 
     /**
@@ -883,7 +880,7 @@ class queryMethods{
     __guardExecuteQuery(name){
         const s = this.__queryObject.script;
         if (s.raw) throw new Error(`masterrecord: ${name}() cannot be combined with raw().`);
-        if (s.include && s.include.length) throw new Error(`masterrecord: ${name}() does not support include() — filter on the table's own columns.`);
+        if (this.__includes.length) throw new Error(`masterrecord: ${name}() does not support include() — filter on the table's own columns.`);
         // Global query filters apply to set-based writes too (EF applies them to
         // ExecuteUpdate/ExecuteDelete): a soft-delete filter keeps deleted rows
         // out of a bulk update; a tenant filter scopes a bulk delete.
@@ -926,7 +923,7 @@ class queryMethods{
         const mode = this.__plainMode === 'object' ? 'object'
             : (this.__noTracking && s.select ? 'rows' : null);
         if (!mode) return null;
-        if ((s.include && s.include.length) || (this.__postIncludes && this.__postIncludes.length)) return null;
+        if (this.__includes.length) return null;
         if (this.__entity && this.__entity.__tph) return null;
         return mode;
     }
@@ -995,9 +992,7 @@ class queryMethods{
         this.__queryObject.reset();
         this.__filtersApplied = false;
         this.__ignoredFilters = null;
-        this.__postIncludes = [];
-        this.__splitQuery = false;
-        this.__lastSqlIncludeNav = null;
+        this.__includes = [];
         this.__groupBy = null;
         this.__picks = null;
     }
@@ -1151,7 +1146,7 @@ class queryMethods{
     async __pickedRows(){
         const ctx = this.__context, script = this.__queryObject.script;
         try {
-            if (script.raw || script.select || (script.include && script.include.length) || this.__postIncludes.length || this.__useCache) {
+            if (script.raw || script.select || this.__includes.length || this.__useCache) {
                 throw new Error('masterrecord: pick() cannot be combined with raw(), select(), include() or cache().');
             }
             await ctx._ensureReady();
@@ -1246,65 +1241,38 @@ class queryMethods{
         return this;
     }
 
-    // when you dont want to use lazy loading and want it called at that moment
-    //Eagerly loading
-    include(query,  ...args){
-        // Implicit many-to-many (manyToMany()) and split-query mode load the
-        // navigation AFTER the main query, batched per level (EF AsSplitQuery).
-        const nav = this.__navNameFrom(query);
-        const def = nav ? this.__entity[nav] : null;
-        // EF applies global query filters to included navigations too: when the
-        // target entity has active filters, load it through the split loader
-        // (the dbset query applies them; ignoreQueryFilters() propagates).
-        const targetOf = (d) => !d || typeof d !== 'object' ? null
-            : d.relationshipType === 'belongsTo' ? d.foreignTable
-            : d.type === 'hasManyThrough' ? (d.targetTable || null)
-            : (d.foreignTable || nav);
-        const targetHasFilters = (t) => !!(t && this.__context && typeof this.__context._queryFiltersFor === 'function' && this.__context._queryFiltersFor(t).length > 0);
-        if ((def && typeof def === 'object' && def.implicitJoin) || this.__splitQuery || targetHasFilters(targetOf(def))) {
-            if (args && args.length) throw new Error('masterrecord: include() parameters are not supported for split-query / many-to-many includes; filter with where() on the result or use a query filter.');
-            this.__postIncludes.push([nav]);
-            return this;
-        }
-        let str = query.toString();
-        str = this.__validateAndCollectParameters(str, args, 'include');
-        this.__queryObject.include(str, this.__entity.__name);
-        this.__lastSqlIncludeNav = nav;
-        return this;
-    }
-
     /**
-     * EF Core `ThenInclude`: load the next navigation level of the preceding
-     * include() — `db.Post.include('p => p.tags').thenInclude('t => t.category')`.
-     * Implemented as EF's split query: after the main query, ONE batched query
-     * (IN on the parent keys) per level, on every engine, so there is no
-     * cartesian explosion and no N+1. Works for belongsTo, hasOne, hasMany,
-     * hasManyThrough and manyToMany at any depth; chain thenInclude() again
-     * for deeper levels.
+     * EF Core `Include`: load a relation together with the rows of this query.
+     * Works for belongsTo, hasOne, hasMany, hasManyThrough and manyToMany. After
+     * the main query, ONE query (IN on the keys) loads the relation for all rows,
+     * on every engine; the target's query filters apply. The whole relation is
+     * loaded: a condition or a column list inside include() is refused.
+     *
+     * @example const authors = await db.Author.include(a => a.Posts).toList();
      */
-    thenInclude(query){
-        const nav = this.__navNameFrom(query);
-        if (!nav) throw new Error('masterrecord: thenInclude() expects a navigation, e.g. thenInclude("t => t.category") or thenInclude("category").');
-        if (this.__postIncludes.length) {
-            this.__postIncludes[this.__postIncludes.length - 1].push(nav);
-        } else if (this.__lastSqlIncludeNav) {
-            // The root was an eager (SQL) include: continue from its hydrated
-            // values; levels that were not hydrated are batch-loaded.
-            this.__postIncludes.push([this.__lastSqlIncludeNav, nav]);
-        } else {
-            throw new Error('masterrecord: thenInclude() must follow include().');
-        }
+    include(query, ...args){
+        this.__includes.push([this.__relationFrom(query, args, 'include')]);
         return this;
     }
 
     /**
-     * EF Core `AsSplitQuery`: load every include() of this query with a
-     * separate batched query per navigation instead of one joined SQL
-     * statement. Call it BEFORE include().
+     * EF Core `ThenInclude`: load the next level of the include() before it —
+     * `db.Post.include('p => p.tags').thenInclude('t => t.category')`. One query
+     * per level; chain thenInclude() again for deeper levels.
+     */
+    thenInclude(query, ...args){
+        const nav = this.__relationFrom(query, args, 'thenInclude');
+        if (!this.__includes.length) throw new Error('masterrecord: thenInclude() must follow include().');
+        this.__includes[this.__includes.length - 1].push(nav);
+        return this;
+    }
+
+    /**
+     * EF Core `AsSplitQuery`: a query per relation instead of one joined query.
+     * include() always works that way, so this changes nothing; it is here for
+     * code that calls it.
      */
     asSplitQuery(){
-        if (this.__lastSqlIncludeNav) throw new Error('masterrecord: asSplitQuery() must be called before include().');
-        this.__splitQuery = true;
         return this;
     }
 
@@ -1318,17 +1286,34 @@ class queryMethods{
         return bare ? bare[1] : null;
     }
 
-    /** Run the split-query include paths on the materialized result (list or single). */
-    async __runPostIncludes(result){
-        const paths = this.__postIncludes;
-        if (!paths || !paths.length) return;
+    /** The relation that include() or thenInclude() names: 'p => p.tags', p => p.tags or 'tags'. */
+    __relationFrom(query, args, method){
+        const text = String(query ?? '').trim();
+        const found = text.match(/^(?:\(?\s*[A-Za-z_$][\w$]*\s*\)?\s*=>\s*[A-Za-z_$][\w$]*\s*\.\s*)?([A-Za-z_$][\w$]*)\s*(.*)$/s);
+        if (!found) throw new Error(`masterrecord: ${method}() expects a relation, e.g. ${method}('p => p.tags') or ${method}('tags').`);
+        if (found[2] || args.length) {
+            throw new Error(`masterrecord: ${method}() loads the whole relation '${found[1]}' and takes no condition, column list or parameters. Use a query filter, or read the related rows with a query of their own; thenInclude() loads the next level.`);
+        }
+        return found[1];
+    }
+
+    /** What the cache key of this query needs to know about its include()s: which relations, and with which query filters. */
+    __includesKey(){
+        if (!this.__includes.length) return '';
+        const ignored = this.__ignoredFilters instanceof Set ? [...this.__ignoredFilters].sort() : this.__ignoredFilters;
+        return `#include:${JSON.stringify([this.__includes, ignored])}`;
+    }
+
+    /** Load the relations of include() and thenInclude() for the rows of this query (a list or one row). */
+    async __loadIncludes(result){
+        if (!this.__includes.length) return;
         const roots = Array.isArray(result) ? result : (result ? [result] : []);
         if (!roots.length) return;
         const run = new Map();   // navigations this query has loaded (see __batchLoadNavigation)
-        for (const path of paths) {
+        for (const path of this.__includes) {
             let level = roots;
             for (const nav of path) {
-                level = await this.__context.__batchLoadNavigation(level, nav, { ignoredFilters: this.__ignoredFilters, run });
+                level = await this.__context.__batchLoadNavigation(level, nav, { ignoredFilters: this.__ignoredFilters, noTracking: this.__noTracking, run });
                 if (!level.length) break;
             }
         }
@@ -1795,7 +1780,7 @@ class queryMethods{
 
         // Generate cache key
         const tableName = this.__entity.__name;
-        const queryString = JSON.stringify(this.__queryObject.script);
+        const queryString = JSON.stringify(this.__queryObject.script) + this.__includesKey();
         const params = this.__queryObject.script.parameters ? this.__queryObject.script.parameters.getParams() : [];
         const cacheKey = this.__context._queryCache.generateKey(queryString, params, tableName);
 
@@ -1832,7 +1817,7 @@ class queryMethods{
             throw new Error('No database type configured. Ensure context.env() or context.useMySql()/useSqlite() has been called and awaited.');
         }
 
-        await this.__runPostIncludes(result);   // thenInclude / split-query / many-to-many includes
+        await this.__loadIncludes(result);
 
         // Store in cache — but never cache a "not found" (null) result. A
         // negative result is poisoned the instant any concurrent writer inserts
@@ -1863,7 +1848,7 @@ class queryMethods{
 
         // Generate cache key
         const tableName = this.__entity.__name;
-        const queryString = JSON.stringify(this.__queryObject.script) + (plainMode ? `#plain:${plainMode}` : '');
+        const queryString = JSON.stringify(this.__queryObject.script) + this.__includesKey() + (plainMode ? `#plain:${plainMode}` : '');
         const params = this.__queryObject.script.parameters ? this.__queryObject.script.parameters.getParams() : [];
         const cacheKey = this.__context._queryCache.generateKey(queryString, params, tableName);
 
@@ -1895,7 +1880,7 @@ class queryMethods{
             throw new Error('No database type configured. Ensure context.env() or context.useMySql()/useSqlite() has been called and awaited.');
         }
 
-        await this.__runPostIncludes(result);   // thenInclude / split-query / many-to-many includes
+        await this.__loadIncludes(result);
 
         // Store in cache — but NOT an empty result set. An empty array is
         // truthy, so the old `&& result` guard cached `[]`, which is negative
