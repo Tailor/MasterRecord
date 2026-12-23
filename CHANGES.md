@@ -1,5 +1,18 @@
 # MasterRecord Changelog
 
+## v1.57.0 — the newest packages
+
+Nothing to change in an app. The whole suite passes on SQLite, PostgreSQL 16 and MySQL 8.4.
+
+| | Before | Now |
+|---|---|---|
+| `glob` | 14 | 15 |
+| `commander` | 14 | 15 |
+| `better-sqlite3` | `>=12.6.2 <14` | the same; 13.2.0 is tested |
+| `mysql2`, `pg` | 3.25, 8.22 | 3.27, 8.23.1 |
+
+`glob` 15 lists files in another order than 14. Migrations are sorted by the time in their name wherever they are read, so they run in the same order as before.
+
 ## v1.56.0 — a query keeps its conditions when it is asked again, and `search({ in })` looks only where it says
 
 Both mistakes were silent. Everything here was tested on SQLite, PostgreSQL 16 and MySQL 8.4.

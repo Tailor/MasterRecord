@@ -37,6 +37,7 @@ function run(args, cwd) {
 // Each engine has its own database and folder, and a command mostly waits: side by side.
 describe('the migration commands', { concurrency: true }, () => { for (const eng of engines('migration-commands')) {
     test(`[${eng.name}] a migration is written once, applied, taken back and applied again`, eng.opts, async (t) => {
+        fs.mkdirSync(path.join(root, 'test', 'fixtures'), { recursive: true });
         const dir = fs.mkdtempSync(path.join(root, 'test', 'fixtures', 'mig-commands-'));
         let drop = async () => {};
         t.after(async () => { await drop(); fs.rmSync(dir, { recursive: true, force: true }); });
