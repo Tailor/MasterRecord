@@ -319,27 +319,6 @@ class Tools{
         return string.charAt(0).toUpperCase() + string.slice(1);
       }
 
-             // return randome letter that is not the skip letter
-    static getRandomLetter(length, skip){
-        let result           = '';
-        const characters       = 'abcdefghijklmnopqrstuvwxyz';
-        const charactersLength = characters.length;
-        
-        for ( let i = 0; i < length; i++ ) {
-            result += characters.charAt(Math.floor(Math.random() * charactersLength));
-            if(skip){
-                for ( let b = 0; b < skip.length; b++ ) {
-                    if(result === skip[i].entity){
-                        result = "";
-                        i--;
-                    }
-                }
-            }
-        }
-         
-       return result;
-    }
-
     // TODO: this should be removed once we create a SQLIte Manager;
     // converts any object into SQL parameter select string
 

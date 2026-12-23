@@ -51,6 +51,7 @@ export default class JoinQuery {
         if(main.__picks || s.orderBy || s.orderByDesc || s.take || s.skip || s.select || s.distinct){
             throw new Error('masterrecord: in a join, orderBy(), take(), skip(), pick(), select() and distinct() go after join(); before it they would be ignored.');
         }
+        if(main.__includes.length) throw new Error('masterrecord: include() cannot be combined with join(): a join returns plain rows.');
         this.__context = main.__context;
         // parts[0] is the main table; each join adds one. A part's `query`
         // holds the conditions given before the join (WHERE for the main

@@ -1,11 +1,10 @@
 /**
  * thenInclude() / asSplitQuery() — Entity Framework Core ThenInclude + AsSplitQuery.
  *
- * Implemented as EF's split query: after the main query, ONE batched query
+ * As EF's split query: after the main query, ONE batched query
  * (IN on the parent keys) per navigation level — no cartesian explosion, no
  * N+1 — for belongsTo, hasOne, hasMany, hasManyThrough and manyToMany, at any
- * depth. include() of an implicit many-to-many navigation goes through the
- * same loader.
+ * depth. A plain include() does the same (test/integration/include.test.js).
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -77,7 +76,7 @@ test('asSplitQuery(): hasMany include + thenInclude(manyToMany) + deeper; belong
     assert.equal(selects.length, 2, 'posts + one batched authors query');
 });
 
-test('single()/first() run the split includes too; thenInclude() without include() and asSplitQuery() after include() are rejected', async () => {
+test('single()/first() load the includes too; thenInclude() without include() is rejected', async () => {
     const { ctx } = await makeCtx();
     const p2 = await ctx.Post.include('tags').thenInclude('category').where('p => p.title == $$', 'p2').single();
     assert.deepEqual(p2.tags.map(t => t.label).sort(), ['db', 'zen']);
@@ -85,5 +84,4 @@ test('single()/first() run the split includes too; thenInclude() without include
     const first = await ctx.Post.asSplitQuery().include('author').first();
     assert.equal(first.author.name, 'ann');
     assert.throws(() => ctx.Post.thenInclude('category'), /must follow include\(\)/);
-    assert.throws(() => ctx.Author.include('a => a.posts').asSplitQuery(), /before include\(\)/);
 });

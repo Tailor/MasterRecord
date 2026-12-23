@@ -1,6 +1,18 @@
 # MasterRecord Changelog
 
-## v1.54.1 — `mysql2` 3.25.0 or later, and MySQL passwords without TLS
+## v1.54.1 — `include()` works by itself; `mysql2` 3.25.0 or later, and MySQL passwords without TLS
+
+**Fixed: `include()`, on SQLite, PostgreSQL and MySQL.** `ctx.Author.include(a => a.Posts).toList()` threw "Cannot read properties of undefined"
+on SQLite and MySQL for a `belongsTo`, `hasOne` or `hasMany` relation, and on PostgreSQL the relation was not loaded. Only
+`asSplitQuery().include()` worked. Now every `include()` works that way: after the main query, one query for each relation loads it for all rows.
+So `take()` and `skip()` count the rows of the query, and no row comes back twice. `asSplitQuery()` changes nothing any more and may stand anywhere.
+
+**Changed, with `include()`** (the first four were wrong with `asSplitQuery()` too)
+- `include(a => a.Posts.where(…))`, and values given to `include()`, are refused. The condition was ignored, so all posts came back.
+- `select()` without the key the relation needs is refused: `select(a => a.name).include(a => a.Posts)` said that nobody had posts. Select the key too.
+- `asNoTracking()` and `asTracking()` hold for the included rows. The rows of an untracked query's `include()` were tracked, so a change to one was saved.
+- With `cache()`, a query that includes a relation no longer gets the answer of the same query without it.
+- `join()` after `include()` is refused: a join returns plain rows, and the relation was ignored.
 
 **Security.** The lowest `mysql2` version is now 3.25.0. Before it, a value sent with `query()` could break out of its quotes on a server in
 `NO_BACKSLASH_ESCAPES` mode, which is not MySQL's default ([CVE-2026-139877](https://github.com/advisories/GHSA-f763-mv98-7rv9)). Values in

@@ -2085,8 +2085,9 @@ class context {
      * @private
      */
     async __batchLoadNavigation(parents, nav, opts = {}) {
-        // EF: IgnoreQueryFilters() on the root query applies to every included level.
-        const withFilters = (set) => {
+        // EF: IgnoreQueryFilters() and AsNoTracking() on the root query apply to every included level.
+        const asRoot = (set) => {
+            if (opts.noTracking) set.asNoTracking(); else set.asTracking();
             const ig = opts.ignoredFilters;
             if (ig === true) return set.ignoreQueryFilters();
             if (ig instanceof Set) return set.ignoreQueryFilters([...ig]);
@@ -2103,6 +2104,11 @@ class context {
         }
         const slotOf = (e) => tools.slotOwner(e);
         const setSlot = (e, v) => tools.setSlot(e, '_' + nav, v);
+        // A row that select() or raw() read without its key would seem to have no related rows.
+        const withKey = (e, key, column) => {
+            if (key === undefined && e.__entity[nav]) throw new Error(`masterrecord: to include '${nav}', the query must read ${ownerDef.__name}.${column} too.`);
+            return key;
+        };
         const CHUNK = 500;
         const chunks = (arr) => { const out = []; for (let i = 0; i < arr.length; i += CHUNK) out.push(arr.slice(i, i + CHUNK)); return out; };
         const uniq = (arr) => [...new Set(arr.filter(v => v !== undefined && v !== null && typeof v !== 'function'))];
@@ -2145,9 +2151,9 @@ class context {
                 }
                 return tools.foreignKeyValue(p, nav);
             };
-            const keys = uniq(pending.map(fkOf));
+            const keys = uniq(pending.map(p => withKey(p, fkOf(p), def.foreignKey || nav)));
             const byKey = new Map();
-            for (const c of chunks(keys)) for (const t of await withFilters(parentSet).where(`r => $$.includes(r.${pk})`, c).toList()) byKey.set(String(tools.dataValue(t, pk)), t);
+            for (const c of chunks(keys)) for (const t of await asRoot(parentSet).where(`r => $$.includes(r.${pk})`, c).toList()) byKey.set(String(tools.dataValue(t, pk)), t);
             for (const p of pending) {
                 const k = fkOf(p);
                 const t = (k === undefined || k === null) ? null : (byKey.get(String(k)) || null);
@@ -2158,15 +2164,15 @@ class context {
         }
 
         const thisPk = tools.getPrimaryKeyObject(ownerDef) || 'id';
-        const parentKeys = uniq(pending.map(p => tools.dataValue(p, thisPk)));
+        const parentKeys = uniq(pending.map(p => withKey(p, tools.dataValue(p, thisPk), thisPk)));
         if (def.type === 'hasManyThrough') {
             const { joinSet, toThis, toTarget, targetSet } = this._joinSides(ownerDef, { ...def, foreignTable: def.foreignTable || nav });
             const links = [];
-            for (const c of chunks(parentKeys)) links.push(...await withFilters(joinSet.asNoTracking()).where(`r => $$.includes(r.${toThis.foreignKey})`, c).toList());
+            for (const c of chunks(parentKeys)) links.push(...await asRoot(joinSet).asNoTracking().where(`r => $$.includes(r.${toThis.foreignKey})`, c).toList());
             const targetPk = tools.getPrimaryKeyObject(targetSet.__entity) || 'id';
             const targetIds = uniq(links.map(l => l[toTarget.foreignKey]));
             const byId = new Map();
-            for (const c of chunks(targetIds)) for (const t of await withFilters(targetSet).where(`r => $$.includes(r.${targetPk})`, c).toList()) byId.set(String(tools.dataValue(t, targetPk)), t);
+            for (const c of chunks(targetIds)) for (const t of await asRoot(targetSet).where(`r => $$.includes(r.${targetPk})`, c).toList()) byId.set(String(tools.dataValue(t, targetPk)), t);
             const grouped = new Map();
             for (const l of links) {
                 const t = byId.get(String(l[toTarget.foreignKey]));
@@ -2190,7 +2196,7 @@ class context {
         const link = linkToOwner(ownerDef, childSet.__entity, def);
         const fkCol = link ? link.column : (def.foreignKey || `${ownerDef.__name.toLowerCase()}_id`);
         const children = [];
-        for (const c of chunks(parentKeys)) children.push(...await withFilters(childSet).where(`r => $$.includes(r.${fkCol})`, c).toList());
+        for (const c of chunks(parentKeys)) children.push(...await asRoot(childSet).where(`r => $$.includes(r.${fkCol})`, c).toList());
         const grouped = new Map();
         for (const ch of children) {
             const fk = tools.dataValue(ch, fkCol);
