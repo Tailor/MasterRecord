@@ -11,11 +11,13 @@ These are methods you call **directly on the dbset**:
 ```javascript
 const user = context.User.new();              // ✅ Dbset method
 context.User.add(user);                        // ✅ Dbset method
-context.User.where(u => u.id == $, 1);        // ✅ Dbset method
-context.User.toList();                         // ✅ Dbset method
-context.User.single();                         // ✅ Dbset method
+context.User.where(u => u.id == $$, 1);       // ✅ Dbset method
+await context.User.toList();                   // ✅ Dbset method
+await context.User.single();                   // ✅ Dbset method
 context.User.remove(user);                     // ✅ Dbset method
 ```
+
+What reads or writes the database returns a Promise: `toList()`, `single()`, `count()`, `saveChanges()` and the like need `await`.
 
 **Location**: `QueryLanguage/queryMethods.js`
 
@@ -25,13 +27,13 @@ These are **functions used INSIDE the lambda expression string**:
 
 ```javascript
 // ✅ .any() - Used inside lambda
-context.User.where(u => u.id.any($$), "1,2,3").toList();
+await context.User.where(u => u.id.any($$), [1, 2, 3]).toList();
 
 // ✅ .like() - Used inside lambda
-context.User.where(u => u.name.like($$), "John%").toList();
+await context.User.where(u => u.name.like($$), "John%").toList();
 
 // ✅ .includes() - Used inside lambda (transforms to .any())
-context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
+await context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 ```
 
 **Location**: `QueryLanguage/queryScript.js` (parsed from lambda string)
@@ -47,26 +49,28 @@ context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 | `.new()` | Create new entity instance | `const user = context.User.new();` |
 | `.add(entity)` | Track entity for INSERT | `context.User.add(user);` |
 | `.remove(entity)` | Track entity for DELETE | `context.User.remove(user);` |
-| `.where(lambda, ...args)` | Filter query | `context.User.where(u => u.id == $, 1)` |
-| `.and(lambda, ...args)` | Add AND condition | `.where(...).and(u => u.active == true)` |
-| `.orderBy(lambda)` | Sort ascending | `.orderBy(u => u.name)` |
+| `.where(lambda, ...args)` | Filter query. A second `where()` adds its condition with AND | `context.User.where(u => u.id == $$, 1)` |
+| `.and(lambda, ...args)` | Add AND condition | `.where(...).and(u => u.active == $$, true)` |
+| `.orderBy(lambda)` | Sort ascending. It takes a lambda, not a bare column name | `.orderBy(u => u.name)` |
 | `.orderByDescending(lambda)` | Sort descending | `.orderByDescending(u => u.created_at)` |
-| `.take(n)` | Limit results | `.take(10)` |
+| `.take(n)` | Limit results; `take(0)` reads none (1.47.0) | `.take(10)` |
 | `.skip(n)` | Offset results | `.skip(20)` |
-| `.search({ in, query })` | Full-text search (see [FULL_TEXT_SEARCH.md](FULL_TEXT_SEARCH.md)) | `context.MemoryDoc.search({ in: ['title','body'], query: 'auth login' })` |
+| `.search({ in, query, prefix, config })` | Full-text search (see [FULL_TEXT_SEARCH.md](FULL_TEXT_SEARCH.md)). `prefix: true` finds words by how they begin; `config` is the PostgreSQL text search configuration (1.52.0) | `context.MemoryDoc.search({ in: ['title','body'], query: 'auth login' })` |
 | `.toList()` | Execute and return **all** matching rows as an array (no implicit limit — use `.take(n)`/`.skip(n)` to page) | `.where(...).toList()` |
-| `.single()` | Execute and return one | `.where(...).single()` |
-| `.first()` | Execute and return first | `.where(...).first()` |
-| `.asSplitQuery().include(lambda)` | Eager load relationships (a plain `include()` throws on SQLite and MySQL, up to 1.54.0) | `.asSplitQuery().include(u => u.Posts)` |
-| `.raw(sql)` | Execute raw SQL | `.raw("SELECT * FROM User")` |
+| `.single()` | Execute and return one, or `null` | `.where(...).single()` |
+| `.first()` / `.last()` | First or last row in the query's own order, or by primary key without one; `null` when nothing matches (1.48.0) | `.where(...).first()` |
+| `.include(lambda)` | Load a relation together with the rows: `belongsTo`, `hasOne`, `hasMany`, `hasManyThrough`, `manyToMany`. One more query for each relation, not for each row (1.54.1) | `.include(u => u.Posts)` |
+| `.raw(sql)` | Read this entity's rows with SQL of your own, sent as it is | `.raw("SELECT * FROM User")` |
 
-### Query & context methods added in 1.6–1.12 (Entity Framework parity)
+### Query & context methods with their Entity Framework counterparts
+
+The version in brackets is the one a method came in, from 1.33 on.
 
 | Method | EF Core equivalent | Description |
 |--------|-------------------|-------------|
 | `.find(pk)` / `.find(a, b)` / `.find({ a, b })` | `Find` | Identity-map first (no query if tracked), then database; composite keys (two+ `.primary()` columns = EF `HasKey(a, b)`) |
-| `.include('p => p.tags').thenInclude('t => t.category')` | `Include().ThenInclude()` | Nested eager loading; split query (one batched query per level) |
-| `.asSplitQuery()` (before `include()`) | `AsSplitQuery` | Each include loads as a separate batched query |
+| `.include('p => p.tags').thenInclude('t => t.category')` | `Include().ThenInclude()` | Load the next level too: one query per level. `include()` and `thenInclude()` take only the relation; a condition, a column list or parameters in them throw (1.54.1). The target's query filters hold |
+| `.asSplitQuery()` | `AsSplitQuery` | Changes nothing: `include()` always works this way (1.54.1). It may stand anywhere |
 | `.any([lambda, ...args])` | `Any` | Does at least one row match? |
 | `.sum(field)` / `.avg(field)` / `.min(field)` / `.max(field)` | `Sum/Average/Min/Max` | Aggregates over the filtered query (`sum` of nothing → 0, others → null) |
 | `.thenBy(field)` / `.thenByDescending(field)` | `ThenBy` | Secondary sort keys after `orderBy` |
@@ -75,8 +79,8 @@ context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 | `.where('c => c.board_id.any($$)', ctx.Board.where(...).select('b => b.id'))` | `Where(c => ids.Contains(c.BoardId))` over a query | `IN (SELECT …)` subquery; the subquery selects one column, same database (1.33.0) |
 | `.where('c => !c.status.any($$)', list or query)` | `!list.Contains(x)` | `NOT IN (…)` (1.33.0). Note SQL: NOT IN with a NULL in the list matches nothing |
 | `.pick('c => c.id', { name: 'c => c.title', preview: 'c => c.story.slice(0, 300)', size: 'c => c.story.length' })` | `Select(c => new { … })` | Plain, untracked rows of the named columns. Of a text column: `.slice(start, end)` and `.length`, worked out by the database. Ends in `.toList/.single/.first` (1.47.0) |
-| `ctx.bulkUpdate('Card', [{ id: 1, position: 2 }, …])` | `UpdateRange` + `SaveChanges` | Each row its own values, one UPDATE per 500 rows, one transaction; a missing row throws (1.47.0) |
-| `.join(ctx.Board, 'c => c.board_id', 'b => b.id')` / `.leftJoin(...)` | `Join` / `GroupJoin…DefaultIfEmpty` | INNER / LEFT JOIN; then `.where/.and` (any table, WHERE), `.pick('c => c.title', { room: 'r => r.name' })`, `.orderBy/.thenBy[Descending]`, `.take/.skip`, `.toList/.single/.count`. A joined query's own `where()` goes in its ON clause. Plain rows, typed numbers and booleans (1.33.0) |
+| `ctx.bulkUpdate('Card', [{ id: 1, position: 2 }, …])` | `UpdateRange` + `SaveChanges` | Each row its own values, one UPDATE per 500 rows, one transaction; a missing row throws, or is left out with a third argument `{ missing: 'skip' }`. Every row needs its `id` (1.47.0) |
+| `.join(ctx.Board, 'c => c.board_id', 'b => b.id')` / `.leftJoin(...)` | `Join` / `GroupJoin…DefaultIfEmpty` | INNER / LEFT JOIN; then `.where/.and` (any table, WHERE), `.pick('c => c.title', { room: 'r => r.name' })`, `.orderBy/.thenBy[Descending]`, `.take/.skip`, `.toList/.single/.count`. A joined query's own `where()` goes in its ON clause. `orderBy`, `take`, `skip`, `select`, `distinct`, `pick` and `include` before `join()` throw. Plain rows, typed numbers and booleans (1.33.0). See [Names of a foreign key](#names-of-a-foreign-key) |
 | `.upsert(rows, { on: [...], update })` | `ExecuteUpsert` / `ON CONFLICT` | Insert or update by a unique key; `update` takes fields, `{ col: 'increment'\|'max'\|'min'\|'ifNull'\|'set' }`, `{ col: { set: v } }` or `false`. Values are written as given, like `executeUpdate()`: field transformers run, `db.set()` does not (1.34.0) |
 | `await ctx.T.insert(row)` / `.insert([rows])` | `ExecuteInsert` (no EF equivalent; Dapper-style insert) | One row written now, untracked: never added to the change tracker, no `saveChanges()`, other pending changes stay pending. Same preparation as `add()` (validators, `.set()`, hooks, defaults, timestamps, coercion). Returns the stored row read back by its key, including the new id and foreign-key columns, as a plain object; an array inserts in order, all or nothing. Unknown keys refused. Joins `ctx.transaction()` under a savepoint; driver errors thrown as-is (1.40.0) |
 | `.executeUpdate({ n: { increment: 1 }, peak: { max: v } })` | `SetProperty(x => x.N, x => x.N + 1)` | Update operations, parameterized: increment, decrement, max, min, ifNull (1.34.0) |
@@ -92,7 +96,7 @@ context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 | `ctx.database.findNarrowFloatColumns()` / `widenFloatColumns()` | — | Find and repair 4-byte float columns made before 1.36 (1.36.0) |
 | `await this.dropNotNull({ tableName, name })` (migration schema; `name` may be a list) | `AlterColumn(nullable: true)` | Make columns optional in place: only NOT NULL goes; type, default, data, other columns, indexes, triggers and child rows stay; works on columns no model declares; already nullable or missing = skipped. Returns `{ tableName, changed, skipped, method }` (1.41.0) |
 | `new (class extends masterrecord.schema {})(Ctx)` + `init({})` | — | A schema used from a script or test: `dropColumn`, `alterColumn`, `dropNotNull`, `createIndex`, `renameColumn`, … work without the migration runner, or throw; none logs and does nothing (1.41.0) |
-| `await this.createGuard({ tableName, name, on, refuseWhen, message })` / `dropGuard({ tableName, name })` (schema) | `HasTrigger` (declared, not written by EF) | Refuse inserts/updates declaratively: `refuseWhen` is `true`, `{ column, equals \| notEquals \| isNull }`, `{ exists \| notExists: { tableName, match } }`, `all`/`any`/`not`; compiled to triggers on SQLite, MySQL and PostgreSQL; the refused write throws with `message`; no SQL text accepted (1.42.0) |
+| `await this.createGuard({ tableName, name, on, refuseWhen, message })` / `dropGuard({ tableName, name })` (schema) | `HasTrigger` (declared, not written by EF) | Refuse inserts/updates declaratively: `refuseWhen` is `true`, `{ column, equals \| notEquals \| isNull }`, `{ exists \| notExists: { tableName, match } }`, `all`/`any`/`not`; compiled to triggers on SQLite, MySQL and PostgreSQL; the refused write throws with `message`; no SQL text accepted (1.42.0). `on` is a list of `'insert'`, `'update'`, `'delete'`; without it, all three |
 | `ctx.transaction(fn, { isolation, lock })` / `beginTransaction({ isolation, lock })` | `BeginTransaction(IsolationLevel)` | `isolation`: `'read committed' \| 'repeatable read' \| 'serializable'` (PostgreSQL `BEGIN ISOLATION LEVEL`, MySQL `SET TRANSACTION ISOLATION LEVEL` for that transaction; SQLite accepts it, always serializable). `lock`: `'deferred' \| 'immediate' \| 'exclusive'` = SQLite `BEGIN IMMEDIATE` etc., refused on PostgreSQL/MySQL. Unknown keys and values throw (1.42.0) |
 | `.byteSlice('bytes', { start, length })` | `Select(x => new { x.Bytes.Length, Head = x.Bytes.Take(n) })` | Size in bytes and a slice of a `binary()` column for the first matching row, without reading the whole value: `{ size, bytes }` (Buffer) or `null` for no row (1.42.0) |
 | `binary()` values: `Buffer` / `Uint8Array` in `insert()`, `add()`, `where('x => x.bytes == $$', buf)` | `byte[]` | Written as bytes on every engine (before: refused, or written as NULL), compared in `where` (compare-and-set with `executeUpdate`), read back as `Buffer` (1.42.0) |
@@ -110,7 +114,7 @@ context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 | `ctx.database.listRelations()` / `listViews()` / `relationKind(name)` | `DatabaseModel` | Tables and views with their kind (`table`, `view`, `materialized view`, `foreign table`); `tableExists` is base tables only (1.43.0) |
 | `ctx.database.listRoutines()` / `listTypes()` | `DatabaseModel` | Stored functions/procedures; PostgreSQL enums, domains and ranges; extension members left out (1.43.0) |
 | `listIndexes()` → `keys`, `partial`, `predicate`, `valid`, `ready`, `origin`; `getColumns()` → `primaryKey`, `default`, `rawDefault`, `maxLength` | `DatabaseModel` | Index key order/collation/prefix, partial predicate (read-only text), PostgreSQL validity, UNIQUE-constraint origin; SQLite lists an inline UNIQUE (1.43.0) |
-| `createIndex({ …, where: { column, isNull: false } })` / `createCompositeIndex({ …, where })` | `HasFilter` | Partial index from a condition (guard language without `exists`), compiled on SQLite/PostgreSQL; MySQL throws (1.43.0) |
+| `createIndex({ …, where: { column, isNull: false } })` / `createCompositeIndex({ …, where })` | `HasFilter` | Partial index from a condition (guard language without `exists`), compiled on SQLite/PostgreSQL; MySQL throws. A composite index's columns may be `{ column, order, collation }` (1.43.0) |
 | `createGuard({ on: ['delete'], … })` | — | Refuse deletes by a condition over the old row (1.43.0) |
 | `schema.rebuildFullTextIndex({ tableName, columns })` | — | Index the rows a table already held: FTS5 `rebuild`, tsvector recompute on PostgreSQL, no-op on MySQL (1.43.0) |
 | `db.string(n)` | `HasMaxLength(n)` | VARCHAR(n) on PostgreSQL/MySQL; TEXT on SQLite (1.43.0) |
@@ -120,7 +124,10 @@ context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 | `.asNoTracking()` / `.asTracking()` | `AsNoTracking/AsTracking` | Per-query tracking control |
 | `.ignoreQueryFilters([names])` | `IgnoreQueryFilters` | Skip global query filters |
 | `.executeUpdate({...})` / `.executeDelete()` | `ExecuteUpdate/ExecuteDelete` | Set-based writes, no tracker |
-| `.cache()`, `.last()`, `.exists()`, `.findById()`, `.count()`, `.removeRange()`, `.track()` | — | (existing, previously undocumented here) |
+| `.findById(pk)` | — | Like `find()`, but always asks the database |
+| `.count([lambda, ...args])` / `.exists()` | `Count` / `Any` | Number of rows; is there one? |
+| `.cache()` | — | Keep the rows for the next same query, for 5 seconds. Counts and the other aggregates always ask the database, see [QUERY_CACHING_GUIDE.md](QUERY_CACHING_GUIDE.md) |
+| `.removeRange(rows)` / `.track(row)` | `RemoveRange` / `Attach` | Mark rows for deletion; put a row under tracking |
 | `context.add(e)` / `remove(e)` / `addRange` / `removeRange` | `Add/Remove` | Context-level add/remove |
 | `context.entry(e)` / `entries([model])` / `hasChanges()` | `Entry/Entries/HasChanges` | Change-tracker introspection |
 | `await context.entry(e).load('nav')` / `context.loadNavigation(e, 'nav')` / `entry(e).isLoaded('nav')` | `Reference(n).Load()` / `Collection(n).Load()` | Explicit loading of belongsTo / hasOne / hasMany / hasManyThrough (any engine) |
@@ -144,15 +151,126 @@ context.User.where(u => $$.includes(u.id), [1, 2, 3]).toList();
 
 Not yet supported: `groupBy()` over a join, joins on more than one column pair.
 
-Conditions may nest to any depth: `a && (b || (c && !(d || e)))` (1.46.0). Precedence is JavaScript's: `!`, then `&&`, then `||`. As in SQL, a comparison with a `null` column is neither true nor false, so `!(u.age == $$)` leaves out rows whose `age` is null, like `u.age != $$`.
+#### Names of a foreign key
+
+`Author(db) { db.belongsTo('Author', 'author_id'); }` gives the row two names: the relation `Author` and the column `author_id`.
+
+| Where | Name |
+|---|---|
+| on a row, in `insert()`, `where()` and a subquery's `select()` | `p.author_id` |
+| in `join()`, `pick()`, `groupBy()`, `countDistinct()` and `executeUpdate()` | `p.Author` (its value is the key) |
+
+`orderBy()` and `pluck()` take neither. Give the relation the name of its column, `author_id(db) { db.belongsTo('Author', 'author_id'); }`, and
+`author_id` works everywhere. Do not declare a second field for the column: `createTable` then makes it twice and fails.
+
+### Rows
+
+A row of a query, and a new row once it is saved, has these methods.
+
+| Method | Description |
+|--------|-------------|
+| `await row.save()` | `saveChanges()` of its context: writes this row and every other pending change |
+| `await row.delete()` | Mark it for deletion and save |
+| `await row.reload()` | Read the columns again; unsaved changes are gone |
+| `row.clone()` | A new row with the same columns, without the key; it is saved with the next save |
+| `row.toObject({ includeRelationships, depth })` | A plain object with the columns and the relations. Load the relations first, see [Entity serialization](../readme.md#toobjectoptions). A foreign key made by `belongsTo()` is not in it: read `row.author_id` |
+| `row.toJSON()` | `toObject()` without relations, used by `JSON.stringify()` |
+
+### More context methods
+
+| Method | Description |
+|--------|-------------|
+| `ctx.env(folder)` / `ctx.env({ type, … })` | The connection: a folder with `env.<NODE_ENV>.json`, or the settings themselves. `type` is `'postgres'`, `'mysql'` or `'sqlite'`. In the constructor |
+| `ctx.useSqlite(folder)` / `await ctx.useMySql(folder)` | The older way to do the same with a folder |
+| `ctx.dbset(Model, [tableName])` | Register an entity. Returns `.seed()` and `.queryFilter()` |
+| `ctx.tablePrefix = 'app_'` | In front of every table name; set it before `dbset()` |
+| `ctx.compositeIndex(Model, columns, { name, unique, where })` | An index over more than one column. Call it before the `dbset()` of the model, otherwise it has no effect |
+| `ctx.seedConfig(options)` | Defaults of the seeds, see [Seed configuration](../readme.md#seed-configuration-api) |
+| `ctx.query(sql, params)` / `ctx.execute(sql, params)` | SQL of your own. A SELECT returns an array of rows. Placeholders are the engine's: `?` on SQLite and MySQL, `$1` on PostgreSQL |
+| `ctx.bulkCreate('Card', rows)` | New rows in one save, with hooks. Returns them with their keys |
+| `ctx.bulkDelete('Card', ids)` | One DELETE, without hooks. Returns the number of rows |
+| `ctx.attach(row, [changes])` / `ctx.attachAll(rows)` | Take a row of another context over and mark it as changed. A row read with `asNoTracking()` is not written |
+| `await ctx.update('Card', id, changes)` | Read a row and set the fields; `saveChanges()` writes them |
+| `ctx.detach(row)` | Stop tracking a row and forget its changes |
+| `ctx.linkNavigation(row, 'tags', tag)` / `await ctx.unlinkNavigation(row, 'tags', tag)` | What `entry(row).collection('tags').add()` and `.remove()` do |
+| `ctx.isNavigationLoaded(row, 'Posts')` | Is the relation loaded? |
+| `ctx.removeQueryFilter('Card', [name])` | Take a global query filter away |
+| `ctx.once(event, fn)` / `ctx.off(event, fn)` | Listen one time; stop listening. `on()` also returns a function that stops |
+| `await ctx.commitTransaction()` / `await ctx.rollbackTransaction()` | Other names of `commit()` and `rollback()` |
+| `await ctx.createSavepoint(name)` / `rollbackToSavepoint(name)` / `releaseSavepoint(name)` | Undo a part of an open transaction. `rollbackToSavepoint()` also ends the savepoint |
+| `ctx.getCacheStats()` / `clearQueryCache()` / `setQueryCacheEnabled(bool)` / `endRequest()` | The cache behind `.cache()`; `endRequest()` empties it |
+| `` ctx.$$ `` | The placeholder for TypeScript and ESLint: `` u => u.id == ctx.$$ `` |
+| `await context.closeAll()` / `context.getPoolStats()` | On the class: close every shared connection (at shutdown); which are open |
+
+From the package: `import masterrecord from 'masterrecord'` has `context`, `schema`, `ContextPool`, `ConcurrencyError`, `escapeLike`, `sql`,
+`configureLogging`, `getLoggingConfig`, `configureRetry` and `isTransientError`. [Change tracking](CHANGE_TRACKING_AND_CONTEXT_LIFETIME.md) shows the
+pool, logging and retries.
+
+### Tables and migrations (`ctx.database`)
+
+| Method | Description |
+|--------|-------------|
+| `await ctx.database.ensureCreated()` / `ensureDeleted()` | Create the database and all tables when it has none; drop the database |
+| `await ctx.database.hasTables()` / `canConnect()` | Is there a table? Does the database answer? |
+| `await ctx.database.generateCreateScript()` | The SQL that `ensureCreated()` would run |
+| `await ctx.database.migrate([target], { migrationsPath })` | Apply what is pending, or go up or down to a migration; `'0'` undoes all |
+| `getMigrations()` / `getPendingMigrations()` / `getAppliedMigrations()` / `getAppliedMigrationRows()` | Which migrations there are, wait, and ran (and when) |
+| `generateMigrationScript({ from, to, idempotent })` | The SQL of migrations, without running them |
+| `hasPendingModelChanges()` | Has the model changed since the last migration? |
+| `baseline(id)` / `getBaselineScript(id)` | Record a migration as applied without running it |
+
+The rest of `ctx.database` (reading the schema, locks, plans) is in the table above. The [migrations guide](MIGRATIONS_GUIDE.md) has
+[the same from code](MIGRATIONS_GUIDE.md#from-code), the [command line](MIGRATIONS_GUIDE.md#migration-commands) and the
+[schema methods](MIGRATIONS_GUIDE.md#schema-methods) of a migration.
+
+### Columns and relations (model builder)
+
+| Kind | Methods |
+|------|---------|
+| Types | `string([n])`, `text()`, `mediumtext()`, `longtext()`, `integer()`, `bigint()`, `float()`, `decimal()`, `boolean()`, `date()`, `time()`, `datetime()`, `timestamp()`, `json()`, `owned([Class])`, `uuid()`, `binary()`, `type(name, [size])` for others, such as `type('jsonb')`. What they are on each engine: [Field types](../readme.md#field-types) |
+| Keys | `primary()`, `auto()`; two or more `primary()` columns make a composite key |
+| NULL | `nullable()` (the default), `notNullable()`; `notNullable({ allowEmpty: true })` also accepts `''` in a text (1.44.0) |
+| Values | `default(value)`, `defaultSql(sql)`, `computed(sql, { stored })`, `check(sql, [name])`, `rowVersion()`, `concurrencyToken()` |
+| Reading and writing | `get(fn)`, `set(fn)`, `transform({ toDatabase, fromDatabase })`, `virtual()` (not a column) |
+| Indexes | `unique()`, `index([name])`, and `static compositeIndexes = [...]` on the class |
+| Checks | `required()`, `email()`, `minLength(n)`, `maxLength(n)`, `pattern(regex)`, `min(n)`, `max(n)`, `custom(fn)`, each with a message of your own |
+| Relations | `belongsTo(entity, [foreignKey])`, `hasOne(entity, [foreignKey])`, `hasMany(entity, [foreignKey])`, `hasManyThrough(joinEntity, [foreignKey])`, `manyToMany(entity, options)`, then `lazyLoadingOff()`. On the `belongsTo()`, which makes the foreign key: `onDelete('cascade' \| 'restrict' \| 'setNull' \| 'noAction')`, `stopCascadeOnDelete()`, `excludeForeignKeyFromMigrations()` |
+| Hooks | `beforeSave()`, `afterSave()`, `beforeDelete()`, `afterDelete()` as methods of the class |
+
+A `belongsTo()` and a `hasOne()` are required until you add `nullable()`.
+
+### Environment settings
+
+| Variable | Description |
+|----------|-------------|
+| `NODE_ENV`, or `master` | Picks `env.<name>.json` |
+| `MASTERRECORD_CONNECTION_OVERRIDE` | The connection as JSON, instead of the file; what `--connection` sets |
+| `LOG_SQL=true` | Log every statement. They have the level `debug`, so also call `configureLogging({ level: 'debug' })` |
+| `MR_SENSITIVE_LOGGING=true` | Show values in the log; without it each is `?` |
+| `MR_SLOW_QUERY_MS=250` | Warn about slower statements |
+| `MR_SILENT_MIGRATIONS=true` | Do not log what a migration runs |
+| `MR_POOL_IDLE_MS` | How long a connection without a context stays open (60000; `0` closes it at once) |
+| `MR_SQLITE_FOREIGN_KEYS=off` | SQLite does not enforce foreign keys |
+| `MASTERRECORD_TRACKED_WARN_THRESHOLD` | When to warn about many tracked rows (10000; `0` is off) |
+| `MASTERRECORD_SILENCE_CROSS_CONTEXT=1` | No warning when a save leaves out a change of another context |
+| `QUERY_CACHE_ENABLED`, `QUERY_CACHE_TTL`, `QUERY_CACHE_SIZE` | The cache behind `.cache()`, see [QUERY_CACHING_GUIDE.md](QUERY_CACHING_GUIDE.md) |
 
 ### Lambda Expression Functions
 
 | Function | Used Inside | Description | Example |
 |----------|-------------|-------------|---------|
-| `.any($$)` | WHERE/AND | IN clause (comma-separated) | `u => u.id.any($$), "1,2,3"` |
+| `.any($$)` | WHERE/AND | IN clause. The value is an array, a query that selects one column (1.33.0), or a string with commas. An empty list matches nothing | `u => u.id.any($$), [1, 2, 3]` |
+| `$$.includes()` | WHERE/AND | The same, written the other way round | `u => $$.includes(u.id), [1, 2, 3]` |
 | `.like($$)` | WHERE/AND | LIKE clause | `u => u.name.like($$), "John%"` |
-| `.includes()` | WHERE/AND | IN clause (array) | `$$.includes(u.id), [1,2,3]` |
+| `.ilike($$)` | WHERE/AND | LIKE that ignores case, on every engine (1.35.0). Put `escapeLike(text)` around text of a user | `u => u.name.ilike($$), "john%"` |
+| `!u.id.any($$)`, `!u.name.like($$)` | WHERE/AND | NOT IN, NOT LIKE | `u => !u.id.any($$), [1, 2]` |
+
+Next to these a condition can hold: `==`, `!=`, `<`, `<=`, `>`, `>=` between a column and `$$`, a number, a text in quotes,
+`null` or another column of the row; `+`, `-` and `*` over them (1.37.0); `&&`, `||`, `!` and brackets. Anything else, such as
+`u.email.toLowerCase()`, throws: a condition is read as text and never run as JavaScript. For the same reason a variable cannot stand in it: `u => u.name == name` looks for the
+word `name`. Write `$$` and pass the variable. Pass `true` and `false` that way too: written in the condition, they find no row on SQLite.
+
+Conditions may nest to any depth: `a && (b || (c && !(d || e)))` (1.46.0). Precedence is JavaScript's: `!`, then `&&`, then `||`. As in SQL, a comparison with a `null` column is neither true nor false, so `!(u.age == $$)` leaves out rows whose `age` is null, like `u.age != $$`.
 
 ---
 
@@ -171,41 +289,38 @@ user.age = 30;
 context.User.add(user); // Optional - .new() auto-tracks
 
 // Save to database
-context.saveChanges();
+await context.saveChanges();
 ```
 
 ### IN Clause Queries
 
 ```javascript
-// Option 1: .any() with comma-separated string
-context.User.where(u => u.id.any($$), "1,2,3").toList();
-
-// Option 2: .includes() with array (Recommended)
 const ids = [1, 2, 3];
-context.User.where(u => $$.includes(u.id), ids).toList();
+await context.User.where(u => u.id.any($$), ids).toList();
+await context.User.where(u => $$.includes(u.id), ids).toList();
 
-// Both produce: SELECT * FROM User WHERE id IN (?, ?, ?)
+// Both produce: SELECT … FROM User WHERE id IN (?, ?, ?)
 ```
 
 ### LIKE Queries
 
 ```javascript
 // Starts with
-context.User.where(u => u.name.like($$), "John%").toList();
+await context.User.where(u => u.name.like($$), "John%").toList();
 
 // Contains
-context.User.where(u => u.email.like($$), "%@example.com%").toList();
+await context.User.where(u => u.email.like($$), "%@example.com%").toList();
 
-// Produces: SELECT * FROM User WHERE name LIKE ?
+// Produces: SELECT … FROM User WHERE name LIKE ?
 ```
 
 ### Complex Queries
 
 ```javascript
-const activeUsers = context.User
+const activeUsers = await context.User
     .where(u => $$.includes(u.role_id), [1, 2, 3])
-    .and(u => u.active == true)
-    .and(u => u.created_at > $, lastWeek)
+    .and(u => u.active == $$, true)
+    .and(u => u.created_at > $$, lastWeek)
     .orderByDescending(u => u.created_at)
     .take(50)
     .toList();
@@ -227,38 +342,17 @@ docs.forEach(d => console.log(d.__rank, d.title));
 
 ---
 
-## Why Your LLM Might Be Confused
+## `any()` and `includes()`: which one where
 
-### ❌ Common Misunderstanding
+| Call | Question |
+|---|---|
+| `await context.User.any(u => u.email == $$, email)` | Is there a row? The dbset method, `true` or `false` |
+| `context.User.where(u => u.id.any($$), [1, 2, 3])` | Is the column's value in the list? Inside a condition |
+| `context.User.include(u => u.Posts)` | Load the related rows too. The dbset method, without an `s` |
+| `context.User.where(u => $$.includes(u.id), [1, 2, 3])` | Is the column's value in the list? Inside a condition, with an `s` |
 
-```javascript
-// ❌ WRONG - Trying to call .any() on the dbset
-context.User.any(...)  // Error: .any is not a function
-
-// ✅ CORRECT - Use .any() inside the lambda expression
-context.User.where(u => u.id.any($$), "1,2,3")
-```
-
-### Key Difference
-
-- **Dbset methods**: Called on `context.EntityName` (e.g., `.new()`, `.add()`)
-- **Lambda functions**: Used inside the `where()` lambda string (e.g., `.any()`, `.like()`)
-
----
-
-## Implementation Details
-
-### Dbset Methods
-- **File**: `QueryLanguage/queryMethods.js`
-- **Class**: `queryMethods`
-- **Instance**: Created via `context.dbset(Model)`
-- **Methods**: Prototype methods on `queryMethods` class
-
-### Lambda Functions
-- **File**: `QueryLanguage/queryScript.js`
-- **Parsing**: `describeExpressionPartsFunctions()` (lines 304-388)
-- **Whitelist**: `isFunction()` method (lines 505-513)
-- **Recognized**: `any`, `like`, `include`
+The dbset methods are in `QueryLanguage/queryMethods.js`. `QueryLanguage/queryScript.js` reads the conditions; `isFunction()` there names the
+functions they may call: `any`, `like` and `ilike`.
 
 ---
 
@@ -268,18 +362,9 @@ context.User.where(u => u.id.any($$), "1,2,3")
 |---------------|----------------|
 | Create entity | `context.User.new()` |
 | Add to context | `context.User.add(entity)` |
-| Find by ID | `context.User.where(u => u.id == $, 1).single()` |
-| Find multiple IDs | `context.User.where(u => $$.includes(u.id), [1,2,3]).toList()` |
-| Search text | `context.User.where(u => u.name.like($$), "John%").toList()` |
-| Complex filter | `context.User.where(u => u.active == true).and(u => u.age > $, 18).toList()` |
-
----
-
-## Summary
-
-✅ **`.new()` is a dbset method** - Added in latest version
-✅ **`.any()` is a lambda function** - Already existed
-✅ **`.includes()` is a lambda function** - Transforms to `.any()`
-✅ **Both are different types of methods used in different places**
-
-If your LLM says `.any()` doesn't exist, clarify that it's looking for a **dbset method** when it should be looking for a **lambda expression function**.
+| Find by ID | `await context.User.findById(1)` |
+| Find multiple IDs | `await context.User.where(u => $$.includes(u.id), [1,2,3]).toList()` |
+| Search text | `await context.User.where(u => u.name.like($$), "John%").toList()` |
+| Complex filter | `await context.User.where(u => u.active == $$, true).and(u => u.age > $$, 18).toList()` |
+| Is there one? | `await context.User.any(u => u.email == $$, email)` |
+| With its related rows | `await context.User.include(u => u.Posts).toList()` |

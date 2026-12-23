@@ -9,11 +9,16 @@ Complete guide for database migrations and seed data with MySQL, SQLite, and Pos
 - [Quick Start](#quick-start)
 - [Database Support](#database-support)
 - [Creating Migrations](#creating-migrations)
+  - [Schema methods](#schema-methods)
+  - [Row guards](#row-guards-refusing-writes-declaratively-createguard--dropguard)
+  - [Reading the schema](#reading-the-schema-ctxdatabase)
+  - [Full-text search indexes](#full-text-search-indexes)
   - [Indexes](#indexes)
-  - [Partial / filtered indexes](#partial--filtered-indexes-where)
+  - [Partial indexes](#partial-indexes-a-declarative-where-1430)
 - [Reliability & observability](#reliability--observability)
 - [Seed Data](#seed-data)
 - [Migration Commands](#migration-commands)
+  - [From code](#from-code)
 - [Examples](#examples)
 
 ## Overview
@@ -119,7 +124,27 @@ masterrecord update-database AppContext
 
 ## Creating Migrations
 
-Migration files are classes that extend `masterrecord.schema`. They must implement `async up(table)` and `async down(table)` methods. Always call `await this.init(table)` first inside each method.
+Migration files are classes that extend `masterrecord.schema`. They must implement `async up(table)` and `async down(table)` methods. Always call `await this.init(table)` first inside each method, and `await` every other call.
+
+### Schema methods
+
+| Method | Description |
+|---|---|
+| `createTable(table.User)` | Create the table with its indexes and foreign keys. A table that exists gets the columns it misses |
+| `dropTable(table.User)` / `renameTable({ tableName, newName })` | Drop or rename a table |
+| `addColumn({ tableName, name, type, nullable, unique, default })` / `dropColumn({ tableName, name })` | Add or drop a column |
+| `renameColumn({ tableName, name, newName })` | Rename a column and keep its data |
+| `alterColumn({ tableName, table: { name, type, nullable, default } })` | Change a column. SQLite rebuilds the table from the model and does not read the values you pass |
+| `dropNotNull({ tableName, name })` | [Make a column optional in place](#making-a-column-optional-in-place-dropnotnull) |
+| `createIndex({ tableName, columnName, indexName, unique, where })` / `dropIndex({ tableName, indexName })` | [An index](#indexes) on one column |
+| `createCompositeIndex({ tableName, columns, indexName, unique, where })` / `dropCompositeIndex({ tableName, indexName })` | An index on more than one column |
+| `createFullTextIndex()` / `dropFullTextIndex()` / `rebuildFullTextIndex()` | [Full-text search](#full-text-search-indexes) |
+| `createGuard()` / `dropGuard()` | [Row guards](#row-guards-refusing-writes-declaratively-createguard--dropguard) |
+| `addForeignKey({ tableName, column, refTable, refColumn, onDelete, name })` / `dropForeignKey({ tableName, name })` | A foreign key on a table that exists, on MySQL and PostgreSQL. SQLite throws: there the key is made with the table |
+| `seed(tableName, row)` / `bulkSeed(tableName, rows)` | [Seed data](#seed-data) |
+| `syncTable(table.User)` | Compare the table with the model and change what differs |
+| `createDatabase()` | Create the database when it is missing; `init()` does this already |
+| `context.execute(sql, params)` | SQL of your own |
 
 ### Creating a table
 
@@ -153,6 +178,7 @@ class AddPhoneToUser extends masterrecord.schema {
             tableName: 'User',
             name: 'phone_number',
             type: 'string',
+            nullable: true,
         });
     }
 
@@ -164,6 +190,8 @@ class AddPhoneToUser extends masterrecord.schema {
 
 export default AddPhoneToUser;
 ```
+
+Without `nullable: true` the column is NOT NULL, and a table that holds rows refuses that unless there is also a `default`.
 
 ### Modifying columns
 
@@ -190,6 +218,8 @@ class MakeAgeRequired extends masterrecord.schema {
 
 export default MakeAgeRequired;
 ```
+
+On SQLite the table is rebuilt from the entity class, so change the class first.
 
 ### Making a column optional in place: `dropNotNull`
 
@@ -272,7 +302,7 @@ await schema.createGuard({ tableName: 'WorkspaceMessage', name: 'no_inserts', on
 | `{ exists: { tableName, match: { theirColumn: 'newRowColumn' } } }` | a row of `tableName` matches on every pair; `notExists` for none |
 | `{ all: [...] }` / `{ any: [...] }` / `{ not: cond }` | AND / OR / NOT |
 
-`on` is `['insert', 'update']` by default; add `'delete'` to refuse deletes (1.43.0). In a delete the condition reads
+`on` names the writes to refuse: `'insert'`, `'update'`, `'delete'` (1.43.0). Without `on` the guard holds for all three. In a delete the condition reads
 the old row (`OLD`): `createGuard({ tableName: 'Proof', name: 'proof_keep_decided', on: ['delete'], refuseWhen:
 { column: 'status', equals: 'approved' }, message: 'An approved proof stays' })`. The message (at most 128 characters, MySQL's limit) is the message of the
 error the refused statement throws, through `insert()`, `add()` + `saveChanges()`, `executeUpdate()` and tracked updates
@@ -309,6 +339,9 @@ SQLite and PostgreSQL; MySQL indexes use the column's collation and refuse one).
 `ctx.database.listIndexes()` then reports `partial: true` and the engine's normalized `predicate` text
 (`(idempotency_key IS NOT NULL)` on PostgreSQL, the WHERE as written on SQLite). A string `where` is still passed on
 unchanged for older migrations; it is SQL text, so new code uses the condition.
+
+Write a partial index in the migration, after `createTable()`, and not on the context or the entity class: `createTable()` and `ensureCreated()`
+make a declared composite index without its `where`, so a unique one then holds for all rows.
 
 ### Reading the schema (`ctx.database`)
 
@@ -356,7 +389,7 @@ export default AddMemoryDocFts;
 - `tableName` (string, required)
 - `columns` (string[], required) — columns to index
 - `indexName` (string, optional) — overrides the generated name (`idx_<table>_fts`)
-- `config` (string, optional) — Postgres-only `to_tsvector` config (defaults to `'english'`)
+- `config` (string, optional) — Postgres-only `to_tsvector` config (defaults to `'english'`). Use `'simple'` when you search with `prefix: true` (1.52.0)
 
 **Rows that were there before the index (1.43.0).** On SQLite the FTS5 index made on a table that already holds rows
 finds only rows written afterwards. `rebuildFullTextIndex` indexes what the table holds, idempotently:
@@ -417,34 +450,7 @@ class AddIndexes extends masterrecord.schema {
 export default AddIndexes;
 ```
 
-#### Partial / filtered indexes (`where`)
-
-Add a `where` predicate to index/enforce uniqueness over only the matching rows — e.g. **one default per scope**, or unique email among non-deleted rows:
-
-```javascript
-// at most one is_default = 1 per scope_id (DB-enforced)
-await this.createCompositeIndex({
-    tableName: 'Setting',
-    columns: ['scope_id'],
-    indexName: 'one_default_per_scope',
-    unique: true,
-    where: 'is_default = 1',          // raw SQL predicate (not user input)
-});
-
-// unique email only among rows that aren't soft-deleted
-await this.createIndex({
-    tableName: 'User', columnName: 'email', indexName: 'uniq_active_email',
-    unique: true, where: 'deleted_at IS NULL',
-});
-```
-
-| Engine | `where` support |
-| --- | --- |
-| PostgreSQL | native partial index |
-| SQLite | native partial index (3.8+) |
-| MySQL | **not supported** — masterrecord throws at migration time (MySQL has no partial indexes). Enforce the invariant in the write path or via a generated column. |
-
-You can also declare these on the entity/context (`this.compositeIndex(Model, ['scope_id'], { unique: true, where: 'is_default = 1' })`) and `add-migration` will generate the call for you.
+For an index over a part of the rows, such as one default per scope, see [Partial indexes](#partial-indexes-a-declarative-where-1430).
 
 ### Removing a migration (EF `migrations remove`)
 
@@ -455,12 +461,15 @@ masterrecord remove-migration AppContext --force  # applied? revert it (down, tr
 
 Like Entity Framework, a migration that has already been applied to the database is refused unless `--force`, which runs its `down()` in its own transaction (via the same atomic step as `update-database`), removes its tracking row, updates the snapshot's `latestMigration`, and then deletes the file.
 
+The rest of the snapshot keeps the changes of the removed migration, so the next `add-migration` does not see them and says "No changes detected". Put `<contextname>_contextSnapShot.json` back from version control before you generate the migration again.
+
 ## Reliability & observability
 
 Migrations are designed to fail loudly and be observable — there are no silent no-ops:
 
 - **Generated migrations are self-contained.** `add-migration` bakes the full column spec into each `addColumn`/`dropColumn` (`await this.addColumn({ tableName, name, type, … })`), so a migration replays deterministically on every database regardless of how far the committed snapshot has advanced.
 - **Idempotent column ops.** `addColumn` skips if the column already exists (symmetric with `dropColumn`'s skip-if-gone and `createTable`'s `IF NOT EXISTS`), so re-running a migration — or applying one to a database that already has part of the schema — is safe. The existence check uses live introspection, which throws on a real error, so a genuine failure still aborts loudly.
+- **Indexes stay after a rollback.** The generated `down()` does not drop an index that `up()` made. Add `dropIndex` or `dropCompositeIndex` yourself.
 - **Loud failures.** `addColumn`/`dropColumn`/`alterColumn`/`dropNotNull` and the index operations throw on an incomplete operand or a context with no database; introspection (`tableExists`/`getTableInfo`) throws on a real error instead of masquerading as “table absent”; MySQL throws on partial-index `where`. A failed step aborts the migration rather than marking it applied.
 - **Observable DDL.** Every statement run by a migration is logged as `[masterrecord:migration] …`, **including in production**. Set `MR_SILENT_MIGRATIONS=true` to suppress it.
 
@@ -476,8 +485,8 @@ class SeedRoles extends masterrecord.schema {
         await this.init(table);
         await this.createTable(table.Role);
 
-        this.seed('Role', { name: 'Admin', description: 'Administrator role' });
-        this.seed('Role', { name: 'User', description: 'Regular user role' });
+        await this.seed('Role', { name: 'Admin', description: 'Administrator role' });
+        await this.seed('Role', { name: 'User', description: 'Regular user role' });
     }
 
     async down(table) {
@@ -499,7 +508,7 @@ class SeedUsers extends masterrecord.schema {
         await this.init(table);
         await this.createTable(table.User);
 
-        this.bulkSeed('User', [
+        await this.bulkSeed('User', [
             { name: 'Alice', email: 'alice@example.com', age: 25 },
             { name: 'Bob', email: 'bob@example.com', age: 30 },
             { name: 'Charlie', email: 'charlie@example.com', age: 35 },
@@ -515,7 +524,11 @@ class SeedUsers extends masterrecord.schema {
 export default SeedUsers;
 ```
 
-Seeds are idempotent — re-running a migration won't create duplicate rows, because MasterRecord emits the database-native "insert or ignore" form (`INSERT OR IGNORE`, `INSERT IGNORE`, or `ON CONFLICT DO NOTHING`). This requires a unique constraint or primary key on the target table.
+Seeds are idempotent — re-running a migration won't create duplicate rows, because MasterRecord emits the database-native "insert or ignore" form (`INSERT OR IGNORE`, `INSERT IGNORE`, or `ON CONFLICT DO NOTHING`). This requires a unique constraint or primary key on the target table. On SQLite and MySQL the same form also leaves out, without an error, a row that breaks another rule, such as NOT NULL.
+
+Give every row of one `bulkSeed()` the same columns: the first row decides which are written.
+
+Seeds declared on the context (`this.dbset(Role).seed([...])`) are written into the migrations that `add-migration` generates, see [Automatic seed data](../readme.md#automatic-seed-data).
 
 ### Conditional seeding by database
 
@@ -528,10 +541,10 @@ class SeedSettings extends masterrecord.schema {
         await this.createTable(table.Setting);
 
         if (this.context.isPostgres) {
-            this.seed('Setting', { key: 'postgres_feature', value: 'enabled' });
+            await this.seed('Setting', { key: 'postgres_feature', value: 'enabled' });
         }
         if (this.context.isMySQL) {
-            this.seed('Setting', { key: 'mysql_feature', value: 'enabled' });
+            await this.seed('Setting', { key: 'mysql_feature', value: 'enabled' });
         }
     }
 
@@ -556,6 +569,9 @@ masterrecord add-migration <MigrationName> <ContextName>
 # Apply all pending migrations
 masterrecord update-database <ContextName>
 
+# Undo the latest migration: run its down() and remove its record
+masterrecord update-database-down <ContextName>
+
 # Operate on every context in the project at once
 masterrecord enable-migrations-all
 masterrecord add-migration-all <MigrationName>
@@ -564,10 +580,35 @@ masterrecord update-database-all
 # Inspect without changing anything
 masterrecord migrations-status <ContextName>     # applied (with timestamps) vs pending
 masterrecord script <ContextName> [-o file.sql]  # SQL for pending migrations, NOT applied (DBA review)
+masterrecord get-migrations <ContextName>        # the migration files
+
+# Delete the latest migration, see "Removing a migration"
+masterrecord remove-migration <ContextName> [--force]
+
+# Create or drop the database without migrations
+masterrecord ensure-created <ContextName>        # database and all tables, when it has no table yet
+masterrecord ensure-deleted <ContextName> --force  # drops the database and all its data
+masterrecord ensure-database <ContextName>       # only the empty database (MySQL and PostgreSQL)
+
+# Record a migration as applied without running it (a database that already has the tables)
+masterrecord baseline <ContextName> <MigrationName>
+masterrecord baseline <ContextName> --all
 
 # Override the connection for one run (JSON, optionally keyed by context name)
 masterrecord update-database <ContextName> --connection '{"type":"sqlite","connection":"./tmp/"}'
 ```
+
+Short names: `em` enable-migrations, `am` add-migration, `ud` update-database, `udd` update-database-down, `ms` migrations-status, `gm` get-migrations,
+`rm` remove-migration, `ec` ensure-created, `edel` ensure-deleted, `ed` ensure-database, `ema`, `ama` and `uda` for the three `-all` commands.
+`masterrecord --version` prints the version, `masterrecord --help` the list.
+
+What to know before you use some of them:
+
+- `script` compares with the connected database, and its tables decide which statements it writes. Connect to a database in the same state as the one the SQL is for, and read the SQL first. On an empty database a script of more than one migration does not run as it is. `--idempotent` wraps each migration in a check; only PostgreSQL has it.
+- `add-migration-all` does not bring the snapshot up to date. Running it again, or `add-migration` afterwards, writes the same changes once more. Use `add-migration` for each context.
+- `enable-migrations-all` finds only context files that import from `'masterrecord'`, not from `'masterrecord/context'`.
+- `update-database-target <migrationFileName>` (`udt`) runs `down()` of the newer migrations but keeps their records, so `update-database` does not apply them again. Use [`ctx.database.migrate(name)`](#from-code), which does both.
+- `update-database-restart` (`udr`) runs `up()` of every migration again and records nothing. Do not use it to apply migrations.
 
 Each migration is applied **atomically** (its DDL and its tracking-table row commit or roll back together) on SQLite and PostgreSQL; MySQL DDL implicitly commits, so a failed MySQL migration may leave earlier statements of that migration applied — re-run after fixing. A generated migration for a removed+added column with the same definition carries a `// POSSIBLE RENAME` advisory with the `renameColumn(...)` call to use instead of the data-destroying drop+add (like EF, renames are never guessed).
 
@@ -578,6 +619,27 @@ it applies all pending migrations per context, records each, isolates each
 context's database connection, prints a per-context summary of what was applied,
 and **exits non-zero if any context fails** — so a deploy or CI step detects a
 partial failure instead of it passing silently.
+
+### From code
+
+```javascript
+import AppContext from './app/models/AppContext.js';
+
+const db = new AppContext();
+const files = { migrationsPath: 'app/models/db/migrations' };
+
+await db.database.getPendingMigrations();           // file names that did not run yet
+await db.database.migrate(undefined, files);        // apply all: { applied: [...], reverted: [...], targetMigration }
+await db.database.migrate('InitialCreate', files);  // go up or down to this migration
+await db.database.migrate('0', files);              // undo all
+await db.close();
+```
+
+Without `migrationsPath`, masterrecord looks for the snapshot of the context under the working directory.
+
+`getMigrations()`, `getAppliedMigrations()` and `getAppliedMigrationRows()` list migrations, `baseline(name)` records one without running it,
+`generateMigrationScript({ from, to, idempotent })` returns `{ sql, … }`, and `hasPendingModelChanges()` tells whether the model changed since the last
+migration, which is a good check in CI.
 
 ### Two kinds of migration state
 
@@ -593,7 +655,7 @@ There are two distinct pieces of state — don't confuse them:
 
 > **Migrations are DDL-only.** The migration DSL describes schema — create/alter/
 > drop tables and columns. For a **data backfill**, write raw SQL inside the
-> migration's `up()` (e.g. `await this._execute("UPDATE ...")`) and test the run
+> migration's `up()` (e.g. `await this.context.execute("UPDATE ...")`) and test the run
 > against a **copy of your dev database** first — a backfill is not automatically
 > idempotent the way the generated DDL is.
 
@@ -615,19 +677,19 @@ class CreateECommerce extends masterrecord.schema {
         await this.createTable(table.Order);
         await this.createTable(table.OrderItem);
 
-        this.bulkSeed('Category', [
+        await this.bulkSeed('Category', [
             { name: 'Electronics', slug: 'electronics' },
             { name: 'Clothing', slug: 'clothing' },
             { name: 'Books', slug: 'books' },
         ]);
 
-        this.seed('User', {
+        await this.seed('User', {
             name: 'Admin',
             email: 'admin@shop.com',
             role: 'admin',
         });
 
-        this.bulkSeed('Product', [
+        await this.bulkSeed('Product', [
             { name: 'Laptop', price: 999.99, category_id: 1, stock: 50 },
             { name: 'T-Shirt', price: 19.99, category_id: 2, stock: 200 },
         ]);
@@ -655,22 +717,15 @@ class AddUserPreferences extends masterrecord.schema {
     async up(table) {
         await this.init(table);
 
-        // Works across all databases
+        // Native JSONB on PostgreSQL, text on the others
         await this.addColumn({
             tableName: 'User',
             name: 'preferences',
-            type: 'text',
+            type: this.context.isPostgres ? 'jsonb' : 'text',
+            nullable: true,
         });
 
-        // PostgreSQL: upgrade to native JSONB
-        if (this.context.isPostgres) {
-            await this.alterColumn({
-                tableName: 'User',
-                table: { name: 'preferences', type: 'jsonb' },
-            });
-        }
-
-        this.seed('User', {
+        await this.seed('User', {
             name: 'Demo User',
             email: 'demo@example.com',
             preferences: JSON.stringify({ theme: 'light', notifications: true, language: 'en' }),

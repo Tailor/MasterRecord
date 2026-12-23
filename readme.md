@@ -398,6 +398,9 @@ const db = new AppContext();
 await db.saveChanges();  // MySQL now uses async/await
 ```
 
+Without TLS, a user with a password needs `serverPublicKey` or `allowPublicKeyRetrieval` (1.54.1), see
+[MySQL without TLS](./docs/SECURITY.md#mysql-without-tls).
+
 ### SQLite (Async API)
 
 ```javascript
@@ -494,7 +497,9 @@ class User {
 | `bigint`          | BIGINT        | BIGINT        | INTEGER   |
 | `string`          | VARCHAR(255)  | VARCHAR(255)  | TEXT      |
 | `text`            | TEXT          | TEXT          | TEXT      |
-| `float`           | REAL          | FLOAT         | REAL      |
+| `mediumtext`      | TEXT          | MEDIUMTEXT    | TEXT      |
+| `longtext`        | TEXT          | LONGTEXT      | TEXT      |
+| `float`           | DOUBLE PRECISION | DOUBLE     | REAL      |
 | `decimal`         | DECIMAL       | DECIMAL       | REAL      |
 | `boolean`         | BOOLEAN       | TINYINT       | INTEGER   |
 | `date`            | TEXT          | TEXT          | TEXT      |
@@ -502,9 +507,14 @@ class User {
 | `datetime`        | TEXT          | TEXT          | TEXT      |
 | `timestamp`       | TEXT          | TEXT          | TEXT      |
 | `json`            | JSON          | JSON          | TEXT      |
-| `jsonb`           | JSONB         | JSON          | TEXT      |
+| `type('jsonb')`   | JSONB         | JSON          | TEXT      |
 | `uuid`            | UUID          | VARCHAR(36)   | TEXT      |
 | `binary`          | BYTEA         | BLOB          | BLOB      |
+
+`string(n)` is `VARCHAR(n)` on PostgreSQL and MySQL. MySQL's `DECIMAL` without a precision keeps no decimals: store money as whole cents in an `integer`.
+
+A `json()` column takes text and gives back the object: write `JSON.stringify(value)`, or let a [transformer](#field-transformers-advanced) do it.
+`owned()` takes and gives an object.
 
 > **Temporal types are TEXT everywhere.** `date`, `time`, `datetime`, and
 > `timestamp` are stored as `TEXT` on **all three engines** (not native
@@ -512,12 +522,13 @@ class User {
 > SQLite, MySQL, and PostgreSQL. Write epoch-millis or ISO-8601 strings — a
 > native temporal column would reject those values at INSERT. Set them in app
 > code or a `beforeSave` hook rather than via a DB-side `CURRENT_TIMESTAMP`
-> default.
+> default. A `Date` object is not stored by an insert: the column stays NULL.
 
 ### Relationships
 
 Relationships are declared with the `hasMany` / `hasOne` / `belongsTo` builder
-methods. `belongsTo('User')` automatically creates the `user_id` foreign-key column.
+methods. `belongsTo('User')` automatically creates the `user_id` foreign-key column, so do not declare that column a second time. A second
+argument gives it another name: `belongsTo('User', 'owner_id')`. `belongsTo()` and `hasOne()` are required until you add `.nullable()`.
 
 ```javascript
 class User {
@@ -776,14 +787,17 @@ const matching = await db.User
 A relation loads when you read it (`await author.Posts`), one query for each row. For a list, load them together:
 
 ```javascript
-const authors = await db.Author
-    .asSplitQuery()                 // before include(): one more query for each relation, not for each row
+const authors = await db.Author.include(a => a.Posts).toList();     // two queries, however many authors there are
+authors[0].Posts;                                                   // an array: no await
+
+const withTags = await db.Author
     .include(a => a.Posts)
+    .thenInclude(p => p.Tags)       // the next level
+    .include(a => a.Profile)        // another relation of the author
     .toList();
 ```
 
-Do not leave `asSplitQuery()` out: a plain `include()` of a `hasMany`, `hasOne` or `belongsTo` relation throws "Cannot read properties of undefined" on
-SQLite and MySQL (known fault, up to 1.54.0). `thenInclude(t => t.category)` loads the next level.
+`include()` takes the relation and nothing else: a condition in it throws. `take()` and `skip()` count the authors, not their posts.
 
 ### Chosen columns, joins and groups
 
@@ -800,7 +814,7 @@ const cards = await db.Post
 
 // Two tables; leftJoin() keeps rows without a match
 const rows = await db.Post
-    .join(db.Author, p => p.author_id, a => a.id)
+    .join(db.Author, p => p.Author, a => a.id)
     .where(p => p.likes >= $$, 3)
     .orderBy(p => p.title)
     .pick(p => p.title, { author: a => a.name })
@@ -809,7 +823,7 @@ const rows = await db.Post
 // One value, or one row for each group
 const likes = await db.Post.where(p => p.author_id == $$, 1).sum('likes');      // also avg, min, max, countDistinct
 const perAuthor = await db.Post
-    .groupBy(p => p.author_id)
+    .groupBy(p => p.Author)
     .aggregate({ posts: 'count', likes: ['sum', 'likes'] }, { having: { posts: ['>', 1] }, orderBy: [['posts', 'desc']] });
 
 // Rows that match another query
@@ -818,8 +832,8 @@ const byAnn = await db.Post
     .toList();
 ```
 
-`join()`, `groupBy()` and `countDistinct()` need the foreign key as a column of the model (`author_id(db) { db.integer(); }`), next to the
-`belongsTo()`. Every method and option is in the [methods reference](./docs/METHODS_REFERENCE.md).
+`Author` is here the relation `Author(db) { db.belongsTo('Author', 'author_id'); }`. `join()`, `groupBy()`, `countDistinct()` and `pick()` know its key by the
+name of the relation, `where()` and the rows by the name of the column, see [Names of a foreign key](./docs/METHODS_REFERENCE.md#names-of-a-foreign-key). Every method and option is in the [methods reference](./docs/METHODS_REFERENCE.md).
 
 ## Full-Text Search
 
@@ -886,8 +900,17 @@ masterrecord add-migration MigrationName AppContext
 # Apply migrations
 masterrecord update-database AppContext
 
-# List migrations
-masterrecord get-migrations AppContext
+# Undo the latest migration
+masterrecord update-database-down AppContext
+
+# Which migrations were applied, and which wait
+masterrecord migrations-status AppContext
+
+# The SQL of the waiting migrations, without running it
+masterrecord script AppContext -o changes.sql
+
+# Delete the latest migration file
+masterrecord remove-migration AppContext
 
 # Multi-context commands
 masterrecord enable-migrations-all          # Enable for all contexts
@@ -895,10 +918,13 @@ masterrecord add-migration-all Init         # Create migration for all
 masterrecord update-database-all            # Apply all pending migrations
 ```
 
+Every command, its options and its limits: [Migrations guide](./docs/MIGRATIONS_GUIDE.md#migration-commands). An application can do the same with
+[`ctx.database.migrate()`](./docs/MIGRATIONS_GUIDE.md#from-code).
+
 ### Migration File Structure
 
 ```javascript
-// db/migrations/20250111_143052_CreateUser.js
+// db/migrations/1700000000000_CreateUser_migration.js
 import masterrecord from 'masterrecord';
 
 class CreateUser extends masterrecord.schema {
@@ -914,7 +940,7 @@ class CreateUser extends masterrecord.schema {
         await this.createTable(table.User);
 
         // Seed initial data
-        this.seed('User', {
+        await this.seed('User', {
             name: 'Admin',
             email: 'admin@example.com',
             role: 'admin'
@@ -937,50 +963,30 @@ export default CreateUser;
 ```javascript
 class MyMigration extends masterrecord.schema {
     async up(table) {
-        this.init(table);
+        await this.init(table);
 
-        // Create table (requires await)
         await this.createTable(table.User);
 
-        // Add column
-        schema.addColumn({
+        // Without nullable: true the column is NOT NULL
+        await this.addColumn({ tableName: 'User', name: 'phone', type: 'string', nullable: true });
+
+        await this.alterColumn({
             tableName: 'User',
-            name: 'phone',
-            type: 'string'
+            table: { name: 'age', type: 'integer', nullable: false, default: 0 }
         });
 
-        // Alter column
-        schema.alterColumn({
-            tableName: 'User',
-            table: {
-                name: 'age',
-                type: 'integer',
-                nullable: false,
-                default: 0
-            }
-        });
+        await this.renameColumn({ tableName: 'User', name: 'old_name', newName: 'new_name' });
+        await this.dropColumn({ tableName: 'User', name: 'deprecated_field' });
+        await this.dropTable(table.OldTable);
+    }
 
-        // Rename column
-        schema.renameColumn({
-            tableName: 'User',
-            name: 'old_name',
-            newName: 'new_name'
-        });
-
-        // Drop column
-        schema.dropColumn({
-            tableName: 'User',
-            name: 'deprecated_field'
-        });
-
-        // Drop table
-        schema.dropTable(table.OldTable);
-    },
-
-    down: function(table, schema) {
+    async down(table) {
+        await this.init(table);
         // Reverse operations
     }
-};
+}
+
+export default MyMigration;
 ```
 
 ### Seed Data
@@ -994,13 +1000,13 @@ class SeedUsers extends masterrecord.schema {
         await this.createTable(table.User);
 
         // Single record
-        this.seed('User', {
+        await this.seed('User', {
             name: 'Admin',
             email: 'admin@example.com'
         });
 
         // Multiple records (efficient bulk insert)
-        this.bulkSeed('User', [
+        await this.bulkSeed('User', [
             { name: 'Alice', email: 'alice@example.com', age: 25 },
             { name: 'Bob', email: 'bob@example.com', age: 30 },
             { name: 'Charlie', email: 'charlie@example.com', age: 35 }
@@ -1035,7 +1041,7 @@ await db.saveChanges();
 
 user.age = "invalid";
 await db.saveChanges();
-// ❌ Error: Field User.age must be an integer, got string "invalid"
+// ❌ Error: … Type mismatch for User.age: Expected integer, got string "invalid" which cannot be converted to a number
 ```
 
 ### Field Transformers (Advanced)
@@ -1051,7 +1057,7 @@ class Post {
           .get((v) => (v ? JSON.parse(v) : []));
     }
 
-    // Native JSON column (JSON/JSONB on Postgres & MySQL, TEXT on SQLite)
+    // JSON column (JSON on PostgreSQL and MySQL, TEXT on SQLite)
     metadata(db) {
         db.json()
           .set((v) => JSON.stringify(v || {}))
@@ -1094,7 +1100,7 @@ const orderId = await db.transaction(async () => {
 ```
 
 Without a function: `await db.beginTransaction()`, then `await db.commit()` or `await db.rollback()`. Inside a transaction,
-`createSavepoint(name)`, `rollbackToSavepoint(name)` and `releaseSavepoint(name)` undo a part of it.
+`createSavepoint(name)` marks a point. `rollbackToSavepoint(name)` undoes what came after it, `releaseSavepoint(name)` keeps it; both end the savepoint.
 
 ### Transaction options: isolation and SQLite's write lock (1.42.0)
 
@@ -1188,7 +1194,7 @@ await db.database.analyze('Post');                  // refresh the planner's sta
 await db.database.pragma('journal_mode', 'WAL');    // SQLite only: read or set a pragma
 ```
 
-`masterrecord ensure-database AppContext` creates the database on PostgreSQL and MySQL when it is not there.
+`masterrecord ensure-database AppContext` creates the database on PostgreSQL and MySQL when it is not there; `ensure-created` also makes the tables.
 
 ### Reading the schema (1.43.0)
 
@@ -1200,7 +1206,7 @@ for a UNIQUE constraint's index), and lists an inline `.unique()` on SQLite too.
 
 ### Query Result Caching
 
-MasterRecord includes a **production-grade two-level caching system** similar to Entity Framework and Hibernate. The cache dramatically improves performance by storing query results and automatically invalidating them when data changes.
+MasterRecord can keep the result of a query and give it again without asking the database. The [query caching guide](./docs/QUERY_CACHING_GUIDE.md) has its rules and limits.
 
 #### How It Works
 
@@ -1216,13 +1222,13 @@ MasterRecord includes a **production-grade two-level caching system** similar to
 │       Second-Level Cache (Query Result Cache)       │
 │  - Application-wide query result storage            │
 │  - Automatic invalidation on data changes           │
-│  - In-memory (development) or Redis (production)    │
+│  - In memory, or in Redis for several processes     │
 └─────────────────────────────────────────────────────┘
 ```
 
 #### Basic Usage (Opt-In, Request-Scoped)
 
-Caching is **opt-in** and **request-scoped** like Active Record. Use `.cache()` to enable caching, and call `endRequest()` to clear:
+Caching is **opt-in**: a query with `.cache()` is kept for 5 seconds. `endRequest()` empties the cache. `count()`, `sum()` and the other aggregates always ask the database.
 
 ```javascript
 const db = new AppContext();
@@ -1250,9 +1256,10 @@ db.endRequest();  // Cache cleared for next request
 app.use((req, res, next) => {
     req.db = new AppContext();
 
-    // Clear cache when response finishes (like Active Record)
-    res.on('finish', () => {
-        req.db.endRequest();  // Clears query cache
+    // When the response is done: empty the cache and give the connection back
+    res.on('close', async () => {
+        req.db.endRequest();
+        await req.db.close();
     });
 
     next();
@@ -1272,21 +1279,16 @@ app.get('/categories', async (req, res) => {
 Configure caching via environment variables:
 
 ```bash
-# Development (.env)
-QUERY_CACHE_TTL=5000               # TTL in milliseconds (5000ms = 5 seconds - request-scoped)
+QUERY_CACHE_TTL=5000               # TTL in milliseconds (default: 5000)
 QUERY_CACHE_SIZE=1000              # Max cache entries (default: 1000)
 QUERY_CACHE_ENABLED=true           # Enable/disable globally (default: true)
-
-# Production (.env)
-QUERY_CACHE_TTL=5                  # Redis uses seconds (5 seconds default)
-REDIS_URL=redis://localhost:6379  # Use Redis for distributed caching
 ```
 
 **Note:**
 - Cache is **opt-in per query** using `.cache()`
-- Default TTL is **5 seconds** (request-scoped like Active Record)
+- Default TTL is **5 seconds**
 - Call `db.endRequest()` to clear cache manually (recommended in middleware)
-- Environment variables control the cache system globally
+- These variables set the cache in memory. A Redis cache takes its settings in its constructor
 
 #### Enable Caching for Specific Queries
 
@@ -1306,7 +1308,6 @@ const countries = await db.Countries.cache().toList();  // Cached
 // When to use .cache():
 // ✅ Reference data (categories, settings, countries)
 // ✅ Rarely changing data (roles, permissions)
-// ✅ Expensive aggregations with stable results
 // ❌ User-specific data
 // ❌ Real-time data
 // ❌ Financial/critical data
@@ -1340,20 +1341,22 @@ db.setQueryCacheEnabled(true);
 
 #### Redis-Based Distributed Caching (Production)
 
-For multi-process or clustered deployments, use Redis:
+Several processes can share a cache in Redis. The client needs the methods of `ioredis` (`setex`, `keys`, `del`, `publish`, `duplicate`):
 
 ```javascript
-import { createClient } from 'redis';
+import Redis from 'ioredis';
 import RedisQueryCache from 'masterrecord/Cache/RedisQueryCache';
+
+const redis = new Redis(process.env.REDIS_URL);   // one client for the process
 
 class AppContext extends context {
     constructor() {
         super();
+        this.env('config/environments');
 
         // Use Redis cache in production
-        if (process.env.NODE_ENV === 'production' && process.env.REDIS_URL) {
-            const redisClient = redis.createClient(process.env.REDIS_URL);
-            this._queryCache = new RedisQueryCache(redisClient, {
+        if (process.env.NODE_ENV === 'production') {
+            this._queryCache = new RedisQueryCache(redis, {
                 ttl: 300,  // 5 minutes (seconds for Redis)
                 prefix: 'myapp:'
             });
@@ -1365,11 +1368,9 @@ class AppContext extends context {
 }
 ```
 
-**Benefits of Redis cache:**
-- Shared across processes (horizontally scalable)
-- Pub/sub invalidation (cache stays consistent)
-- Two-level cache (L1 in-memory + L2 Redis)
-- Automatic failover to database on Redis errors
+- Every process also keeps a copy in memory for up to 30 seconds. After a change made by another process it can still answer with the old rows for that long.
+- A row that comes from Redis is a plain object: no `save()`, no relations, and without the key of a `belongsTo()`.
+- When Redis does not answer, the query goes to the database.
 
 #### Cache Invalidation Strategy
 
@@ -1400,19 +1401,6 @@ const settings = await db.Settings.cache().toList();  // Still cached (different
 - `DELETE` invalidates all queries for that table
 - Queries for other tables are not affected
 
-#### Performance Impact
-
-Expected performance improvements:
-
-| Scenario | Without Cache | With Cache | Improvement |
-|----------|---------------|------------|-------------|
-| Single query (100 calls) | 100 DB queries | 1 DB + 99 cache | **99% faster** |
-| List query (50 calls) | 50 DB queries | 1 DB + 49 cache | **98% faster** |
-| Reference data (1000 calls) | 1000 DB queries | 1 DB + 999 cache | **99.9% faster** |
-| Mixed operations | Baseline | 70-90% hit rate | **3-10x faster** |
-
-**Memory usage:** ~1KB per cached query (1000 entries ≈ 1MB)
-
 #### Best Practices
 
 **DO use .cache():**
@@ -1421,12 +1409,6 @@ Expected performance improvements:
 const categories = await db.Categories.cache().toList();
 const settings = await db.Settings.cache().toList();
 const countries = await db.Countries.cache().toList();
-
-// Expensive aggregations (stable results)
-const totalRevenue = await db.Orders
-    .where(o => o.year == $$, 2024)
-    .cache()
-    .count();
 ```
 
 **DON'T use .cache():**
@@ -1457,55 +1439,17 @@ const permissions = await db.UserPermissions
 setInterval(() => {
     const stats = db.getCacheStats();
     console.log(`Cache: ${stats.hitRate} hit rate, ${stats.size}/${stats.maxSize} entries`);
+
+    // Watch for low hit rates (< 50% might indicate poor cache strategy)
+    if (parseFloat(stats.hitRate) < 50) {
+        console.warn('Cache hit rate is low, consider tuning cache TTL or size');
+    }
 }, 60000);
-
-// Watch for low hit rates (< 50% might indicate poor cache strategy)
-if (parseFloat(stats.hitRate) < 50) {
-    console.warn('Cache hit rate is low, consider tuning cache TTL or size');
-}
 ```
-
-#### Request-Scoped Caching (Like Active Record)
-
-MasterRecord's caching is designed to work like Active Record - **cache within a request, clear after**:
-
-```javascript
-// Express middleware pattern (recommended)
-app.use((req, res, next) => {
-    req.db = new AppContext();
-
-    // Automatically clear cache when request ends
-    res.on('finish', () => {
-        req.db.endRequest();  // Like Active Record's cache clearing
-    });
-
-    next();
-});
-
-// In routes - cache is fresh per request
-app.get('/api/categories', async (req, res) => {
-    // First call in this request - DB query
-    const categories = await req.db.Categories.cache().toList();
-
-    // Second call in same request - cache hit
-    const categoriesAgain = await req.db.Categories.cache().toList();
-
-    res.json(categories);
-    // After response, cache is automatically cleared
-});
-
-// Next request starts with empty cache (fresh)
-```
-
-**Why request-scoped?**
-- ✅ Like Active Record - familiar pattern
-- ✅ No stale data across requests
-- ✅ Cache only lives during request processing
-- ✅ Automatic cleanup
 
 #### Important: Shared Cache Behavior
 
-**The cache is shared across all context instances of the same class.** This ensures consistency within a request:
+**There is one cache for the process, shared by every context.** So `endRequest()` empties it for the other requests too:
 
 ```javascript
 const db1 = new AppContext();
@@ -1527,11 +1471,7 @@ const categories3 = await db1.Categories.cache().toList();  // Cache miss, fresh
 console.log(categories3[0].name);  // "Updated"
 ```
 
-**Why shared cache?**
-- ✅ Prevents stale data across multiple context instances
-- ✅ Ensures all parts of your application see consistent data
-- ✅ Reduces memory usage (one cache instead of many)
-- ✅ Correct behavior for single-database applications (most use cases)
+Do not use `.cache()` in a process with contexts for two databases that have tables of the same name: the cache does not tell them apart.
 
 ### Multi-Context Applications
 
@@ -1564,7 +1504,8 @@ const analyticsDb = new AnalyticsContext();
 
 const user = await userDb.User.findById(123);
 const event = analyticsDb.Event.new();
-event.log('user_login', user.id);
+event.name = 'user_login';
+event.user_id = user.id;
 await analyticsDb.saveChanges();
 ```
 
@@ -1602,6 +1543,7 @@ Placeholders are engine-native (`?` for SQLite/MySQL, `$1,$2,…` for Postgres) 
 // Entity registration
 context.dbset(EntityClass)
 context.dbset(EntityClass, 'custom_table_name')
+context.compositeIndex(EntityClass, columns, options)   // before the dbset() of the class
 
 // Save changes (all databases now async)
 await context.saveChanges()  // PostgreSQL, MySQL, SQLite (all async)
@@ -1636,6 +1578,10 @@ context.getCacheStats()              // Get cache statistics
 context.clearQueryCache()            // Clear all cached queries
 context.endRequest()                 // End request and clear cache (like Active Record)
 context.setQueryCacheEnabled(bool)   // Enable/disable caching
+
+// When the work is done
+await context.close()                // forget the rows and give the connection back
+await AppContext.closeAll()          // at shutdown: close every connection of the process
 ```
 
 ### Query Methods
@@ -1649,8 +1595,7 @@ context.setQueryCacheEnabled(bool)   // Enable/disable caching
 .thenBy(field)                   // Next sort column; also thenByDescending(field)
 .skip(number)                    // Skip N records
 .take(number)                    // Limit to N records
-.asSplitQuery()                  // Always before include(): loads each relation in a query of its own
-.include(relationship)           // Eager load
+.include(relationship)           // Load a relation with the rows; thenInclude() for the next level
 .asNoTracking()                  // Read only: the context keeps nothing
 .search({ in, query })           // Full-text search
 .join(context.Other, key, key)   // Also leftJoin(); then pick()
@@ -1682,7 +1627,7 @@ entity.toJSON()                  // JSON.stringify compatibility (synchronous)
 ```
 
 These are the common ones. The [methods reference](./docs/METHODS_REFERENCE.md) has all of them, with the version each came in and its
-Entity Framework counterpart.
+Entity Framework counterpart, and also the [environment settings](./docs/METHODS_REFERENCE.md#environment-settings).
 
 ---
 
@@ -1693,7 +1638,7 @@ Entity Framework counterpart.
 Convert a MasterRecord entity to a plain JavaScript object, removing all internal properties and handling circular references automatically.
 
 **Parameters:**
-- `options.includeRelationships` (boolean, default: `true`) - Include related entities
+- `options.includeRelationships` (boolean, default: `true`) - Include the related rows that are loaded, by `include()` or by `await user.Posts`
 - `options.depth` (number, default: `1`) - Maximum depth for relationship traversal
 
 **Examples:**
@@ -1705,9 +1650,9 @@ const plain = user.toObject();
 console.log(plain);
 // { id: 1, name: 'Alice', email: 'alice@example.com', age: 28 }
 
-// Include relationships
-const userWithPosts = user.toObject({ includeRelationships: true });
-console.log(userWithPosts);
+// With its related rows: load them first
+const withPosts = await db.User.where(u => u.id == $$, 1).include(u => u.Posts).single();
+console.log(withPosts.toObject());
 // {
 //   id: 1,
 //   name: 'Alice',
@@ -1717,45 +1662,23 @@ console.log(userWithPosts);
 //   ]
 // }
 
-// Control relationship depth
-const deep = user.toObject({ includeRelationships: true, depth: 3 });
-
 // Exclude relationships
-const shallow = user.toObject({ includeRelationships: false });
+const shallow = withPosts.toObject({ includeRelationships: false });
 ```
+
+The key of a `belongsTo()` is not in the object. Add it when you need it: `{ ...post.toObject(), user_id: post.user_id }`.
+
+Load the relations before you call it, or leave them out: for a relation that is not loaded `.toObject()` sends a query and does not wait for the answer. A
+`manyToMany()` relation that is not loaded is in the object as a Promise (`{}` in JSON), also with `.toJSON()`.
 
 **Circular Reference Protection:**
 
-`.toObject()` automatically prevents infinite loops from circular references:
-
-```javascript
-// Scenario: User → Posts → User creates a cycle
-const user = await db.User.findById(1);
-await user.Posts;  // Load posts relationship
-
-const plain = user.toObject({ includeRelationships: true, depth: 2 });
-// Circular references marked as:
-// { __circular: true, __entityName: 'User', id: 1 }
-```
-
-**Why It's Needed:**
-
-MasterRecord entities have internal properties that cause `JSON.stringify()` to fail:
-
-```javascript
-const user = await db.User.findById(1);
-
-// ❌ FAILS: TypeError: Converting circular structure to JSON
-JSON.stringify(user);
-
-// ✅ WORKS: Use toObject() or toJSON()
-const plain = user.toObject();
-JSON.stringify(plain);  // Success!
-```
+When two loaded rows refer to each other, `.toObject()` stops at the row it has already seen and writes `{ __circular: true, __entityName: 'User' }` there.
 
 ### .toJSON()
 
-Used automatically by `JSON.stringify()` and Express `res.json()`. Returns the same as `.toObject({ includeRelationships: false })`.
+Used automatically by `JSON.stringify()` and Express `res.json()`. Returns the same as `.toObject({ includeRelationships: false })`, so send
+`user.toObject()` when the answer should have the related rows.
 
 **Examples:**
 
@@ -1808,8 +1731,14 @@ If your entity has cascade delete rules, they will be applied automatically:
 class User {
     id(db) { db.integer().primary().auto(); }
 
-    // hasMany cascades by default — call .stopCascadeOnDelete() to opt out
     Posts(db) { db.hasMany('Post'); }
+}
+
+class Post {
+    id(db) { db.integer().primary().auto(); }
+
+    // The posts go with the user. To keep them: .nullable().stopCascadeOnDelete(), which empties user_id
+    User(db) { db.belongsTo('User'); }
 }
 
 const user = await db.User.findById(1);
@@ -1986,9 +1915,9 @@ class User {
             this.password = bcrypt.hashSync(this.password, 10);
         }
         if (this.__state === 'insert') {
-            this.created_at = new Date();
+            this.created_at = new Date().toISOString();
         }
-        this.updated_at = new Date();
+        this.updated_at = new Date().toISOString();
     }
 
     // Log after successful save
@@ -2083,8 +2012,7 @@ class User {
     email(db) {
         db.string()
           .notNullable()
-          .unique()
-          .index();  // Creates performance index
+          .unique();  // No two rows with the same value
     }
 
     username(db) {
@@ -2115,20 +2043,22 @@ class User {
 - `.index()` - Creates performance index (auto-generated name: `idx_tablename_columnname`)
 - `.index('custom_name')` - Creates index with custom name
 - `.primary()` - Primary key (automatically indexed)
-- `.default(value)` - Default value
+- `.default(value)` - Default value; `.defaultSql(sql)`, `.computed(sql)` and `.check(sql)` for what the database works out itself
+
+The others are in the [methods reference](./docs/METHODS_REFERENCE.md#columns-and-relations-model-builder).
 
 ### Index vs Unique Constraint
 
 **Understanding the difference:**
 
-- `.unique()` creates a UNIQUE constraint (prevents duplicate values, enforces data integrity)
+- `.unique()` creates a UNIQUE constraint (prevents duplicate values). The database keeps an index for it, so reads by this column are fast too
 - `.index()` creates a performance index (improves query speed, allows duplicates)
-- You can use both together: `.unique().index()` creates a unique index for both integrity and performance
+- Both together make a second index without a use
 
 **Examples:**
 
 ```javascript
-// Email must be unique (no performance index)
+// Email must be unique
 email(db) {
     db.string().notNullable().unique();
 }
@@ -2137,50 +2067,27 @@ email(db) {
 username(db) {
     db.string().notNullable().index();
 }
-
-// Email with both unique constraint AND performance index
-email(db) {
-    db.string().notNullable().unique().index();
-}
 ```
 
 ### Automatic Index Migration
 
-When you add `.index()` to a field, MasterRecord automatically generates migration code:
+A new table gets its indexes from `createTable()`. When you add `.index()` to a field of a table that exists, `add-migration` writes the call:
 
 ```javascript
-// In your entity
-class User {
-    email(db) {
-        db.string().notNullable().index();
-    }
-}
-
-// Generated migration (automatic)
-class Migration_20250101 extends masterrecord.schema {
+class AddEmailIndex extends masterrecord.schema {
     async up(table) {
-        this.init(table);
-        this.createIndex({
-            tableName: 'User',
-            columnName: 'email',
-            indexName: 'idx_user_email'
-        });
+        await this.init(table);
+        await this.createIndex({ tableName: 'User', columnName: 'email', indexName: 'idx_user_email' });
     }
 
     async down(table) {
-        this.init(table);
-        this.dropIndex({
-            tableName: 'User',
-            columnName: 'email',
-            indexName: 'idx_user_email'
-        });
+        await this.init(table);
+        await this.dropIndex({ tableName: 'User', columnName: 'email', indexName: 'idx_user_email' });   // write this line yourself
     }
 }
 ```
 
-**Rollback support:**
-
-Migrations automatically include rollback logic. Running `masterrecord migrate down` will drop all indexes created by that migration.
+The generated `down()` does not drop the index. Add the line when you want `masterrecord update-database-down` to remove it.
 
 ---
 
@@ -2217,6 +2124,10 @@ class CreditLedger {
         db.integer().notNullable();
     }
 
+    status(db) {
+        db.string();
+    }
+
     // Define composite indexes in entity
     static compositeIndexes = [
         // Simple array - auto-generates name
@@ -2231,32 +2142,32 @@ class CreditLedger {
 
         // Unique composite index
         {
-            columns: ['email', 'tenant_id'],
+            columns: ['organization_id', 'resource_type', 'resource_id'],
             unique: true
         }
     ];
 }
 ```
 
-**Option C: Context-Level (For environment-specific or centralized schema)**
+**Option B: Context-Level (For environment-specific or centralized schema)**
 
 ```javascript
 class AppContext extends context {
-    onConfig() {
-        this.dbset(CreditLedger);
+    constructor() {
+        super();
+        this.env('config/environments');
 
-        // Define composite indexes in context
+        // Before the dbset() of the class: after it, they have no effect
         this.compositeIndex(CreditLedger, ['organization_id', 'created_at']);
         this.compositeIndex(CreditLedger, ['resource_type', 'resource_id']);
         this.compositeIndex(CreditLedger, ['status', 'created_at'], {
             name: 'idx_status_timeline'
         });
-        this.compositeIndex(CreditLedger, ['email', 'tenant_id'], {
-            unique: true
-        });
 
         // Can also use table name as string
-        this.compositeIndex('CreditLedger', ['user_id', 'created_at']);
+        this.compositeIndex('CreditLedger', ['organization_id', 'resource_type', 'resource_id'], { unique: true });
+
+        this.dbset(CreditLedger);
     }
 }
 ```
@@ -2277,8 +2188,9 @@ class User {
 }
 
 class AppContext extends context {
-    onConfig() {
-        this.dbset(User);
+    constructor() {
+        super();
+        this.env('config/environments');
 
         // Add tenant-specific index for multi-tenant deployments
         if (process.env.MULTI_TENANT === 'true') {
@@ -2289,6 +2201,8 @@ class AppContext extends context {
         if (process.env.NODE_ENV === 'production') {
             this.compositeIndex(User, ['tenant_id', 'last_name']);
         }
+
+        this.dbset(User);
     }
 }
 ```
@@ -2343,40 +2257,18 @@ await db.Orders
 
 ### Automatic Migration Generation
 
+A new table gets its composite indexes from `createTable()`. For a table that exists, `add-migration` writes the call into `up()`:
+
 ```javascript
-// Your entity definition triggers migration
-class CreditLedger {
-    organization_id(db) { db.integer(); }
-    created_at(db) { db.timestamp(); }
-
-    static compositeIndexes = [
-        ['organization_id', 'created_at']
-    ];
-}
-
-// Generated migration (automatic)
-class Migration_20250101 extends masterrecord.schema {
-    async up(table) {
-        this.init(table);
-        this.createCompositeIndex({
-            tableName: 'CreditLedger',
-            columns: ['organization_id', 'created_at'],
-            indexName: 'idx_creditleger_organization_id_created_at',
-            unique: false
-        });
-    }
-
-    async down(table) {
-        this.init(table);
-        this.dropCompositeIndex({
-            tableName: 'CreditLedger',
-            columns: ['organization_id', 'created_at'],
-            indexName: 'idx_creditleger_organization_id_created_at',
-            unique: false
-        });
-    }
-}
+await this.createCompositeIndex({
+    tableName: 'CreditLedger',
+    columns: ['organization_id', 'created_at'],
+    indexName: 'idx_creditledger_organization_id_created_at',
+    unique: false
+});
 ```
+
+As with a single index, add `await this.dropCompositeIndex({ tableName, indexName })` to `down()` yourself.
 
 ### Single vs Composite Indexes
 
@@ -2412,30 +2304,21 @@ Add a `where` predicate to index on (and enforce uniqueness over) only the rows 
 The canonical use is **one-default-per-scope** — at most one `is_default = 1` row per `scope_id`, enforced by the database:
 
 ```javascript
-// Declaratively, on the context:
-class AppContext extends context {
-    onConfig() {
-        this.dbset(Setting);
-        this.compositeIndex(Setting, ['scope_id'], {
-            unique: true,
-            where: 'is_default = 1',   // raw SQL predicate
-            name: 'one_default_per_scope',
-        });
-    }
-}
-
-// Or in a hand-written migration:
+// In a migration, after the table exists
 await this.createCompositeIndex({
     tableName: 'Setting',
     columns: ['scope_id'],
     indexName: 'one_default_per_scope',
     unique: true,
-    where: 'is_default = 1',
+    where: { column: 'is_default', equals: 1 },
 });
 // single-column form: this.createIndex({ tableName, columnName, indexName, unique: true, where })
 ```
 
-Other common uses: unique email among non-deleted rows (`where: 'deleted_at IS NULL'`), indexing only active records (`where: 'status = \'active\''`).
+Write it in a migration and not as `compositeIndexes` or `compositeIndex()`: a new table gets those without the `where`, so the rule would hold for every
+row. Other common uses: unique email among non-deleted rows (`where: { column: 'deleted_at', isNull: true }`), indexing only active records
+(`where: { column: 'status', equals: 'active' }`). The [migrations guide](./docs/MIGRATIONS_GUIDE.md#partial-indexes-a-declarative-where-1430) has every
+form of the condition (1.43.0).
 
 | Engine | Behavior |
 | --- | --- |
@@ -2443,19 +2326,22 @@ Other common uses: unique email among non-deleted rows (`where: 'deleted_at IS N
 | SQLite | native partial index (3.8+) |
 | MySQL | **not supported** — MySQL has no partial indexes. masterrecord **throws** at migration time (rather than silently creating a non-filtered index that would enforce the wrong constraint). Enforce the invariant in the write path (a transactional clear-then-set) or use a generated column. |
 
-> `where` is a **raw SQL predicate** authored by you (like table/column names), not a place for user input.
+> A `where` as a string of SQL still works for older migrations. It is sent as it is, so it is not a place for user input.
 
 ---
 
 ## Seed Data
 
-Define seed data in your context file that automatically generates migration code using the ORM.
+Define seed data in your context file, and `add-migration` writes it into the migration.
 
 ### Context-Level Seed API (Recommended)
 
 ```javascript
 class AppContext extends context {
-    onConfig() {
+    constructor() {
+        super();
+        this.env('config/environments');
+
         // Single seed record
         this.dbset(User).seed({
             user_name: 'admin',
@@ -2483,7 +2369,7 @@ class AppContext extends context {
 }
 ```
 
-### Automatic Migration Generation
+### Automatic seed data
 
 When you define seed data on the context, `add-migration` compiles it into idempotent `this.seed(...)` calls in the generated migration:
 
@@ -2517,10 +2403,15 @@ class Migration_20250205_123456 extends masterrecord.schema {
 }
 ```
 
+Every later `add-migration` writes all seeds of the context again. For a row with a primary key or a unique value that changes nothing; a row without
+one is inserted once more. Remove a seed from the context when it has been applied, or give it such a value.
+
+A seed is written directly after the table of its entity, so register a parent with `dbset()` before its children.
+
 ### Benefits of context-level seed
 
 1. **Declarative**: seed data lives with your context definition and is versioned alongside the schema.
-2. **Idempotent**: the generated `this.seed()` calls use the engine's insert-or-ignore form, so re-running migrations never duplicates rows or errors on an existing key.
+2. **Idempotent**: the generated `this.seed()` calls use the engine's insert-or-ignore form, so a row whose key exists is left alone.
 3. **Environment-aware**: scope seeds with `.when(env)`, and use upsert / `seedFactory` for generated data.
 
 > **Note:** generated seeds are raw parameterized INSERTs (via `this.seed()`), so they do **not** run entity lifecycle hooks (`beforeSave`/`afterSave`) or validators. If you need those to run on seeded rows, insert them through `context.Entity.new()` + `save()` in application code instead.
@@ -2532,16 +2423,16 @@ For more control, use raw SQL seed methods directly in migrations:
 ```javascript
 class Migration_20250205_123456 extends masterrecord.schema {
     async up(table) {
-        this.init(table);
+        await this.init(table);
 
         // Single record with raw SQL
-        this.seed('User', {
+        await this.seed('User', {
             user_name: 'admin',
             email: 'admin@bookbag.ai'
         });
 
-        // Bulk insert with raw SQL (more performant for large datasets)
-        this.bulkSeed('Category', [
+        // Bulk insert with raw SQL (more performant for large datasets). Every row needs the same columns
+        await this.bulkSeed('Category', [
             { name: 'Technology', slug: 'tech' },
             { name: 'Business', slug: 'biz' },
             { name: 'Science', slug: 'science' }
@@ -2562,7 +2453,7 @@ class Migration_20250205_123456 extends masterrecord.schema {
 - MySQL: `INSERT IGNORE INTO`
 - PostgreSQL: `INSERT ... ON CONFLICT DO NOTHING`
 
-Re-running a migration never creates duplicates or throws on an existing primary key, so you do **not** need to remove seed data after the first run.
+Re-running a migration does not throw on an existing key and does not create it twice.
 
 ```javascript
 // Context-level (declarative) — generated into a this.seed() migration
@@ -2583,7 +2474,7 @@ Idempotency relies on a primary key or unique constraint on the target table —
 
 1. **Use context-level seed** for declarative bootstrap data (admin users, default categories, lookup tables) you want versioned with the schema.
 2. **Use manual `this.seed()` / `this.bulkSeed()`** when you want the seed written explicitly in a specific migration; `bulkSeed` is one INSERT, so prefer it for large datasets.
-3. **Both are idempotent** — safe to leave in place and re-run; no need to delete after the first deploy.
+3. **Both are idempotent** for rows with a primary key or a unique value.
 4. **Keep seed data minimal** - only essential bootstrap data.
 5. **Use fixtures/factories** for test data, not seed methods.
 6. **Don't delete seed data** in down migrations (can cause referential integrity issues).
@@ -2593,10 +2484,9 @@ Idempotency relies on a primary key or unique constraint on the target table —
 
 ```javascript
 class AppContext extends context {
-    onConfig() {
-        this.dbset(User);
-        this.dbset(Tenant);
-        this.dbset(Permission);
+    constructor() {
+        super();
+        this.env('config/environments');
 
         // Seed default tenant
         this.dbset(Tenant).seed({
@@ -2626,52 +2516,21 @@ class AppContext extends context {
 
 ## Advanced Seed Data Features
 
-MasterRecord provides 5 enterprise-grade seed data enhancements for production-ready data management:
+More options for the seeds of a context:
 
-### 1. Down Migrations - Automatic Rollback
+### 1. Down Migrations - Removing Seeds
 
-Enable automatic cleanup of seed data in down migrations:
+A generated `down()` leaves the seeded rows alone. When it should remove them and the table stays, write it yourself:
 
 ```javascript
-class AppContext extends context {
-    onConfig() {
-        // Enable down migration generation
-        this.seedConfig({
-            generateDownMigrations: true,  // Default: false
-            downStrategy: 'delete',        // 'delete' | 'skip'
-            onRollbackError: 'warn'        // 'warn' | 'throw' | 'ignore'
-        });
-
-        this.dbset(User).seed({ id: 1, name: 'admin', email: 'admin@example.com' });
-    }
-}
-```
-
-**Generated Migration:**
-```javascript
-async up(table) {
-    await this.init(table);
-    await this.seed('User', { id: 1, name: 'admin', email: 'admin@example.com' });
-}
-
 async down(table) {
     await this.init(table);
-    // Auto-generated rollback (reverse order for FK safety)
-    try {
-        const record = await this.context.User.findById(1);
-        if (record) await record.delete();
-    } catch (e) {
-        console.warn('Seed rollback: User id=1 not found');
-    }
+    await this.context.User.where(u => u.email == $$, 'admin@example.com').executeDelete();
 }
 ```
 
-**Use Cases:**
-- Development environments where you frequently rollback migrations
-- Testing scenarios requiring clean database state
-- Staged deployments where rollback may be necessary
-
-**Note:** Production environments typically don't rollback seed data due to referential integrity concerns.
+`this.seedConfig({ generateDownMigrations: true })` generates such code, but it does not work in 1.54.1: each deletion ends in the warning "Seed rollback: … not found or error", and the
+rows stay.
 
 ---
 
@@ -2681,7 +2540,10 @@ Seed different data based on environment:
 
 ```javascript
 class AppContext extends context {
-    onConfig() {
+    constructor() {
+        super();
+        this.env('config/environments');
+
         // Development/test only seed data
         this.dbset(User)
             .seed({ name: 'Test User', email: 'test@example.com' })
@@ -2712,48 +2574,21 @@ class AppContext extends context {
 
 ---
 
-### 3. Automatic Dependency Ordering
+### 3. Order of the Seeds
 
-Seeds are automatically ordered based on foreign key relationships:
+Within one table, seeds run in the order you wrote them. Tables run in the order of their first `dbset()`, not by their foreign keys, so register parents first:
 
 ```javascript
 class AppContext extends context {
-    onConfig() {
-        // Order doesn't matter - automatically sorted!
-        this.dbset(Post).seed({
-            title: 'Welcome',
-            user_id: 1  // Foreign key to User
-        });
+    constructor() {
+        super();
+        this.env('config/environments');
 
-        this.dbset(User).seed({
-            id: 1,
-            name: 'admin'
-        });
-
-        // Generated migration will seed User BEFORE Post
+        this.dbset(User).seed({ id: 1, name: 'admin' });
+        this.dbset(Post).seed({ title: 'Welcome', user_id: 1 });    // after User
     }
 }
 ```
-
-**How It Works:**
-- Analyzes `belongsTo` relationships in entity definitions
-- Builds dependency graph using topological sort (Kahn's algorithm)
-- Parents are always seeded before children
-- Detects circular dependencies and warns
-
-**Circular Dependency Handling:**
-```javascript
-this.seedConfig({
-    detectCircularDependencies: true,
-    circularStrategy: 'warn'  // 'warn' | 'throw' | 'ignore'
-});
-```
-
-**Benefits:**
-- Prevents foreign key constraint violations
-- No manual ordering required
-- Works with complex multi-level dependencies
-- Junction tables (many-to-many) handled automatically
 
 ---
 
@@ -2763,9 +2598,12 @@ Generate multiple seed records with variations:
 
 ```javascript
 class AppContext extends context {
-    onConfig() {
-        // Inline factory with generator function
-        this.dbset(User).seedFactory(10, i => ({
+    constructor() {
+        super();
+        this.env('config/environments');
+
+        // Inline factory with generator function. seedFactory(), when() and upsert() come after a seed()
+        this.dbset(User).seed([]).seedFactory(10, i => ({
             name: `User ${i}`,
             email: `user${i}@example.com`,
             role: 'member',
@@ -2801,18 +2639,7 @@ class UserFactory {
 }
 ```
 
-**Generated Migration (Optimized):**
-```javascript
-// Bulk insert with loop (10+ records)
-const factoryRecords = [
-    {"name":"User 0","email":"user0@example.com","role":"member"},
-    {"name":"User 1","email":"user1@example.com","role":"member"},
-    // ... 8 more
-];
-for (const record of factoryRecords) {
-    await this.seed('User', record);
-}
-```
+The generated migration has one `await this.seed('User', { … })` for each row.
 
 **Use Cases:**
 - Generate test users for development
@@ -2824,7 +2651,7 @@ for (const record of factoryRecords) {
 ```javascript
 import { faker } from '@faker-js/faker';
 
-this.dbset(User).seedFactory(100, i => ({
+this.dbset(User).seed([]).seedFactory(100, i => ({
     name: faker.person.fullName(),
     email: faker.internet.email(),
     bio: faker.lorem.paragraph()
@@ -2839,7 +2666,13 @@ Create idempotent seed data that can run multiple times:
 
 ```javascript
 class AppContext extends context {
-    onConfig() {
+    constructor() {
+        super();
+        this.env('config/environments');
+
+        // Context-level default (all seeds after it become upserts)
+        // this.seedConfig({ defaultStrategy: 'upsert' });
+
         // Upsert by primary key
         this.dbset(User)
             .seed({ id: 1, name: 'admin', email: 'admin@example.com' })
@@ -2857,11 +2690,6 @@ class AppContext extends context {
                 conflictKey: 'key',
                 updateFields: ['value', 'updated_at']  // Don't update other fields
             });
-
-        // Context-level default (all seeds become upserts)
-        this.seedConfig({
-            defaultStrategy: 'upsert'
-        });
     }
 }
 ```
@@ -2898,88 +2726,13 @@ async up(table) {
 
 ---
 
-### Advanced Example - All Features Together
-
-```javascript
-class AppContext extends context {
-    constructor() {
-        super();
-        this.env('./config');
-
-        // Global seed configuration
-        this.seedConfig({
-            generateDownMigrations: true,     // Enable rollback
-            defaultStrategy: 'upsert',        // Idempotent by default
-            detectCircularDependencies: true, // Warn on cycles
-            circularStrategy: 'warn'
-        });
-
-        // Define entities
-        this.dbset(User);
-        this.dbset(Organization);
-        this.dbset(Post);
-        this.dbset(Category);
-
-        // Seed with all features combined
-        this.dbset(Organization)
-            .seed([
-                { id: 1, name: 'Default Org', slug: 'default' },
-                { id: 2, name: 'Partner Org', slug: 'partner' }
-            ])
-            .upsert({ conflictKey: 'slug' });
-
-        this.dbset(User)
-            .seedFactory(5, i => ({
-                id: i + 1,
-                name: `Admin ${i}`,
-                email: `admin${i}@example.com`,
-                org_id: 1,  // Foreign key (dependency)
-                role: 'admin'
-            }))
-            .when('development', 'test')  // Only in dev/test
-            .upsert({ conflictKey: 'email' });
-
-        this.dbset(Category)
-            .seed([
-                { name: 'Technology' },
-                { name: 'Business' },
-                { name: 'Science' }
-            ])
-            .upsert();
-
-        this.dbset(Post)
-            .seedFactory(10, i => ({
-                title: `Sample Post ${i}`,
-                content: 'Lorem ipsum...',
-                user_id: 1,      // Depends on User
-                category_id: 1   // Depends on Category
-            }))
-            .when('development');
-    }
-}
-```
-
-**What Happens:**
-1. **Dependency ordering**: Organization → User → Category → Post (automatic)
-2. **Conditional filtering**: User and Post seeds only in dev/test
-3. **Upsert safety**: Won't fail on duplicate keys
-4. **Factory generation**: 5 users and 10 posts created with variations
-5. **Rollback support**: Down migration deletes in reverse order
-
----
-
 ### Seed Configuration API
 
 ```javascript
 // In context constructor
 this.seedConfig({
-    generateDownMigrations: false,     // Enable/disable rollback generation
-    downStrategy: 'delete',            // 'delete' | 'skip'
     defaultStrategy: 'insert',         // 'insert' | 'upsert'
-    detectCircularDependencies: true,  // Detect circular FK references
-    circularStrategy: 'warn',          // 'warn' | 'throw' | 'ignore'
-    deleteByPrimaryKey: true,          // Use PK for down migrations
-    onRollbackError: 'warn'            // 'warn' | 'throw' | 'ignore'
+    generateDownMigrations: false      // leave it off, see "Removing Seeds"
 });
 ```
 
@@ -3069,7 +2822,8 @@ class User {
 
 **Validation Execution:**
 
-Validators run automatically when you assign values:
+Validators run when you assign a value to a row from `.new()` or from a query, and in `insert()` and `bulkCreate()`. They do not run for an object of
+your own given to `add()`, nor in `upsert()`, `executeUpdate()` and `bulkUpdate()`:
 
 ```javascript
 const user = db.User.new();
@@ -3207,8 +2961,8 @@ for (const data of users) {
     await user.save();  // Separate database call
 }
 
-// ✅ FAST: Single bulk insert
-await db.bulkCreate('User', users);  // One database call
+// ✅ FAST: all rows in one save, so one transaction
+await db.bulkCreate('User', users);
 ```
 
 ### bulkUpdate(entityName, updates)
@@ -3294,7 +3048,7 @@ try {
     await db.bulkUpdate('NonExistentEntity', [{ id: 1 }]);
 } catch (error) {
     console.log(error.message);
-    // "Entity NonExistentEntity not found"
+    // "Entity NonExistentEntity not found in context"
 }
 ```
 
@@ -3322,22 +3076,31 @@ await db.bulkCreate('User', [
 
 ### Migration Methods
 
+In `up()` and `down()`, each with `await this.`:
+
 ```javascript
-// In migration up/down functions
-schema.createTable(table.EntityName)
-schema.dropTable(table.EntityName)
-schema.addColumn({ tableName, name, type })
-schema.dropColumn({ tableName, name })
-schema.alterColumn({ tableName, table: { name, type, nullable, default } })
-schema.dropNotNull({ tableName, name })        // name may be a list; only NOT NULL changes (1.41.0)
-schema.createGuard({ tableName, name, on, refuseWhen, message })   // refuse writes declaratively (1.42.0); on: ['delete'] (1.43.0)
-schema.createIndex({ tableName, columnName, indexName, unique, where: { column, isNull: false } })   // partial index (1.43.0)
-schema.rebuildFullTextIndex({ tableName, columns })   // index rows the table already held (1.43.0)
-schema.dropGuard({ tableName, name })
-schema.renameColumn({ tableName, name, newName })
-schema.seed(tableName, data)
-schema.bulkSeed(tableName, dataArray)
+await this.createTable(table.EntityName)
+await this.dropTable(table.EntityName)
+await this.renameTable({ tableName, newName })
+await this.addColumn({ tableName, name, type, nullable, default })
+await this.dropColumn({ tableName, name })
+await this.renameColumn({ tableName, name, newName })
+await this.alterColumn({ tableName, table: { name, type, nullable, default } })
+await this.dropNotNull({ tableName, name })        // name may be a list; only NOT NULL changes (1.41.0)
+await this.createIndex({ tableName, columnName, indexName, unique, where: { column, isNull: false } })   // where: partial index (1.43.0)
+await this.dropIndex({ tableName, indexName })
+await this.createCompositeIndex({ tableName, columns, indexName, unique, where })
+await this.dropCompositeIndex({ tableName, indexName })
+await this.createFullTextIndex({ tableName, columns })
+await this.rebuildFullTextIndex({ tableName, columns })   // index rows the table already held (1.43.0)
+await this.createGuard({ tableName, name, on, refuseWhen, message })   // refuse writes declaratively (1.42.0); on: ['insert', 'update', 'delete']
+await this.dropGuard({ tableName, name })
+await this.seed(tableName, data)
+await this.bulkSeed(tableName, dataArray)
+await this.context.execute(sql, params)            // SQL of your own
 ```
+
+More about each, and foreign keys: [Schema methods](./docs/MIGRATIONS_GUIDE.md#schema-methods).
 
 ## Examples
 
@@ -3372,6 +3135,8 @@ async function demo() {
     db.remove(alice);
     await db.saveChanges();
     console.log('User deleted');
+
+    await db.close();
 }
 
 demo();
@@ -3380,9 +3145,7 @@ demo();
 ### Pagination Example
 
 ```javascript
-async function getUsers(page = 0, pageSize = 10) {
-    const db = new AppContext();
-
+async function getUsers(db, page = 0, pageSize = 10) {
     const users = await db.User
         .where(u => u.status == $$, 'active')
         .orderBy(u => u.created_at)
@@ -3407,8 +3170,7 @@ async function getUsers(page = 0, pageSize = 10) {
 ### Search with Filters
 
 ```javascript
-async function searchUsers(filters) {
-    const db = new AppContext();
+async function searchUsers(db, filters) {
     let query = db.User;
 
     // Apply filters dynamically
@@ -3424,20 +3186,19 @@ async function searchUsers(filters) {
         query = query.where(u => u.status == $$, filters.status);
     }
 
-    // Add sorting
-    const sortField = filters.sortBy || 'created_at';
-    const sortOrder = filters.sortOrder || 'desc';
+    // Add sorting. The name goes into the query as it is, so take it from a list of your own
+    const sortField = ['name', 'age', 'created_at'].includes(filters.sortBy) ? filters.sortBy : 'created_at';
 
-    if (sortOrder === 'asc') {
-        query = query.orderBy(sortField);
+    if (filters.sortOrder === 'asc') {
+        query = query.orderBy(`u => u.${sortField}`);
     } else {
-        query = query.orderByDescending(sortField);
+        query = query.orderByDescending(`u => u.${sortField}`);
     }
 
     // Add pagination
-    if (filters.page && filters.pageSize) {
+    if (filters.pageSize) {
         query = query
-            .skip(filters.page * filters.pageSize)
+            .skip((filters.page || 0) * filters.pageSize)
             .take(filters.pageSize);
     }
 
@@ -3448,6 +3209,19 @@ async function searchUsers(filters) {
 ### Relationship Example
 
 ```javascript
+class Author {
+    id(db) { db.integer().primary().auto(); }
+    name(db) { db.string(); }
+    Posts(db) { db.hasMany('Post', 'author_id'); }
+}
+
+class Post {
+    id(db) { db.integer().primary().auto(); }
+    title(db) { db.string(); }
+    content(db) { db.text(); }
+    Author(db) { db.belongsTo('Author', 'author_id'); }
+}
+
 class BlogContext extends context {
     constructor() {
         super();
@@ -3470,12 +3244,15 @@ post.content = 'Hello World!';
 post.author_id = author.id;
 await db.saveChanges();
 
-// Query with relationships
+// The posts of one author
 const posts = await db.Post
     .where(p => p.author_id == $$, author.id)
     .toList();
 
-console.log(`${author.name} has ${posts.length} posts`);
+// All authors with their posts
+const authors = await db.Author.include(a => a.Posts).toList();
+
+for (const a of authors) console.log(`${a.name} has ${a.Posts.length} posts`);
 ```
 
 ## Performance Tips
@@ -3491,11 +3268,11 @@ const settings = await db.Settings.cache().toList();
 const user1 = await db.User.findById(123);  // Always DB query (no cache)
 const user2 = await db.User.findById(123);  // Always DB query (no cache)
 
-// ✅ GOOD: Cache expensive queries with stable results
-const revenue2024 = await db.Orders
-    .where(o => o.year == $$, 2024)
-    .cache()  // Historical data doesn't change
-    .count();
+// ✅ GOOD: Cache a list that seldom changes
+const closedYears = await db.Year
+    .where(y => y.closed == $$, true)
+    .cache()
+    .toList();
 
 // Monitor cache performance
 const stats = db.getCacheStats();
@@ -3509,15 +3286,15 @@ console.log(`Cache hit rate: ${stats.hitRate}`);  // Target: > 70%
 for (const item of items) {
     const entity = db.Entity.new();
     entity.data = item;
-    await db.saveChanges();
+    await db.saveChanges();   // one transaction for each row
 }
 
-// ✅ GOOD: Single bulk insert
+// ✅ GOOD: One save
 for (const item of items) {
     const entity = db.Entity.new();
     entity.data = item;
 }
-await db.saveChanges();  // Batch insert
+await db.saveChanges();  // one transaction for all
 ```
 
 ### 3. Use Indexes
@@ -3605,10 +3382,10 @@ All operations use parameterized queries:
 
 ### Pagination is validated
 
-`LIMIT` / `OFFSET` can't be parameterized, so `.take()` / `.skip()` validate their input — a non-negative integer (or a clean numeric string) is accepted; anything else (e.g. a value that tries to smuggle extra SQL in after the number) throws before it can reach the SQL string. Pass request values straight through safely:
+`LIMIT` / `OFFSET` can't be parameterized, so `.take()` / `.skip()` validate their input — a non-negative integer (or a clean numeric string) is accepted; anything else (e.g. a value that tries to smuggle extra SQL in after the number) throws before it can reach the SQL string. Give a missing value a default: `take(undefined)` returns no rows.
 
 ```javascript
-await db.User.take(req.query.limit).skip(req.query.offset).toList();
+await db.User.take(req.query.limit ?? 20).skip(req.query.offset ?? 0).toList();
 ```
 
 ### Atomic writes
@@ -3657,9 +3434,8 @@ createdb myapp
 ### MySQL Connection Issues
 
 ```bash
-# Error: ER_NOT_SUPPORTED_AUTH_MODE
-# Use mysql_native_password for MySQL 8.0+
-ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY 'password';
+# Error: Server requested authentication using caching_sha2_password, which needs the server's RSA public key
+# See docs/SECURITY.md, "MySQL without TLS"
 
 # Error: ER_ACCESS_DENIED_ERROR
 # Check user permissions
@@ -3675,7 +3451,7 @@ cd /path/to/project
 masterrecord update-database AppContext
 
 # No migrations found
-# Check migrations directory exists
+# The files are in db/migrations beside the context file
 ls app/models/db/migrations/
 
 # Type errors in migration
@@ -3685,26 +3461,25 @@ ls app/models/db/migrations/
 ### Common Errors
 
 ```javascript
-// Error: "expected N value(s) for '$', but received M"
+// Error: "expected N value(s) for parameter placeholders, but received M"
 // Solution: Match placeholder count with parameters
 db.User.where(u => u.age > $$ && u.status == $$, 25, 'active');
 //         Two $$ placeholders         ↑    ↑  Two parameters
 
-// Error: "Cannot create IN clause with empty array"
-// Solution: Check array has values before querying
-const ids = [1, 2, 3];
-if (ids.length > 0) {
-    await db.User.where(u => $$.includes(u.id), ids).toList();
-}
+// Error: "Entity User column name is a required Field"
+// Solution: the field is notNullable(), so give it a value before saveChanges()
+user.name = null;
 
-// Error: "Field X cannot be null"
-// Solution: Entity defines field as non-nullable
-user.name = null;  // Error if name is notNullable()
+// No error, but no rows: a variable cannot stand in a condition
+db.User.where(u => u.email == email);         // ❌ compares with the word "email"
+db.User.where(u => u.email == $$, email);     // ✅
 ```
+
+An empty list in `$$.includes(u.id)` or `u.id.any($$)` matches no row. More messages and their reasons: [Troubleshooting guide](./docs/TROUBLESHOOTING.md).
 
 ## Guides
 
-- [Methods reference](./docs/METHODS_REFERENCE.md): every query and context method
+- [Methods reference](./docs/METHODS_REFERENCE.md): every method, the column types and the environment settings
 - [Change tracking and context lifetime](./docs/CHANGE_TRACKING_AND_CONTEXT_LIFETIME.md): one context for each request, pools, transactions
 - [belongsTo and foreign keys](./docs/belongsTo-relationships.md)
 - [Lists of values with `$$.includes()`](./docs/INCLUDES_CLARIFICATION.md)
@@ -3715,6 +3490,7 @@ user.name = null;  // Error if name is notNullable()
 - [PostgreSQL setup](./docs/POSTGRESQL_SETUP.md), with transactions on the driver itself
 - [Security](./docs/SECURITY.md)
 - [Troubleshooting](./docs/TROUBLESHOOTING.md)
+- [Comparison with Entity Framework Core](./docs/EF_CORE_GAP_ANALYSIS.md)
 
 ## Changelog
 

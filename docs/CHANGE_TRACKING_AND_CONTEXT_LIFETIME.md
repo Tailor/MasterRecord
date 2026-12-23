@@ -47,7 +47,7 @@ Tracking is the default. For read-only work, opt out so nothing is retained.
 
 | API | EF Core equivalent | Effect |
 |---|---|---|
-| `db.Model.asNoTracking().toList()` | `AsNoTracking()` | This query's results are **not** tracked; nothing retained; mutations on them are not saved. |
+| `db.Model.asNoTracking().toList()` | `AsNoTracking()` | This query's results are **not** tracked, and neither are the related rows from `include()` (1.54.1). Changes to them are not saved, also not by `attach()` or `row.save()`: read the row again with tracking, or use `context.update()`. |
 | `db.Model.asTracking()...` | `AsTracking()` | Track this query even when the context defaults to no-tracking. |
 | `context.setQueryTrackingBehavior('no-track')` | `ChangeTracker.QueryTrackingBehavior = NoTracking` | Make **every** query no-tracking by default; opt back in per query with `asTracking()`. |
 | `context.setQueryTrackingBehavior('track')` | (default) | Queries track their results. |
@@ -66,6 +66,7 @@ If you set a `no-track` default on a shared/long-lived context, remember every w
 
 | API | EF Core equivalent | Effect |
 |---|---|---|
+| `context.attach(entity, [changes])` | `Update(e)` | Take over a row that another context read, and mark it as changed. See [DETACHED_ENTITIES_GUIDE.md](DETACHED_ENTITIES_GUIDE.md). |
 | `context.detach(entity)` | `Entry(e).State = Detached` | Stop tracking one entity (drops its pending change). |
 | `context.clearChangeTracker()` | `ChangeTracker.Clear()` | Detach all entities and drop all pending changes. |
 | `context.reset()` | (pool release reset) | Detach all + clear the query cache, but **keep the connection open** — the "reuse this instance" primitive. |
@@ -73,11 +74,12 @@ If you set a `no-track` default on a shared/long-lived context, remember every w
 | `context.entry(entity)` | `Entry(entity)` | `state` (get/set), `originalValues`, `currentValues`, `isModified(field)`, `reload()`, `getDatabaseValues()`, `detach()`. |
 | `context.hasChanges()` / `context.entries([model])` | `ChangeTracker.HasChanges()` / `Entries()` | Pending changes? / all tracked entries. |
 | `context.add(e)` / `context.remove(e)` | `Add` / `Remove` | Context-level add/remove (resolves the owning dbset). |
-| `ctx.Model.find(pk)` | `Find` | Identity map first — no query if the row is already tracked. |
+| `ctx.Model.find(pk)` | `Find` | Identity map first — no query if the row is already tracked, so a query filter does not hold for that row. |
 | `await ctx.entry(e).load('nav')` / `ctx.loadNavigation(e, 'nav')` | `Entry(e).Reference(n).Load()` / `Collection(n).Load()` | Explicit loading of a navigation on any engine (parameterized). `entry(e).isLoaded('nav')`. |
 | `await post.author` (lazy) | lazy-loading proxies | An unloaded navigation returns a Promise that loads it once and caches it; loaded navigations read synchronously. `lazyLoadingOff()` → `null` until loaded explicitly. |
 | `post.author = anAuthor` / `post.author_id = id` | relationship fix-up | Assigning a parent sets the FK and marks dirty; changing the FK invalidates a loaded parent. Engines persist the **key**, never the navigation object. |
 | `(await post.tags).add(tag)` / `.remove(tag)`, `ctx.entry(post).collection('tags')` | `Collection(n).Add/Remove` | `db.manyToMany('Tag')` synthesizes the join entity (EF skip navigation); add tracks a join row (new targets inserted first), remove schedules its DELETE; hasMany add sets the child FK. Persisted by `saveChanges()`. |
+| `post.author = aNewAuthor`, `author.posts = [post]` | relationship fix-up | A row that is not saved yet is saved together with the other, the parent first (1.53.0). |
 
 `clearChangeTracker()` drops pending changes, so on a shared context it can destroy another in-flight request's writes — it is not a safe per-request mitigation. Use request-scoped contexts or `asNoTracking()` instead.
 
@@ -112,7 +114,7 @@ If constructing a context per request is too costly (e.g. many contexts, or you 
 
 ```javascript
 import ContextPool from 'masterrecord/ContextPool';
-// or: const { ContextPool } = masterrecord;
+// or: import masterrecord from 'masterrecord'; const { ContextPool } = masterrecord;
 
 const pool = new ContextPool(AppContext, { maxSize: 64 });
 
@@ -125,6 +127,7 @@ await pool.use(async (db) => {
 
 // at shutdown:
 await pool.drain();
+await AppContext.closeAll();   // every connection of the process, those of closed contexts too
 ```
 
 `pool.acquire()` / `pool.release(ctx)` are available if you need manual control. `release()` calls `reset()` (detach all + clear cache, connection kept), so the next rental behaves like a fresh context.
@@ -188,8 +191,11 @@ try { ...; await db.commit(); } catch (e) { await db.rollback(); throw e; }
 // savepoints inside an open transaction
 await db.createSavepoint('beforeBulk');
 ...
-await db.rollbackToSavepoint('beforeBulk');   // or releaseSavepoint('beforeBulk')
+await db.rollbackToSavepoint('beforeBulk');   // undo since the savepoint; the savepoint is gone afterwards
+// or: await db.releaseSavepoint('beforeBulk');  keep the work
 ```
+
+`beginTransaction()` and `transaction(fn, options)` take `{ isolation: 'READ COMMITTED' | 'REPEATABLE READ' | 'SERIALIZABLE', lock: 'immediate' }` (1.42.0); `lock` is for SQLite. `inTransaction` tells whether one is open.
 
 Inside a user transaction each `saveChanges()` is protected by a savepoint and does **not** commit by itself — a failed save leaves the outer transaction usable, exactly as in EF. The transaction holds the context's engine lock, so another unit of work on the same pooled connection waits rather than interleaving. Other contexts used inside `transaction(fn)` join it instead of waiting (1.45.0). Another caller that shares the context but was not called from `fn` waits for it too, and its rows are not part of it (1.54.0); after `beginTransaction()`, everything done with the context is in the transaction. Nested `beginTransaction()` is rejected; use savepoints.
 
@@ -199,9 +205,12 @@ One SQL statement over the rows a query selects — no loading, no change tracke
 
 ```javascript
 import { sql } from 'masterrecord/sql';
+
 await db.Blog.where('b => b.rating < $$', 3).executeUpdate({ hidden: true, views: sql`views + 1` });
 await db.Session.where('s => s.expiresAt < $$', Date.now()).executeDelete();
 ```
+
+For a value made from the column itself, name the operation: `executeUpdate({ views: { increment: 1 }, peak: { max: 9 } })`. There are `increment`, `decrement`, `max`, `min` and `ifNull` (1.34.0).
 
 Setter values are parameterized; `sql\`…\`` inlines a trusted fragment (it refuses interpolations). Like EF, these don't refresh tracked instances — avoid mixing them with pending tracked edits to the same rows. Inside `transaction()` they join the transaction.
 
@@ -219,7 +228,9 @@ await db.Blog.ignoreQueryFilters().toList();              // all rows
 await db.Blog.ignoreQueryFilters(['softDelete']).toList(); // EF 10: ignore by name
 ```
 
-Filters apply to `toList`/`single`/`first`/`findById`/`count`/`exists` and to `executeUpdate`/`executeDelete`. They currently apply to the root entity of a query (not inside `include()`d navigations).
+Filters hold for every query, `count`, `exists`, `any`, `sum` and the other aggregates, `executeUpdate` and `executeDelete`, both sides of a join, and related rows, whether `include()` or a lazy load reads them. `ignoreQueryFilters()` lifts them for the whole query. `find()` can return a row that is already tracked without asking the database, so without the filter.
+
+In a join, write the filter with the letter that the join uses for the table (`b => …` for `join(db.Blog, e => …, b => …)`): the letter is not translated there.
 
 ## Events & interceptors (EF's `SavingChanges` / interceptors)
 
@@ -240,19 +251,21 @@ db.on('tracked', …); db.on('stateChanged', …);
 
 ## Logging & diagnostics (EF's `LogTo` / `EnableSensitiveDataLogging`)
 
-Nothing is logged by default, and parameter values are **redacted** unless you opt in — exactly EF's defaults:
+By default only statements that failed and what a migration runs are logged, and parameter values are **redacted** (`?`) unless you opt in. To see every statement, turn `logSql` on and set the level to `debug`:
 
 ```javascript
 import masterrecord from 'masterrecord';
 masterrecord.configureLogging({
     logger: myLogger,        // { debug, info, warn, error } — default console
     level: 'debug',          // min level
-    logSql: true,            // log every command (or LOG_SQL=true)
+    logSql: true,            // log every command, at level debug (or LOG_SQL=true, which does not set the level)
     sensitiveData: false,    // show parameter values? (or MR_SENSITIVE_LOGGING=true)
     slowQueryMs: 250,        // warn on slow commands even when logSql is off (or MR_SLOW_QUERY_MS)
     migrations: true,        // log migration DDL at info (MR_SILENT_MIGRATIONS=true to silence)
 });
 ```
+
+`masterrecord.getLoggingConfig()` returns the settings.
 
 Every command on every engine flows through one timed path → the logger and the `command` event (`{ sql, params, durationMs, engine, error? }`).
 
@@ -264,7 +277,7 @@ masterrecord.configureRetry({ maxRetries: 3 });               // process-wide de
 db.on('retry', ({ attempt, delayMs, error }) => …);
 ```
 
-Transient errors (deadlocks, lock timeouts, busy SQLite, dropped connections) are retried with capped exponential backoff; constraint/syntax errors and `ConcurrencyError` are not. Queries, `saveChanges()` and `executeUpdate`/`executeDelete` are covered; nothing is retried inside an explicit transaction — re-run the whole transaction (EF semantics). Off by default.
+Transient errors (deadlocks, lock timeouts, busy SQLite, dropped connections) are retried with capped exponential backoff; constraint/syntax errors and `ConcurrencyError` are not. Queries, `saveChanges()` and `executeUpdate`/`executeDelete` are covered; nothing is retried inside an explicit transaction — re-run the whole transaction (EF semantics). `masterrecord.isTransientError(error)` tells whether that makes sense. Off by default.
 
 ## Why not a singleton context?
 

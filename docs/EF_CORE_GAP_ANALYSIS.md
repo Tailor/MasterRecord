@@ -1,12 +1,51 @@
 # MasterRecord vs. Entity Framework Core — Gap Analysis
 
-_Compared against EF Core 10 (current stable, LTS, Nov 2025) and EF Core 11 (preview, due Nov 2026). Every MasterRecord claim below was verified against the source with a file:line citation._
+This page compares MasterRecord 1.54.1 with Entity Framework Core 10. The first part is the state today. The [analysis](#the-analysis-of-15) below it was written for 1.5 and explains why each feature was built; its "MISSING" and its line numbers are about 1.5.
 
-MasterRecord has deliberately adopted EF Core's architecture for change tracking and context lifetime (1.5.9–1.5.17: unit-of-work `saveChanges`, identity map, dirty index, `asNoTracking`/`asTracking`/`setQueryTrackingBehavior`, `clearChangeTracker`, `close()`=Dispose, `ContextPool`=`AddDbContextPool`, ADO.NET-style warm connection pooling, scoped DI + `createScope()`). This document lists what EF Core has that MasterRecord still **doesn't**, ranked by how much it matters for a production ORM, plus what's deliberately out of scope.
+## Where MasterRecord has a counterpart
+
+| Entity Framework Core | MasterRecord | Since |
+|---|---|---|
+| Unit of work, identity map, `AsNoTracking`, `AddDbContextPool` | [Change tracking](CHANGE_TRACKING_AND_CONTEXT_LIFETIME.md): `asNoTracking()`, `ContextPool` | 1.5 |
+| `IsConcurrencyToken`, `IsRowVersion`, `BeginTransaction`, savepoints | `concurrencyToken()`, `rowVersion()`, `transaction(fn)`, `createSavepoint()` | 1.6.0 |
+| Foreign key constraints, `OnDelete` | `belongsTo().onDelete()` | 1.7.0 |
+| `ExecuteUpdate`, `ExecuteDelete` | `executeUpdate()`, `executeDelete()` | 1.8.0 |
+| `HasQueryFilter`, `SavingChanges`, interceptors | `queryFilter()`, `ctx.on(…)` | 1.9.0 |
+| `EnableRetryOnFailure`, `LogTo` | `setRetryOnFailure()`, `configureLogging()` | 1.10.0 |
+| Migrations: `script`, `list`, one transaction for each | `script`, `migrations-status` | 1.11.0 |
+| `Find`, `Entry`, `ThenBy`, `Distinct`, `Any`, `Sum` and the like | `find()`, `entry()`, `thenBy()`, `distinct()`, `any()`, `sum()`, `avg()`, `min()`, `max()` | 1.12.0 |
+| Explicit and lazy loading | `loadNavigation()`, `await row.relation` | 1.13.0 |
+| `HasDefaultValueSql`, `HasComputedColumnSql`, `HasCheckConstraint` | `defaultSql()`, `computed()`, `check()` | 1.14.0 |
+| Health checks, `migrations remove` | `healthCheck()`, `canConnect()`, `remove-migration` | 1.15.0 |
+| `HasMany().WithMany()` | `manyToMany()` | 1.16.0 |
+| `Include`, `ThenInclude`, filters on related rows | `include()`, `thenInclude()` | 1.17.0, 1.18.0; plain `include()` on every engine 1.54.1 |
+| Inheritance in one table (TPH) | `dbset(Cat, { extends: Animal })` | 1.19.0 |
+| Composite keys | two `primary()` columns, `find(a, b)` | 1.20.0 |
+| `GroupBy` | `groupBy().aggregate()` | 1.21.0 |
+| Owned types as JSON | `owned(Class)` | 1.22.0 |
+| `EnsureCreated`, `Migrate`, `GenerateScript`, `HasPendingModelChanges` | `ctx.database` | 1.24.0 to 1.27.0 |
+| `Join`, `LeftJoin`, subqueries in a condition | `join()`, `leftJoin()`, `any()` with a query | 1.33.0 |
+| `ExecuteUpsert`, row locks | `upsert()`, `forUpdate()` | 1.34.0 |
+| Isolation levels | `transaction(fn, { isolation })` | 1.42.0 |
+| Index `HasFilter`, `IsDescending` | `createIndex({ where })`, `columns: [{ column, order }]` | 1.43.0 |
+| Projection to plain rows | `pick()` | after a join 1.33.0, on one table 1.47.0 |
+
+[Methods reference](METHODS_REFERENCE.md) describes each.
+
+## What is still open
+
+- `groupBy()` over a join, joins on more than one pair of columns, right and full joins
+- A foreign key to an entity with a composite key, and `manyToMany()` on one
+- Conditions on a value inside a JSON column
+- Shadow properties
+- Inheritance over several tables (TPT, TPC)
+- A command timeout, and a checksum of applied migrations
 
 ---
 
-> **Status (Aug 2026):** Tier 1 #1 (optimistic concurrency + rows-affected check) and #2 (explicit transactions) shipped in **1.6.0**; FK constraint DDL + honored cascade behaviors + rename advisories shipped in **1.7.0**; #3 `executeUpdate`/`executeDelete` + set-based `bulkUpdate`/`bulkDelete` shipped in **1.8.0**; #4 named global query filters and #10 context events/interceptors (+ `command` observer) shipped in **1.9.0**; #5 retry/resiliency and #6 pluggable logging with parameter redaction shipped in **1.10.0**; #7 migrations tooling (atomic apply, `script`, `migrations-status`, `--connection`, latest-migration id) shipped in **1.11.0**; #8 `find`, #9 `entry()`/`hasChanges()`/`entries()` and most of #11 (`sum/avg/min/max`, `thenBy`, `distinct`, `any`, DTO list, projected `pluck`, loud `join`/`groupBy`) plus `ctx.add/remove` shipped in **1.12.0**; the three addendum bugs (lazy navigation via un-awaited SQLite-shaped SQL → engine-agnostic explicit/lazy loading with fix-up, async `RedisQueryCache` not awaited, readme `.any()`/`context.remove()` mismatches) shipped in **1.13.0**; Tier-3 DDL modeling (`defaultSql` = HasDefaultValueSql, `computed` = HasComputedColumnSql, `check` = HasCheckConstraint, generated values read back after insert) shipped in **1.14.0**; health checks on every engine (`healthCheck`/`canConnect`) and `remove-migration` (EF `migrations remove`, `--force` reverts first) shipped in **1.15.0**; many-to-many skip navigations (`manyToMany()` with a synthesized join entity, collection `add`/`remove`, `entry().collection()/reference()`) shipped in **1.16.0**; `thenInclude()` / `asSplitQuery()` as EF split queries shipped in **1.17.0**; query filters applied inside `include()` with `ignoreQueryFilters()` propagating to every level shipped in **1.18.0**; TPH inheritance (`dbset(Cat, { extends: Animal })`, discriminator, derived sets, materialization as derived types) shipped in **1.19.0**; composite primary keys (`HasKey(a, b)`: DDL, keyed UPDATE/DELETE, `find(a, b)`) shipped in **1.20.0**; `groupBy().aggregate()` (GROUP BY / HAVING translation) shipped in **1.21.0**; owned/complex JSON types (`db.owned(Class)`, DetectChanges on nested mutations) shipped in **1.22.0**. Still open (by design): `join()`/`leftJoin()` LINQ-style joins — use `include()`/`thenInclude()` or `ctx.query()`; FKs to composite-key entities; `manyToMany()` on composite-key owners. Previously listed as open: `thenInclude`, `groupBy`/`join` translation, and Tier 3 modeling. Remaining items are tracked below in their original ranking.
+# The analysis of 1.5
+
+_Compared with EF Core 10 and the preview of EF Core 11. "MasterRecord" in this part is version 1.5; the file and line numbers are of that version._
 
 ## Tier 1 — Production correctness / safety (do first)
 
@@ -119,7 +158,7 @@ SQL Server vector type / `VECTOR_SEARCH` and JSON indexes, Azure Cosmos DB (full
 
 ---
 
-## Recommended order
+## The order that was recommended
 
 1. **Optimistic concurrency + rows-affected check** (#1) and **explicit transactions** (#2) — they close the only remaining *silent-data-loss* class, and #2 is mostly wiring over existing engine code.
 2. **`executeUpdate`/`executeDelete`** (#3) — fixes the N+1 `bulkUpdate/bulkDelete` and gives set-based writes.
