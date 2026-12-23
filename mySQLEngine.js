@@ -3,6 +3,7 @@ import { setClause } from './QueryLanguage/setterOps.js';
 import { isLikeFunc, likeSql } from './QueryLanguage/likeSql.js';
 import { arithSql } from './QueryLanguage/arithSql.js';
 import { groupSql } from './QueryLanguage/conditionTree.js';
+import { booleanSql } from './QueryLanguage/literalSql.js';
 import { hasTake } from './QueryLanguage/queryScript.js';
 import { aggregateSql } from './QueryLanguage/aggregateSql.js';
 import tools from './Tools.js';
@@ -690,6 +691,9 @@ class MySQLEngine {
             const isPlaceholder = (arg === '?');
             if (isPlaceholder) {
                 return `${ent}.${$that._qi(field)} ${func} ${arg}`;
+            }
+            if (typeof arg === 'boolean') {
+                return `${ent}.${$that._qi(field)} ${func} ${booleanSql(arg, mainQuery[field], 'mysql')}`;
             }
             const safeArg = (typeof arg === 'string' || arg instanceof String)
                 ? $that._santizeSingleQuotes(arg, { entityName: ent, fieldName: field })

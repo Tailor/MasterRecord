@@ -1358,13 +1358,27 @@ class schema{
     }
 
     /**
-     * Bulk seed data insertion (more efficient for multiple rows)
+     * Bulk seed data insertion (more efficient for multiple rows). Rows next to
+     * each other that name the same columns go in one INSERT, so every row
+     * writes its own columns and the others get the column's default.
      * @param {string} tableName - Name of the table
      * @param {Array} rows - Array of data objects
      */
     async bulkSeed(tableName, rows){
         if(!tableName || !rows || rows.length === 0){ return; }
         await this._readyFor('bulkSeed');
+
+        const columnsOf = (row) => Object.keys(row).filter(k => !k.startsWith('__')).sort().join();
+        let from = 0;
+        for(let at = 1; at <= rows.length; at++){
+            if(at < rows.length && columnsOf(rows[at]) === columnsOf(rows[from])) continue;
+            await this._insertSeeds(tableName, rows.slice(from, at));
+            from = at;
+        }
+    }
+
+    /** One INSERT for rows that name the same columns. */
+    async _insertSeeds(tableName, rows){
 
         if(this.context.isSQLite){
                         var queryBuilder = new sqliteQuery();

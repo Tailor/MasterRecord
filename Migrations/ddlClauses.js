@@ -9,6 +9,14 @@
  *   HasCheckConstraint   -> db.check(sql, name)        -> [CONSTRAINT name] CHECK (<expr>)
  */
 
+import { types } from 'node:util';
+import { isoText } from '../Entity/dates.js';
+
+/** A seed value as the inside of a quoted SQL text; a Date in the form a save stores it. */
+export function seedText(value) {
+    return String(types.isDate(value) ? isoText(value, 'a seed') : value).replace(/'/g, "''");
+}
+
 // Defaults that may appear bare; any other expression is parenthesized
 // (SQLite and MySQL require it, Postgres accepts it). MySQL additionally
 // requires even CURRENT_TIMESTAMP to be parenthesized on TEXT/BLOB/JSON

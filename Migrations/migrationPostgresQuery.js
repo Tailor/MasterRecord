@@ -1,4 +1,4 @@
-import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause } from "./ddlClauses.js";
+import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause, seedText } from "./ddlClauses.js";
 // Version 1.0.0 - PostgreSQL migration query builder
 /** The length of a db.string(n) column: a whole number from 1 to 65535, else 255. */
 function stringLength(size){
@@ -448,7 +448,7 @@ $masterrecord$ LANGUAGE plpgsql`,
                 return val;
             }
             // Escape strings
-            const escaped = String(val).replace(/'/g, "''");
+            const escaped = seedText(val);
             return `'${escaped}'`;
         });
 
@@ -485,7 +485,7 @@ $masterrecord$ LANGUAGE plpgsql`,
                 if(typeof val === 'number'){
                     return val;
                 }
-                const escaped = String(val).replace(/'/g, "''");
+                const escaped = seedText(val);
                 return `'${escaped}'`;
             });
             return `(${values.join(', ')})`;
@@ -515,7 +515,7 @@ $masterrecord$ LANGUAGE plpgsql`,
                 if(typeof val === 'number'){
                     return `"${col}" = ${val}`;
                 }
-                const escaped = String(val).replace(/'/g, "''");
+                const escaped = seedText(val);
                 return `"${col}" = '${escaped}'`;
             })
             .join(', ');
@@ -532,7 +532,7 @@ $masterrecord$ LANGUAGE plpgsql`,
                 if(typeof val === 'number'){
                     return `"${col}" = ${val}`;
                 }
-                const escaped = String(val).replace(/'/g, "''");
+                const escaped = seedText(val);
                 return `"${col}" = '${escaped}'`;
             })
             .join(' AND ');
@@ -559,7 +559,7 @@ $masterrecord$ LANGUAGE plpgsql`,
                 if(typeof val === 'number'){
                     return `"${col}" = ${val}`;
                 }
-                const escaped = String(val).replace(/'/g, "''");
+                const escaped = seedText(val);
                 return `"${col}" = '${escaped}'`;
             })
             .join(' AND ');

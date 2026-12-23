@@ -3,6 +3,7 @@ import { setClause } from './QueryLanguage/setterOps.js';
 import { isLikeFunc, likeSql } from './QueryLanguage/likeSql.js';
 import { arithSql } from './QueryLanguage/arithSql.js';
 import { groupSql } from './QueryLanguage/conditionTree.js';
+import { booleanSql } from './QueryLanguage/literalSql.js';
 import { hasTake } from './QueryLanguage/queryScript.js';
 import { aggregateSql } from './QueryLanguage/aggregateSql.js';
 import tools from './Tools.js';
@@ -747,6 +748,9 @@ class postgresEngine {
             // A parameterized placeholder ($1, $2, …) stays bare.
             if (arg === '?' || /^\$\d+$/.test(arg)) {
                 return `${entityRef}.${$that._q(field)} ${func} ${arg}`;
+            }
+            if (typeof arg === 'boolean') {
+                return `${entityRef}.${$that._q(field)} ${func} ${booleanSql(arg, mainQuery && mainQuery[field], 'postgres')}`;
             }
             // Escape the single quote so a literal can't break out.
             return `${entityRef}.${$that._q(field)} ${func} '${tools.escapeSqlLiteral(arg)}'`;

@@ -43,14 +43,25 @@ function toCountNumber(value) {
 // direct SQL-injection vector. Coerce to a safe, non-negative integer and throw
 // loudly on anything else rather than letting it reach the SQL string.
 function validateRowCount(value, method){
-    if(value === null || value === undefined){
-        return 0; // treated as "not set"
+    // Nothing to skip is fine. Nothing to take is a value that got lost on its
+    // way: read as 0 it gave no rows, read as "no limit" it would give all.
+    if(value === null || value === undefined || value === ''){
+        if(method === 'skip') return 0;
+        throw new Error(`.take() requires a non-negative integer, received: ${JSON.stringify(value)}. For every row, leave .take() out.`);
     }
     const n = typeof value === 'number' ? value : Number(value);
     if(!Number.isInteger(n) || n < 0 || !Number.isSafeInteger(n)){
         throw new Error(`.${method}() requires a non-negative integer, received: ${JSON.stringify(value)}`);
     }
     return n;
+}
+
+/** The lambda of orderBy(): `'name'` is `r => r.name`. */
+function orderLambda(query, method){
+    const text = String(query);
+    if(/=>/.test(text)) return text;
+    if(/^\s*[A-Za-z_]\w*\s*$/.test(text)) return `r => r.${text.trim()}`;
+    throw new TypeError(`masterrecord: ${method}() takes a lambda such as r => r.name, or the name of one column, and got ${JSON.stringify(query)}.`);
 }
 
 /**
@@ -267,7 +278,9 @@ class queryMethods{
         // it is part of the type mapping, NOT a query filter — IgnoreQueryFilters
         // never removes it).
         const tph = this.__entity && this.__entity.__tph;
-        if (tph && tph.isDerived) {
+        // raw() sends the SQL as it was written: no condition can be added to it.
+        const raw = Boolean(this.__queryObject.script && this.__queryObject.script.raw);
+        if (tph && tph.isDerived && !raw) {
             const hasWhere = !!(this.__queryObject.script && this.__queryObject.script.where);
             if (hasWhere) this.and(`r => r.${tph.column} == $$`, tph.value);
             else this.where(`r => r.${tph.column} == $$`, tph.value);
@@ -283,6 +296,11 @@ class queryMethods{
             // Function args are resolved at query time with the context
             // (e.g. the current tenant id held on the context instance).
             const args = (f.args || []).map(a => (typeof a === 'function' ? a(ctx) : a));
+            if (raw) {
+                if (!args.length) continue;
+                throw new Error(`masterrecord: ${this.__entity.__name} has the query filter '${f.name || f.expr}', and raw() sends your SQL without it. `
+                    + 'Write its condition in the SQL and say so with ignoreQueryFilters() before raw().');
+            }
             const hasWhere = !!(this.__queryObject.script && this.__queryObject.script.where);
             if (hasWhere) this.and(f.expr, ...args);
             else this.where(f.expr, ...args);
@@ -1184,14 +1202,14 @@ class queryMethods{
     }
 
     orderBy(query,  ...args){
-        let str = query.toString();
+        let str = orderLambda(query, 'orderBy');
         str = this.__validateAndCollectParameters(str, args, 'orderBy');
         this.__queryObject.orderBy(str, this.__entity.__name);
         return this;
     }
 
     orderByDescending(query,  ...args){
-        let str = query.toString();
+        let str = orderLambda(query, 'orderByDescending');
         str = this.__validateAndCollectParameters(str, args, 'orderByDescending');
         this.__queryObject.orderByDesc(str, this.__entity.__name);
         return this;
@@ -2299,6 +2317,7 @@ class queryMethods{
 
     remove(entityValue){
         entityValue.__state = "delete";
+        if (entityValue.__noTracking) entityValue.__noTracking = false;
         entityValue.__entity = this.__entity;
         entityValue.__context = this.__context;
         this.__context.__markDirty(entityValue);   // delete is dirty
@@ -2306,11 +2325,7 @@ class queryMethods{
 
     removeRange(entityValues){
         for (const property in entityValues) {
-            const entityValue = entityValues[property];
-            entityValue.__state = "delete";
-            entityValue.__entity = this.__entity;
-            entityValue.__context = this.__context;
-            this.__context.__markDirty(entityValue);   // delete is dirty
+            this.remove(entityValues[property]);
         }
     }
 

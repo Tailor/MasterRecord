@@ -3,6 +3,7 @@ import { setClause } from './QueryLanguage/setterOps.js';
 import { isLikeFunc, likeSql } from './QueryLanguage/likeSql.js';
 import { arithSql } from './QueryLanguage/arithSql.js';
 import { groupSql } from './QueryLanguage/conditionTree.js';
+import { booleanSql } from './QueryLanguage/literalSql.js';
 import { hasTake } from './QueryLanguage/queryScript.js';
 import { aggregateSql } from './QueryLanguage/aggregateSql.js';
 import tools from './Tools.js';
@@ -635,6 +636,9 @@ class SQLLiteEngine {
             if(isPlaceholder){
                 // Don't quote placeholders - they must remain as bare ? or $1
                 return `${ent}.${field}  ${func} ${arg}`;
+            }
+            if(typeof arg === 'boolean'){
+                return `${ent}.${field}  ${func} ${booleanSql(arg, mainQuery[field], 'sqlite')}`;
             }
             // Literal (inline lambda constant). Escape the single quote so a
             // value containing `'` can't break out of the string literal.

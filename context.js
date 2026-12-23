@@ -346,6 +346,14 @@ class ConfigurationError extends ContextError {
     }
 }
 
+const SHOWN_SETTINGS = new Set(['type', 'host', 'port', 'user', 'database', 'schema', 'searchPath', 'tablePrefix']);
+
+/** Connection settings for an error, which often ends in a log: every setting by name, the values of the harmless ones only. */
+function shownSettings(settings) {
+    if (!settings || typeof settings !== 'object') return typeof settings;
+    return Object.fromEntries(Object.entries(settings).map(([k, v]) => [k, SHOWN_SETTINGS.has(k) || v === undefined || v === null ? v : '***']));
+}
+
 /**
  * Database connection errors
  */
@@ -678,7 +686,7 @@ class context {
                 throw new DatabaseConnectionError(
                     'MySQL database name is required',
                     DB_TYPES.MYSQL,
-                    { providedConfig: env }
+                    { providedConfig: shownSettings(env) }
                 );
             }
 
@@ -790,7 +798,7 @@ class context {
                 throw new DatabaseConnectionError(
                     'PostgreSQL database name is required',
                     DB_TYPES.POSTGRES,
-                    { providedConfig: env }
+                    { providedConfig: shownSettings(env) }
                 );
             }
 
@@ -4762,8 +4770,10 @@ class context {
             if (typeof previous.__unindexIdentity === 'function') previous.__unindexIdentity(entity);
         }
 
-        // Mark entity as modified
+        // Mark entity as modified. A row that was read without tracking is
+        // tracked from here on: that is what attaching it asks for.
         entity.__state = 'modified';
+        if (entity.__noTracking) entity.__noTracking = false;
 
         // If specific changes provided, mark only those fields as dirty
         if (changes && typeof changes === 'object') {
@@ -4948,7 +4958,8 @@ class context {
      * the change set and therefore always flushed.
      *
      * No-tracking entities (AsNoTracking query results) are intentionally ignored
-     * — like EF, mutating a no-tracking entity does not enqueue a write.
+     * — like EF, mutating a no-tracking entity does not enqueue a write. What asks
+     * for one (its save() and delete(), attach(), remove()) takes the mark off first.
      */
     __markDirty(model) {
         if (!model || model.__noTracking) return model;

@@ -1,4 +1,4 @@
-import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause } from "./ddlClauses.js";
+import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause, seedText } from "./ddlClauses.js";
 
 // verison 0.0.4
 /** The length of a db.string(n) column: a whole number from 1 to 65535, else 255. */
@@ -381,7 +381,7 @@ class migrationMySQLQuery {
                 return val;
             }
             // Escape strings
-            const escaped = String(val).replace(/'/g, "''");
+            const escaped = seedText(val);
             return `'${escaped}'`;
         });
 
@@ -418,7 +418,7 @@ class migrationMySQLQuery {
                 if(typeof val === 'number'){
                     return val;
                 }
-                const escaped = String(val).replace(/'/g, "''");
+                const escaped = seedText(val);
                 return `'${escaped}'`;
             });
             return `(${values.join(', ')})`;
@@ -448,7 +448,7 @@ class migrationMySQLQuery {
                 if(typeof val === 'number'){
                     return `\`${col}\` = ${val}`;
                 }
-                const escaped = String(val).replace(/'/g, "''");
+                const escaped = seedText(val);
                 return `\`${col}\` = '${escaped}'`;
             })
             .join(', ');
@@ -465,7 +465,7 @@ class migrationMySQLQuery {
                 if(typeof val === 'number'){
                     return `\`${col}\` = ${val}`;
                 }
-                const escaped = String(val).replace(/'/g, "''");
+                const escaped = seedText(val);
                 return `\`${col}\` = '${escaped}'`;
             })
             .join(' AND ');
@@ -492,7 +492,7 @@ class migrationMySQLQuery {
                 if(typeof val === 'number'){
                     return `\`${col}\` = ${val}`;
                 }
-                const escaped = String(val).replace(/'/g, "''");
+                const escaped = seedText(val);
                 return `\`${col}\` = '${escaped}'`;
             })
             .join(' AND ');

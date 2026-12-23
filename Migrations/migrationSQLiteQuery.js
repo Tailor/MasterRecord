@@ -1,4 +1,4 @@
-import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause } from "./ddlClauses.js";
+import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause, seedText } from "./ddlClauses.js";
 
 // verison 0.0.7
 class migrationSQLiteQuery {
@@ -380,7 +380,7 @@ class migrationSQLiteQuery {
                 return val;
             }
             // Escape strings
-            const escaped = String(val).replace(/'/g, "''");
+            const escaped = seedText(val);
             return `'${escaped}'`;
         });
 
@@ -417,7 +417,7 @@ class migrationSQLiteQuery {
                 if(typeof val === 'number'){
                     return val;
                 }
-                const escaped = String(val).replace(/'/g, "''");
+                const escaped = seedText(val);
                 return `'${escaped}'`;
             });
             return `(${values.join(', ')})`;
@@ -447,7 +447,7 @@ class migrationSQLiteQuery {
                 if(typeof val === 'number'){
                     return `${col} = ${val}`;
                 }
-                const escaped = String(val).replace(/'/g, "''");
+                const escaped = seedText(val);
                 return `${col} = '${escaped}'`;
             })
             .join(', ');
@@ -464,7 +464,7 @@ class migrationSQLiteQuery {
                 if(typeof val === 'number'){
                     return `${col} = ${val}`;
                 }
-                const escaped = String(val).replace(/'/g, "''");
+                const escaped = seedText(val);
                 return `${col} = '${escaped}'`;
             })
             .join(' AND ');
@@ -491,7 +491,7 @@ class migrationSQLiteQuery {
                 if(typeof val === 'number'){
                     return `${col} = ${val}`;
                 }
-                const escaped = String(val).replace(/'/g, "''");
+                const escaped = seedText(val);
                 return `${col} = '${escaped}'`;
             })
             .join(' AND ');

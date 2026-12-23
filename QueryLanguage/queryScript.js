@@ -4,6 +4,7 @@ import tools from '../Tools.js';
 import QueryParameters from './queryParameters.js';
 import { parseArithmetic } from './arithSql.js';
 import { spellOperators, collapseSpaces, readConditions } from './conditionTree.js';
+import { assertLiteral, splitValues, unquoted } from './literalSql.js';
 
 // Escape special regex characters so user-supplied names can be safely
 // interpolated into RegExp constructors (prevents "Unmatched ')'" etc.)
@@ -340,6 +341,7 @@ class queryScript{
                             expre.arg = undefined;
                             expre.isFunction = true;
                         } else {
+                        for (const value of splitValues(part.query)) assertLiteral(value, `${part.parentFeild}.any(${part.query})`);
                         expre.func = expre.negate === true ? "NOT IN" : "IN";
                         delete expre.negate;
                         expre.arg = `(${part.query})`;
@@ -349,17 +351,19 @@ class queryScript{
 
                     if(part.name === "like" || part.name === "ilike"){
                         // r.first_name.like($$) / .ilike($$) (case-insensitive); !r.x.like($$) is NOT LIKE.
+                        assertLiteral(part.query, `${part.parentFeild}.${part.name}(${part.query})`);
                         var expre = this.findExpression(part.parentFeild, cachedExpr.query.expressions)
                         expre.func = (expre.negate === true ? "not " : "") + part.name;
                         delete expre.negate;
-                        expre.arg = part.query;
+                        expre.arg = unquoted(part.query);
                         expre.isFunction = true;
                     }
 
                 }
                 else{
-                throw "Cannot have inner functions unless its a like, ilike or any call"
-                }  
+                    throw new Error(`masterrecord: cannot read '${part.parentFeild}.${part.name}(${part.query})'. `
+                        + 'A lambda is read as text and never run as JavaScript: only .like(), .ilike() and .any() can be called in it.');
+                }
             }
         }
         
@@ -379,7 +383,7 @@ class queryScript{
         // Drop the lambda head (`r =>` or `(r) =>`).
         const normalized = collapseSpaces(part.inside).replace(/^(?:\([^)]*\)|[\w$]+)\s*=>\s*/, '');
         for(const { text: segment, negate, path } of readConditions(normalized, part.inside)){
-            const exprObj = this.describeCondition(segment, negate, entity, exprPartRegExp);
+            const exprObj = this.describeCondition(segment, negate, entity, exprPartRegExp, isCondition);
             if(!exprObj){
                 if(isCondition) throw new Error(`masterrecord: cannot read the condition '${segment}' in '${part.inside.trim()}'. It must name a column of '${entity}'.`);
                 continue;
@@ -393,7 +397,7 @@ class queryScript{
     }
 
     /** One condition (no && or ||, its `!` already taken off into `negate`), or null when it is none. */
-    describeCondition(segment, negate, entity, exprPartRegExp) {
+    describeCondition(segment, negate, entity, exprPartRegExp, isCondition = false) {
         // `r => true` is every row, `r => false` is none.
         if(segment === 'true' || segment === 'false'){
             const all = (segment === 'true') !== negate;
@@ -420,6 +424,7 @@ class queryScript{
         if(!match[2] && typeof arg === 'string'){
             const cm = arg.trim().match(new RegExp('^' + escapeRegExp(entity) + '\\.([A-Za-z_][A-Za-z0-9_]*)$'));
             if(cm) argColumn = cm[1];
+            else if(isCondition) assertLiteral(arg, segment);
         }
         if(arg === "true" || arg === "false"){
             arg = arg === "true";

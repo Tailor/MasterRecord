@@ -99,7 +99,9 @@ class EntityTrackerModel {
                 throw new Error('Cannot save: entity is not attached to a context');
             }
 
-            // Ensure entity is tracked
+            // Ensure entity is tracked, also one that was read without tracking:
+            // until now its edits were nobody's, and this asks for them.
+            if (this.__noTracking) this.__noTracking = false;
             if (!this.__context.__trackedEntitiesMap.has(this.__ID)) {
                 this.__context.__track(this);
             }
@@ -203,6 +205,7 @@ class EntityTrackerModel {
             // Mark entity for deletion — dirty, so register it in the dirty index
             // (a delete that isn't in the change set would never be issued).
             this.__state = 'delete';
+            if (this.__noTracking) this.__noTracking = false;
             if (typeof this.__context.__markDirty === 'function') {
                 this.__context.__markDirty(this);
             } else if (!this.__context.__trackedEntitiesMap.has(this.__ID)) {
