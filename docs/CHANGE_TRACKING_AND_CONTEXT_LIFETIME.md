@@ -191,7 +191,7 @@ await db.createSavepoint('beforeBulk');
 await db.rollbackToSavepoint('beforeBulk');   // or releaseSavepoint('beforeBulk')
 ```
 
-Inside a user transaction each `saveChanges()` is protected by a savepoint and does **not** commit by itself — a failed save leaves the outer transaction usable, exactly as in EF. The transaction holds the context's engine lock, so another unit of work on the same pooled connection waits rather than interleaving. Other contexts used inside `transaction(fn)` join it instead of waiting (1.45.0). Nested `beginTransaction()` is rejected; use savepoints.
+Inside a user transaction each `saveChanges()` is protected by a savepoint and does **not** commit by itself — a failed save leaves the outer transaction usable, exactly as in EF. The transaction holds the context's engine lock, so another unit of work on the same pooled connection waits rather than interleaving. Other contexts used inside `transaction(fn)` join it instead of waiting (1.45.0). Another caller that shares the context but was not called from `fn` waits for it too, and its rows are not part of it (1.54.0); after `beginTransaction()`, everything done with the context is in the transaction. Nested `beginTransaction()` is rejected; use savepoints.
 
 ## Set-based writes (EF's `ExecuteUpdate` / `ExecuteDelete`)
 

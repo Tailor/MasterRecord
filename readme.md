@@ -1088,6 +1088,10 @@ committed rows (1.49.0), and its writes wait for the transaction to end. A
 write the function starts without awaiting joins too, and the commit waits for it. Contexts on different databases have
 separate transactions. `beginTransaction()` without a function does not let other contexts join: use `transaction(fn)`.
 
+The same rule holds when two callers share one context (1.54.0): what one of them saves beside the other's `transaction(fn)` waits for it and is saved
+in a transaction of its own, and `ctx.inTransaction` is `false` for it. Do not wait in the function for such a save: it waits for the function. Rows that
+were pending when `transaction()` was called are part of it.
+
 ### The database's clock (1.45.0)
 
 ```javascript

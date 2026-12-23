@@ -1,5 +1,39 @@
 # MasterRecord Changelog
 
+## v1.54.0 — two callers on one context: a save beside `transaction(fn)` is not part of it
+
+**Fixed, on SQLite, PostgreSQL and MySQL.** Caller A has `ctx.transaction(fn)` open, and caller B, who shares the context but was not called from
+`fn`, saves on it. B's save went into A's transaction:
+
+| | Before | Now |
+|---|---|---|
+| A commits while B's save is running | B fails ("no such savepoint: mr_save_2", or "Cannot read properties of null"), and its next save fails on a duplicate key | B waits for A, then saves in a transaction of its own |
+| A rolls back | B's rows are gone, although B's `saveChanges()` returned `true` | they are saved |
+| A saves after B's `add()` | A writes B's row too: a rollback undoes it, and a bad row of B fails A | A leaves it to B |
+| B calls `ctx.transaction(fn)` | "a transaction is already open on this context" | waits its turn |
+
+The same goes for `insert()`, `executeUpdate()`, `executeDelete()`, `bulkUpdate()` and `bulkDelete()`. What `fn` calls is in its transaction as
+before: directly, after an `await` or a timer, nested, from a hook, or through another context.
+
+**Changed**
+- `ctx.inTransaction` answers for the code that asks: `false` for B while A's transaction is open. So `ctx.inTransaction ? work() : ctx.transaction(work)`
+  gives B a transaction of its own. `commit()`, `rollback()` and the savepoint methods refuse B too.
+- Code in `fn` must not wait for a save that code outside `fn` makes on the same connection: that save waits for the transaction, so neither
+  ends. This held for other contexts since 1.45.0 and holds for the same context now. An event handler registered before `transaction()` is
+  outside; wrap it with `AsyncResource.bind()` in `fn` if it should be inside.
+
+**What sharing a context still means.** Rows that were pending when `transaction()` was called are part of it, whoever added them: call
+`saveChanges()` right after `add()`. B's reads and `ctx.query()` still run in A's open transaction. After `beginTransaction()` everything done with
+the context is in that transaction, because there is no function to follow. One context for each request has none of these limits.
+
+**Also fixed**
+- Saves that overlap in one transaction (`Promise.all([ctx.saveChanges(), other.saveChanges()])`) take turns. They released each other's savepoints.
+- `commit()` and `rollback()` wait for a save that is still running in the transaction.
+- The first save of a context that is still connecting waits for a transaction another context has open. On PostgreSQL and MySQL it could join it.
+- Closing a context inside its own transaction no longer leaves the transaction open.
+
+A save takes as many turns of the event loop as before, and one through another context inside a transaction takes fewer.
+
 ## v1.53.0 — a saved row takes another parent, a parent's list links by its own key, and `add()` runs hooks
 
 **Fixed: four ways a save lost a parent or a hook, without an error.**
