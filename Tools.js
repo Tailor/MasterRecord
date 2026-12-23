@@ -127,7 +127,9 @@ class Tools{
             for (const key of keys) {
                 if(!key.startsWith("_") && !key.startsWith("__")){
                     try{
-                        const value = proto[key];
+                        // A navigation is read as it is: asking its getter would load it from the database.
+                        const relation = proto.__entity && proto.__entity[key] && proto.__entity[key].relationshipType;
+                        const value = relation ? Tools.dataValue(proto, key) : proto[key];
                         // Skip lifecycle hooks by checking entity definition
                         if(proto.__entity && proto.__entity[key] && proto.__entity[key].lifecycle === true){
                             continue;
@@ -269,6 +271,12 @@ class Tools{
             if (fk !== undefined && (fk === null || (typeof fk !== 'object' && typeof fk !== 'function'))) return fk;
         }
         return undefined;
+    }
+
+    /** Is this belongsTo field's foreign key also declared as a column of the model? Then that column is written, once. */
+    static isDeclaredForeignKey(modelEntity, field) {
+        const fk = modelEntity[field].foreignKey;
+        return modelEntity[field].relationshipType === 'belongsTo' && !!fk && fk !== field && !!modelEntity[fk] && typeof modelEntity[fk] === 'object';
     }
 
     static removePrimarykeyandVirtual(currentModel, modelEntity){

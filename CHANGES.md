@@ -1,5 +1,41 @@
 # MasterRecord Changelog
 
+## v1.53.0 — a saved row takes another parent, a parent's list links by its own key, and `add()` runs hooks
+
+**Fixed: four ways a save lost a parent or a hook, without an error.**
+
+| | Before | Now |
+|---|---|---|
+| `row.parent_id = parent` on a queried row | `parent_id` became NULL, also for a saved parent (an error on MySQL) | the parent's key |
+| `row.Parent = new Parent()` on a queried row | nothing was saved | the new parent is saved first, then the row with its key |
+| `add(row)`, save, then `row.parent_id = 2` or `row.Parent = …` | nothing was saved | saved, like an edit of any other column |
+| `parent.Kids = [child]`, and the child's `belongsTo()` is not named after the parent's table | the child was saved with NULL | the parent's key |
+| `beforeSave()`, `afterSave()`, `beforeDelete()`, `afterDelete()` of a row given to `add()` | never ran; only rows of `.new()` and queried rows had them | run once, for every row a save writes |
+
+All of it works the same on SQLite, PostgreSQL and MySQL.
+
+**Check your hooks before you update.** A `beforeSave()` that hashes a password or stamps a date runs for `add()` now. If you do that by hand
+before `add()`, take it out, or it happens twice. Hooks also run for the new parents a save brings along and for the rows in a new row's lists, and
+`this.__dirtyFields` names the fields a new row was given, on `add()` and `insert()` as on `.new()`.
+
+**A saved row and its parent**
+- What was given last counts, on the navigation or on the foreign key.
+- `row.Parent` on a row you added and saved loads its parent, as on a queried row. It returned the model's definition method.
+- A Promise (a forgotten `await`), an array or a date in place of a parent is refused when you assign it to a queried or added row.
+- A hook of a changed row may give it a new parent.
+- `attach(row, { parent_id: 2 })` works when the model has only the `belongsTo()`. It threw.
+- A foreign key that is also declared as a column (`parent_id(db)` next to `Parent(db)`) is written once. PostgreSQL and MySQL refused every
+  new row of such a model ("specified more than once"). A binary key in such a column is a key, not a parent.
+
+**A parent's list**
+- Two lists of one table (`Sent` by `sender_id`, `Received` by `receiver_id`) each use their own foreign key, when a list is saved and when it is
+  read, and for `list.add()` and `list.remove()`. Reading and `list.add()` used the first `belongsTo()` to the table for both.
+- The children get the key their parent has, also a text key you gave. A `hasOne()` need not be named after its table, and lists work with a table prefix.
+- A child saved through its parent's list is a saved row afterwards: a later edit of the object is saved. It was lost.
+
+**Also fixed:** a queried row whose `beforeSave()` sets a column stayed "changed" after the save, so every later `saveChanges()` ran the hook and
+the UPDATE again.
+
 ## v1.52.0 — `search()` counts everywhere, and finds words by how they begin
 
 **`search()` is part of the query everywhere.** `count()`, `exists()`, the aggregates, `groupBy()`, `join()`,

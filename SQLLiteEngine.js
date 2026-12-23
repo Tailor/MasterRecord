@@ -1361,6 +1361,7 @@ class SQLLiteEngine {
             // Skip internal properties
             if(column.indexOf("__") === -1 ){
                 if (modelEntity[column] && modelEntity[column].computedSql) continue;   // computed column: DB-generated, never written
+                if (tools.isDeclaredForeignKey(modelEntity, column) && tools.dataValue(fields, modelEntity[column].foreignKey) != null) continue;   // written by its own column
                 // belongsTo: persist the FK VALUE (assigned entity -> its PK, or
                 // the primitive / FK column), never the navigation getter.
                 let fieldColumn = (modelEntity[column] && modelEntity[column].relationshipType === "belongsTo")

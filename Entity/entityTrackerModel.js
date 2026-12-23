@@ -2,6 +2,53 @@
 // version : 0.0.9
 import tools from '../Tools.js';
 import FieldTransformer from './fieldTransformer.js';
+import { isKey, isObject, parentRelations, refuseNonParent, relationOfColumn } from '../parentLinks.js';
+
+/** An edit of a tracked row: the next save writes `field`. */
+function markChanged(row, field) {
+    // A row that waits for its INSERT stays new. When its INSERT is running, the
+    // version tells saveChanges() that this edit came after it.
+    if (row.__state !== 'insert') row.__state = 'modified';
+    // Bump a monotonic mutation version on every write. saveChanges()
+    // captures this before its async DB write and, afterwards, only
+    // resets the entity to clean if the version is unchanged — so a
+    // mutation that lands DURING the write (a shared/singleton context
+    // serving concurrent requests) keeps the entity dirty and its own
+    // save still issues the UPDATE, instead of being silently reset.
+    row.__version = (row.__version || 0) + 1;
+    // Deduplicate: setting the same field twice must not push the
+    // name twice (duplicate assignments in the UPDATE SET clause).
+    if (!row.__dirtyFields.includes(field)) row.__dirtyFields.push(field);
+    // Ensure this entity is tracked on any modification. THIS is the
+    // line that makes a just-inserted, attached entity's later edits
+    // persist instead of being silently dropped.
+    const ctx = row.__context;
+    if (ctx && typeof ctx.__markDirty === 'function') ctx.__markDirty(row);
+    else if (ctx && typeof ctx.__track === 'function') ctx.__track(row);
+}
+
+/**
+ * `row.Parent = parent`, or the same on the foreign key. The key of a saved
+ * parent goes on the foreign key at once (EF relationship fix-up); any other
+ * parent has its key when the row is saved: it is saved first (insertOrder.js).
+ */
+function pointAt(row, relation, parent) {
+    refuseNonParent(row.__entity, relation, parent);
+    const { field, column } = relation;
+    const set = !parent.__entity && row.__context && typeof row.__context._dbsetByName === 'function' ? row.__context._dbsetByName(relation.table) : null;
+    const parentDef = parent.__entity || (set && set.__entity);
+    const key = parentDef ? tools.dataValue(parent, tools.getPrimaryKeyObject(parentDef)) : undefined;
+    if (parent.__entity && parent.__state !== 'insert' && isKey(key)) {
+        if (field === column) {
+            if (tools.foreignKeyValue(row, field) !== key) markChanged(row, field);
+        } else if (tools.dataValue(row, column) !== key) row[column] = key;      // its accessor marks the row changed
+    } else {
+        markChanged(row, field);
+        if (field !== column) tools.setSlot(row, '_' + column, isKey(key) ? key : undefined);
+    }
+    tools.deleteSlot(row, '__loading_' + field);
+    tools.setSlot(row, '_' + field, parent);
+}
 
 class EntityTrackerModel {
 
@@ -20,18 +67,6 @@ class EntityTrackerModel {
         modelClass.__context = context;
         this.buildRelationshipModels(modelClass, currentEntity, dataModel);
 
-        // Pre-compute belongsTo navName lookup for FK column names that
-        // appear in the DB row but not as a top-level key in `__entity`
-        // (e.g. row has `run_id`; __entity has `Run` with foreignKey:
-        // 'run_id' but no separate `run_id` declaration).
-        const fkToNavName = {};
-        for (const k of Object.keys(currentEntity)) {
-            const def = currentEntity[k];
-            if (def && def.relationshipType === 'belongsTo' && def.foreignKey) {
-                fkToNavName[def.foreignKey] = k;
-            }
-        }
-
         // loop through data model fields
         for (const [modelField, modelFieldValue] of modelFields) {
 
@@ -39,7 +74,7 @@ class EntityTrackerModel {
             if(!$that._isRelationship(currentEntity[modelField])){
                 // Shared with attachTrackingTo() so a query-built entity and an
                 // insert-then-attached entity get IDENTICAL accessors.
-                this._defineTrackedColumn(modelClass, modelField, modelFieldValue, currentEntity, fkToNavName, true);
+                this._defineTrackedColumn(modelClass, modelField, modelFieldValue, currentEntity, true);
             }
         }
 
@@ -308,7 +343,7 @@ class EntityTrackerModel {
      *   DB row (apply the fromDatabase transformer); false when it is already
      *   the in-memory domain value of a just-inserted entity.
      */
-    _defineTrackedColumn(target, modelField, rawValue, currentEntity, fkToNavName, applyFromDb) {
+    _defineTrackedColumn(target, modelField, rawValue, currentEntity, applyFromDb) {
         let transformedValue = rawValue;
         if (applyFromDb) {
             try {
@@ -327,13 +362,22 @@ class EntityTrackerModel {
         const slot = "_" + modelField;                       // backing slot (non-enumerable own property)
         const fieldDef = currentEntity[modelField] || null;  // static column definition
         const customGet = (fieldDef && typeof fieldDef.get === "function") ? fieldDef.get : null;
+        // The belongsTo this column is the foreign key of. The column is in the DB row, but
+        // (unless the model declares it too) not a field of `__entity`: its changes go by the
+        // navigation's name, and the engines write them with tools.foreignKeyValue().
+        const relation = relationOfColumn(currentEntity, modelField);
+        const dirtyName = relation && !fieldDef ? relation.field : modelField;
         tools.setSlot(target, slot, transformedValue);
 
         Object.defineProperty(target, modelField, {
             enumerable: true,
             set: function(value) {
+                // A parent instead of its key: the same as giving it to the navigation.
+                if (relation && isObject(value) && !(fieldDef && ArrayBuffer.isView(value))) {
+                    pointAt(tools.slotOwner(this), relation, value);
+                    return;
+                }
                 // Run validators before setting value
-                const fieldDef = currentEntity[modelField];
                 if (fieldDef && fieldDef.validators && Array.isArray(fieldDef.validators)) {
                     for (const validator of fieldDef.validators) {
                         let isValid = true;
@@ -393,53 +437,20 @@ class EntityTrackerModel {
                     }
                 }
 
-                this.__state = "modified";
-                // Bump a monotonic mutation version on every write. saveChanges()
-                // captures this before its async DB write and, afterwards, only
-                // resets the entity to clean if the version is unchanged — so a
-                // mutation that lands DURING the write (a shared/singleton context
-                // serving concurrent requests) keeps the entity dirty and its own
-                // save still issues the UPDATE, instead of being silently reset.
-                this.__version = (this.__version || 0) + 1;
-
-                // belongsTo FK columns appear in the DB row but not as a
-                // top-level key in `__entity`; translate the dirty field to the
-                // navigation name and mirror the value into both backing fields.
-                const navNameForFk = (!currentEntity[modelField] && fkToNavName[modelField])
-                    ? fkToNavName[modelField]
-                    : null;
-                const dirtyName = navNameForFk || modelField;
-
-                // Deduplicate: setting the same field twice must not push the
-                // name twice (duplicate assignments in the UPDATE SET clause).
-                if (!this.__dirtyFields.includes(dirtyName)) {
-                    this.__dirtyFields.push(dirtyName);
-                }
-                // Ensure this entity is tracked on any modification. THIS is the
-                // line that makes a just-inserted, attached entity's later edits
-                // persist instead of being silently dropped.
-                if (this.__context && typeof this.__context.__markDirty === 'function') {
-                    this.__context.__markDirty(this);
-                } else if (this.__context && typeof this.__context.__track === 'function') {
-                    this.__context.__track(this);
-                }
-                const fieldDefForSet = currentEntity[modelField];
-                let storedValue;
-                if (fieldDefForSet && typeof fieldDefForSet.set === "function") {
-                    storedValue = fieldDefForSet.set(value);
-                } else {
-                    storedValue = value;
-                }
+                markChanged(this, dirtyName);
+                const storedValue = fieldDef && typeof fieldDef.set === "function" ? fieldDef.set(value) : value;
                 tools.setSlot(this, slot, storedValue);
-                if (navNameForFk) {
+                if (relation) {
                     // FK -> navigation fix-up (EF): changing the FK column invalidates
                     // a previously loaded/assigned navigation so the next read
                     // re-resolves it (lazy) instead of returning a stale parent.
                     // The engines persist the FK via tools.foreignKeyValue(), which
                     // falls back to this column when the navigation slot is unset.
-                    const nav = tools.getSlot(this, "_" + navNameForFk);
-                    if (nav !== undefined && nav !== storedValue) tools.deleteSlot(this, "_" + navNameForFk);
-                    tools.deleteSlot(this, "__loading_" + navNameForFk);
+                    const nav = tools.getSlot(this, "_" + relation.field);
+                    if (nav !== undefined && nav !== storedValue) tools.deleteSlot(this, "_" + relation.field);
+                    tools.deleteSlot(this, "__loading_" + relation.field);
+                    // Declared as a column too: what was given last is written, and that is this value.
+                    if (relation.declared) this.__dirtyFields = this.__dirtyFields.filter(f => f !== relation.field);
                 }
             },
             // Hot path: a property read on an entity must cost about what a plain
@@ -472,14 +483,6 @@ class EntityTrackerModel {
         if (!currentEntity) return target;
         if (target.__trackingAttached) return target;
 
-        const fkToNavName = {};
-        for (const k of Object.keys(currentEntity)) {
-            const def = currentEntity[k];
-            if (def && def.relationshipType === 'belongsTo' && def.foreignKey) {
-                fkToNavName[def.foreignKey] = k;
-            }
-        }
-
         // Capture the current scalar values before we replace them with
         // accessors. If a field is already an accessor the entity was built via
         // build() and needs no attaching.
@@ -511,8 +514,19 @@ class EntityTrackerModel {
         for (const modelField of scalarFields) {
             // applyFromDb=false: the captured value is already the domain value
             // the user set and that the INSERT persisted — not a raw DB row.
-            this._defineTrackedColumn(target, modelField, captured[modelField], currentEntity, fkToNavName, false);
+            this._defineTrackedColumn(target, modelField, captured[modelField], currentEntity, false);
         }
+        // Its parents are tracked too: the foreign key (the INSERT left the key
+        // on it, or stored NULL) and the navigation, as on a queried row.
+        for (const { field, column, declared } of parentRelations(currentEntity)) {
+            const nav = tools.dataValue(target, field);
+            const key = tools.foreignKeyValue(target, field) ?? null;
+            this._defineNavigation(target, field, currentEntity);
+            tools.setSlot(target, '_' + field, typeof nav === 'function' ? undefined : nav);
+            if (field === column) { if (nav === undefined) tools.setSlot(target, '_' + field, key); }
+            else if (!declared) this._defineTrackedColumn(target, column, key, currentEntity, false);
+        }
+        Object.defineProperty(target, '__dirtyFields', { value: [], enumerable: false, writable: true, configurable: true });
         // Original values for a just-inserted (or attached) entity are its
         // current values — exactly what was written. (EF: originals equal
         // current for attached entities.)
@@ -552,87 +566,67 @@ class EntityTrackerModel {
         }
     }
 
+    /** Give the row its navigations; a parent that came with the data is set without marking the row changed. */
     buildRelationshipModels(modelClass, currentEntity, currentModel){
-        const $that = this;
-        // loop though current entity and add only relationship models to this list
-        const entityFields = Object.entries(currentEntity); 
-        for (const [entityField, _entityFieldValue] of entityFields) { // loop through entity values
-          
-            if($that._isRelationship(currentEntity[entityField])){ 
- 
-                
-                Object.defineProperty(modelClass, entityField, {
-                    set: function(value) {
-                        if(typeof value === "string" || typeof value === "number" || typeof value === "boolean"  || typeof value === "bigint" || value === null){
-                            modelClass.__state = "modified";
-                            modelClass.__version = (modelClass.__version || 0) + 1;
-                            modelClass.__dirtyFields.push(entityField);
-                            if (typeof modelClass.__context.__markDirty === 'function') {
-                                modelClass.__context.__markDirty(modelClass);
-                            } else {
-                                modelClass.__context.__track(modelClass);
-                            }
-                        }
-                        // Relationship fix-up (EF): assigning a parent ENTITY to a
-                        // belongsTo navigation also sets the foreign-key column, so
-                        // `post.author = someAuthor` persists author_id on save.
-                        const def = currentEntity[entityField];
-                        const proto = modelClass;   // slots live on the accessor OWNER (own non-enumerable props), never on `this`
-                        if (value && typeof value === 'object' && value.__entity && def && def.relationshipType === 'belongsTo' && def.foreignKey) {
-                            const parentPk = tools.getPrimaryKeyObject(value.__entity);
-                            const fkVal = parentPk ? value[parentPk] : undefined;
-                            if (fkVal !== undefined && fkVal !== null && typeof fkVal !== 'function' && tools.dataValue(modelClass, def.foreignKey) !== fkVal) {
-                                // Tracked entity: the FK column's accessor marks the entity dirty
-                                // (and invalidates the old navigation); plain object: data property.
-                                modelClass[def.foreignKey] = fkVal;
-                            }
-                        } else if ((value === null || typeof value !== 'object') && def && def.relationshipType === 'belongsTo' && def.foreignKey && ('_' + def.foreignKey) in proto) {
-                            tools.setSlot(proto, '_' + def.foreignKey, value);       // legacy idiom `post.author = authorId`
-                        }
-                        tools.deleteSlot(proto, '__loading_' + entityField);
-                        tools.setSlot(proto, "_" + entityField, value);
-                    },
-                    get : function(){
-                        // Navigation getter (EF semantics, adapted to async JS drivers):
-                        //  - already loaded (via include() or a previous load) -> the value, synchronously;
-                        //  - lazyLoadingOff() and not loaded -> null (EF: null when not loaded);
-                        //  - otherwise -> a Promise that loads it ONCE via the engine-agnostic,
-                        //    parameterized context.loadNavigation() and caches the result, so
-                        //    `await post.author` works on every engine. (The old getter issued
-                        //    SQLite-shaped SQL with the key VALUE interpolated into the lambda.)
-                        // Resolve the backing slot from the accessor OWNER, never from
-                        // `this`: a derived object (Object.create(entity), used by the
-                        // engines) must not end up with its own shadowing `_<nav>`.
-                        const proto = modelClass;
-                        const loaded = proto['_' + entityField];
-                        // undefined = not loaded; null = loaded, no related row (EF); a thenable = in flight
-                        if (loaded !== undefined && !(loaded && typeof loaded.then === 'function')) return loaded;
-                        const def = currentEntity[entityField];
-                        if (!def || def.lazyLoading === false) return (loaded === undefined) ? null : loaded;
-                        const ctx = modelClass.__context;
-                        if (!ctx || typeof ctx.loadNavigation !== 'function') return (loaded === undefined) ? null : loaded;
-                        const inflightKey = '__loading_' + entityField;
-                        if (proto[inflightKey] && typeof proto[inflightKey].then === 'function') return proto[inflightKey];
-                        const p = ctx.loadNavigation(modelClass, entityField).then(
-                            (v) => { tools.setSlot(proto, '_' + entityField, v); tools.deleteSlot(proto, inflightKey); return v; },
-                            (err) => { tools.deleteSlot(proto, inflightKey); throw err; }
-                        );
-                        tools.setSlot(proto, inflightKey, p);
-                        p.catch(() => {});   // awaiters still see the rejection; avoids an unhandled-rejection crash when un-awaited
-                        return p;
-                    }
-                  });
-
-                if(currentEntity[entityField].relationshipType === "belongsTo"){
-                    // check if entity has a value if so then return that value
-                    if(currentModel[entityField]){
-                        modelClass[entityField] = currentModel[entityField];
-                    }
-                }
-               
+        for (const field of Object.keys(currentEntity)) {
+            if (!this._isRelationship(currentEntity[field])) continue;
+            this._defineNavigation(modelClass, field, currentEntity);
+            if (currentEntity[field].relationshipType === 'belongsTo' && currentModel[field]) {
+                tools.setSlot(modelClass, '_' + field, currentModel[field]);
             }
-        
         }
+    }
+
+    /** Define the accessor of one navigation (belongsTo, hasOne, hasMany, hasManyThrough) on `modelClass`. */
+    _defineNavigation(modelClass, entityField, currentEntity) {
+        const relation = parentRelations(currentEntity).find(r => r.field === entityField);
+        Object.defineProperty(modelClass, entityField, {
+            enumerable: false,
+            set: function(value) {
+                if (relation && isObject(value)) {
+                    pointAt(modelClass, relation, value);
+                    return;
+                }
+                if(typeof value === "string" || typeof value === "number" || typeof value === "boolean"  || typeof value === "bigint" || value === null){
+                    markChanged(modelClass, entityField);
+                }
+                const proto = modelClass;   // slots live on the accessor OWNER (own non-enumerable props), never on `this`
+                if (relation && !isObject(value) && ('_' + relation.column) in proto) {
+                    tools.setSlot(proto, '_' + relation.column, value);       // legacy idiom `post.author = authorId`
+                }
+                tools.deleteSlot(proto, '__loading_' + entityField);
+                tools.setSlot(proto, "_" + entityField, value);
+            },
+            get : function(){
+                // Navigation getter (EF semantics, adapted to async JS drivers):
+                //  - already loaded (via include() or a previous load) -> the value, synchronously;
+                //  - lazyLoadingOff() and not loaded -> null (EF: null when not loaded);
+                //  - otherwise -> a Promise that loads it ONCE via the engine-agnostic,
+                //    parameterized context.loadNavigation() and caches the result, so
+                //    `await post.author` works on every engine. (The old getter issued
+                //    SQLite-shaped SQL with the key VALUE interpolated into the lambda.)
+                // Resolve the backing slot from the accessor OWNER, never from
+                // `this`: a derived object (Object.create(entity), used by the
+                // engines) must not end up with its own shadowing `_<nav>`.
+                const proto = modelClass;
+                const loaded = proto['_' + entityField];
+                // undefined = not loaded; null = loaded, no related row (EF); a thenable = in flight
+                if (loaded !== undefined && !(loaded && typeof loaded.then === 'function')) return loaded;
+                const def = currentEntity[entityField];
+                if (!def || def.lazyLoading === false) return (loaded === undefined) ? null : loaded;
+                const ctx = modelClass.__context;
+                if (!ctx || typeof ctx.loadNavigation !== 'function') return (loaded === undefined) ? null : loaded;
+                const inflightKey = '__loading_' + entityField;
+                if (proto[inflightKey] && typeof proto[inflightKey].then === 'function') return proto[inflightKey];
+                const p = ctx.loadNavigation(modelClass, entityField).then(
+                    (v) => { tools.setSlot(proto, '_' + entityField, v); tools.deleteSlot(proto, inflightKey); return v; },
+                    (err) => { tools.deleteSlot(proto, inflightKey); throw err; }
+                );
+                tools.setSlot(proto, inflightKey, p);
+                p.catch(() => {});   // awaiters still see the rejection; avoids an unhandled-rejection crash when un-awaited
+                return p;
+            }
+        });
     }
 
 }

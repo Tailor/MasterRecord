@@ -23,7 +23,8 @@ import DatabaseFacade from './Migrations/DatabaseFacade.js';
 import SQLLiteEngine from './SQLLiteEngine.js';
 import MySQLEngine from './mySQLEngine.js';
 import insertManager from './insertManager.js';
-import { forgetParents, insertWaves, joinNewParents } from './insertOrder.js';
+import { carriedRows, insertWaves, joinNewParents } from './insertOrder.js';
+import { fieldsToWrite, forgetParents, linkToOwner, relationOfColumn } from './parentLinks.js';
 import deleteManager from './deleteManager.js';
 import EntityTrackerModel from './Entity/entityTrackerModel.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
@@ -1812,14 +1813,12 @@ class context {
         // hasMany: set the child's FK to the owner's key; add the child if new
         const childSet = this._dbsetByName(def.foreignTable || field);
         if (!childSet) throw new Error(`masterrecord: entity '${def.foreignTable || field}' is not registered on this context.`);
-        const childCol = tools.findForeignTable(owner.__entity.__name, childSet.__entity);
-        const navField = childCol && childCol.name ? childCol.name : null;
-        const fkCol = childCol && childCol.foreignKey ? childCol.foreignKey : `${owner.__entity.__name.toLowerCase()}_id`;
+        const link = linkToOwner(owner.__entity, childSet.__entity, def);
+        const fkCol = link ? link.column : `${owner.__entity.__name.toLowerCase()}_id`;
         if (typeof item !== 'object') throw new TypeError(`masterrecord: ${owner.__entity.__name}.${field}.add() expects a ${childSet.__entity.__name} entity.`);
         const tracked = item.__ID != null && this.__trackedEntitiesMap.has(item.__ID);
         if (tracked && Object.getOwnPropertyDescriptor(item, fkCol) && Object.getOwnPropertyDescriptor(item, fkCol).set) item[fkCol] = ownerKey;
-        else if (navField) item[navField] = ownerKey;
-        else item[fkCol] = ownerKey;
+        else item[link ? link.field : fkCol] = ownerKey;
         if (!tracked) childSet.add(item);
         return item;
     }
@@ -1847,12 +1846,11 @@ class context {
             return rows.length;
         }
         const childSet = this._dbsetByName(def.foreignTable || field);
-        const childCol = tools.findForeignTable(owner.__entity.__name, childSet.__entity);
-        const fkCol = childCol && childCol.foreignKey ? childCol.foreignKey : `${owner.__entity.__name.toLowerCase()}_id`;
+        const link = linkToOwner(owner.__entity, childSet.__entity, def);
         if (!item || typeof item !== 'object') return 0;
-        if (childCol && childCol.nullable === true) {
-            if (Object.getOwnPropertyDescriptor(item, fkCol) && Object.getOwnPropertyDescriptor(item, fkCol).set) item[fkCol] = null;
-            else item[childCol.name] = null;
+        if (link && childSet.__entity[link.field].nullable === true) {
+            if (Object.getOwnPropertyDescriptor(item, link.column) && Object.getOwnPropertyDescriptor(item, link.column).set) item[link.column] = null;
+            else item[link.field] = null;
         } else {
             childSet.remove(item);
         }
@@ -2052,8 +2050,8 @@ class context {
             } else {
                 const childSet = this._dbsetByName(def.foreignTable || field);
                 if (!childSet) throw new Error(`masterrecord: entity '${def.foreignTable || field}' (referenced by ${entity.__entity.__name}.${field}) is not registered on this context.`);
-                const childCol = tools.findForeignTable(entity.__entity.__name, childSet.__entity);
-                const fkCol = childCol && childCol.foreignKey ? childCol.foreignKey : (def.foreignKey || `${entity.__entity.__name.toLowerCase()}_id`);
+                const link = linkToOwner(entity.__entity, childSet.__entity, def);
+                const fkCol = link ? link.column : (def.foreignKey || `${entity.__entity.__name.toLowerCase()}_id`);
                 if (pkVal === undefined || pkVal === null) value = def.type === 'hasMany' ? [] : null;
                 else {
                     const q = childSet.where(`r => r.${fkCol} == $$`, pkVal);
@@ -2176,8 +2174,8 @@ class context {
         // hasOne / hasMany
         const childSet = this._dbsetByName(def.foreignTable || nav);
         if (!childSet) throw new Error(`masterrecord: entity '${def.foreignTable || nav}' (referenced by ${ownerDef.__name}.${nav}) is not registered on this context.`);
-        const childCol = tools.findForeignTable(ownerDef.__name, childSet.__entity);
-        const fkCol = childCol && childCol.foreignKey ? childCol.foreignKey : (def.foreignKey || `${ownerDef.__name.toLowerCase()}_id`);
+        const link = linkToOwner(ownerDef, childSet.__entity, def);
+        const fkCol = link ? link.column : (def.foreignKey || `${ownerDef.__name.toLowerCase()}_id`);
         const children = [];
         for (const c of chunks(parentKeys)) children.push(...await withFilters(childSet).where(`r => $$.includes(r.${fkCol})`, c).toList());
         const grouped = new Map();
@@ -2847,9 +2845,9 @@ class context {
      *
      * @private
      * @param {Array<object>} tracked - Array of tracked entities
-     * @param {Function} [onJoined] - Called with each new parent that a beforeSave hook brought along
+     * @param {object} unit - The save's unit of work (see _saveWithParents)
      */
-    async _processTrackedEntities(tracked, onJoined) {
+    async _processTrackedEntities(tracked, unit) {
         // Group entities by state for batch operations (single pass)
         const toInsert = [];
         const toUpdate = [];
@@ -2881,17 +2879,17 @@ class context {
 
         // Batch insert operations
         if (toInsert.length > 0) {
-            await this._processBatchInserts(toInsert, onJoined);
+            await this._processBatchInserts(toInsert, unit);
         }
 
         // Batch update operations
         if (toUpdate.length > 0) {
-            await this._processBatchUpdates(toUpdate);
+            await this._processBatchUpdates(toUpdate, unit);
         }
 
         // Batch delete operations
         if (toDelete.length > 0) {
-            await this._processBatchDeletes(toDelete);
+            await this._processBatchDeletes(toDelete, unit);
         }
     }
 
@@ -2978,32 +2976,49 @@ class context {
      *
      * @private
      * @param {Array<object>} toInsert - Entities to insert
-     * @param {Function} [onJoined] - Called with each new parent that a beforeSave hook brought along
+     * @param {object} unit - The save's unit of work (see _saveWithParents)
      */
-    async _processBatchInserts(toInsert, onJoined) {
-        // Execute beforeSave hooks. One may give its row a new parent, which has hooks too.
+    async _processBatchInserts(toInsert, unit) {
+        // Execute beforeSave hooks, of the rows a row carries too (`parent.Kids = [child]`).
+        // One may give its row a new parent or a new child, which has hooks as well.
         const entities = [...toInsert];
+        const carried = new Set();
+        const seen = new Set();
         for (let i = 0; i < entities.length;) {
             for (; i < entities.length; i++) {
-                if (typeof entities[i].beforeSave === 'function') {
-                    await entities[i].beforeSave.call(entities[i]);
+                if (!seen.has(entities[i])) {
+                    seen.add(entities[i]);
+                    const hook = this._runHook('beforeSave', entities[i]);
+                    if (hook) await hook;
+                }
+                for (let more = true; more;) {
+                    more = false;
+                    for (const [row, def] of carriedRows(this, entities[i])) {
+                        if (seen.has(row)) continue;
+                        more = true;
+                        seen.add(row);
+                        if (this._adoptCarried(row, def)) carried.add(row);
+                        const hook = this._runHook('beforeSave', row);
+                        if (hook) await hook;
+                    }
                 }
             }
             await joinNewParents(this, entities, (parent) => {
                 entities.push(parent);
-                if (onJoined) onJoined(parent);
-            });
+                unit.joined(parent);
+            }, unit.rows.keys());
         }
+        for (const row of carried) unit.capture(row);
 
         for (const wave of insertWaves(this, entities)) {
-            await this._insertWave(wave);
+            await this._insertWave(wave, unit);
         }
+        const inserted = [...entities, ...carried];
 
         // Execute afterSave hooks
-        for (const entity of entities) {
-            if (typeof entity.afterSave === 'function') {
-                await entity.afterSave.call(entity);
-            }
+        for (const entity of inserted) {
+            const hook = this._runHook('afterSave', entity);
+            if (hook) await hook;
         }
 
         // Install change-tracking accessors on each inserted entity so later
@@ -3013,7 +3028,7 @@ class context {
         // (insert -> clean, then detached) is transitioned centrally in
         // _reconcileFlushed after the transaction commits — not here.
         const tracker = new EntityTrackerModel();
-        for (const entity of entities) {
+        for (const entity of inserted) {
             try {
                 tracker.attachTrackingTo(entity);
             } catch (attachErr) {
@@ -3028,12 +3043,53 @@ class context {
     }
 
     /**
+     * Make a row that another one carries a row of this context, as add() does,
+     * without tracking it: it is inserted with the row that carries it. False for
+     * a row that is one already.
+     * @private
+     */
+    _adoptCarried(row, def) {
+        if (row.__state !== undefined && !(row.__state === 'insert' && row.__ID == null)) return false;
+        for (const [name, value] of Object.entries({ __entity: def, __name: def.__name, __context: this, __state: 'insert', __dirtyFields: [] })) {
+            Object.defineProperty(row, name, { value, writable: true, enumerable: false, configurable: true });
+        }
+        return true;
+    }
+
+    /**
+     * Run a lifecycle hook of a row: its own method, or the model's when the row
+     * is a plain object. A promise when the row has the hook, else null: a save
+     * without hooks must not wait here. On a context that two callers share, every
+     * wait gives the other one time to commit between this save's statements.
+     * @private
+     * @returns {Promise<void>|null}
+     */
+    _runHook(name, row) {
+        const model = row.__entity && row.__entity[name];
+        const hook = typeof row[name] === 'function' ? row[name] : (model && model.lifecycle === true ? model.method : null);
+        if (typeof hook !== 'function') return null;
+        if (name === 'beforeSave' && row.__state === 'insert') {
+            // What a new row was given, as `.new()` notes it while it is filled in.
+            const has = (key) => { const v = tools.dataValue(row, key); return v !== undefined && typeof v !== 'function'; };
+            const given = Object.keys(row.__entity).filter(key => {
+                const f = row.__entity[key];
+                if (key.startsWith('__') || !f || typeof f !== 'object' || f.lifecycle === true || f.isNavigational) return false;
+                return has(key) || (f.relationshipType === 'belongsTo' && has(f.foreignKey));
+            });
+            Object.defineProperty(row, '__dirtyFields', { value: given, writable: true, enumerable: false, configurable: true });
+        }
+        return (async () => { await hook.call(row); })();
+    }
+
+    /**
      * Insert rows that do not wait for each other's keys.
      *
      * @private
      * @param {Array<object>} entities - Entities to insert
+     * @param {object} unit - The save's unit of work (see _saveWithParents)
      */
-    async _insertWave(entities) {
+    async _insertWave(entities, unit) {
+        entities.forEach(unit.sending);
         if (entities.length === 1) {
             // Single insert - use existing insertManager (already sets ID)
             const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities);
@@ -3112,13 +3168,19 @@ class context {
      *
      * @private
      * @param {Array<object>} entities - Entities to update
+     * @param {object} unit - The save's unit of work (see _saveWithParents)
      */
-    async _processBatchUpdates(entities) {
-        // Execute beforeSave hooks
+    async _processBatchUpdates(entities, unit) {
+        // Execute beforeSave hooks. One may give its row a new parent.
+        let hooksRan = false;
         for (const entity of entities) {
-            if (typeof entity.beforeSave === 'function') {
-                await entity.beforeSave.call(entity);
-            }
+            const hook = this._runHook('beforeSave', entity);
+            if (hook) { hooksRan = true; await hook; }
+        }
+        if (hooksRan) {
+            const parents = [];
+            await joinNewParents(this, entities, (parent) => { parents.push(parent); unit.joined(parent); }, unit.rows.keys());
+            if (parents.length > 0) await this._processBatchInserts(parents, unit);
         }
 
         // Each entity gets its own UPDATE (the engines' "bulk" update was a
@@ -3131,13 +3193,16 @@ class context {
         // `__entity` (double underscore); `_entity` is undefined and would
         // strip nothing, leaving PK/virtual fields in the SET clause.
         for (const currentModel of entities) {
+            unit.sending(currentModel);
             const rowVersionColumn = this._rowVersionColumn(currentModel);
             // The ORM owns the rowVersion column (bumped atomically below). If the
             // app wrote to it, drop it from the SET so it is never assigned twice.
             if (rowVersionColumn && Array.isArray(currentModel.__dirtyFields)) {
                 currentModel.__dirtyFields = currentModel.__dirtyFields.filter(f => f !== rowVersionColumn);
             }
+            const fields = fieldsToWrite(currentModel);
             const cleanCurrentModel = tools.removePrimarykeyandVirtual(currentModel, currentModel.__entity);
+            cleanCurrentModel.__dirtyFields = fields;
             const argu = this._SQLEngine._buildSQLEqualToParameterized(cleanCurrentModel);
 
             if (argu === -1) {
@@ -3172,9 +3237,8 @@ class context {
 
         // Execute afterSave hooks
         for (const entity of entities) {
-            if (typeof entity.afterSave === 'function') {
-                await entity.afterSave.call(entity);
-            }
+            const hook = this._runHook('afterSave', entity);
+            if (hook) await hook;
         }
 
         // Lifecycle state (modified -> clean, then detached) is transitioned
@@ -3190,12 +3254,12 @@ class context {
      * @private
      * @param {Array<object>} entities - Entities to delete
      */
-    async _processBatchDeletes(entities) {
+    async _processBatchDeletes(entities, unit) {
         // Execute beforeDelete hooks
         for (const entity of entities) {
-            if (typeof entity.beforeDelete === 'function') {
-                await entity.beforeDelete.call(entity);
-            }
+            const hook = this._runHook('beforeDelete', entity);
+            if (hook) await hook;
+            unit.sending(entity);
         }
 
         if (entities.length === 1) {
@@ -3269,9 +3333,8 @@ class context {
 
         // Execute afterDelete hooks
         for (const entity of entities) {
-            if (typeof entity.afterDelete === 'function') {
-                await entity.afterDelete.call(entity);
-            }
+            const hook = this._runHook('afterDelete', entity);
+            if (hook) await hook;
         }
     }
 
@@ -3754,8 +3817,8 @@ class context {
             return true;
         }
 
-        // A new row may point at a new parent nobody added (`child.Parent = new
-        // Parent()`): it is saved too, as if it had been added.
+        // A new or changed row may point at a new parent nobody added (`child.Parent =
+        // new Parent()`): it is saved too, as if it had been added.
         const joinParents = async () => {
             const before = joined.length;
             await joinNewParents(this, changeSet, (parent) => joined.push(parent));
@@ -3781,15 +3844,20 @@ class context {
         // (_reconcileFlushed), by ONE uniform rule, rather than being scattered
         // across the per-state batch processors — which is how a delete (never
         // reset to 'track') used to be stranded forever.
-        const captured = [];
         const affectedTables = new Set();
-        const capture = (e) => {
-            captured.push({ entity: e, generation: e.__version || 0, wasDelete: e.__state === 'delete' });
-            if (e.__name) affectedTables.add(e.__name);
+        const unit = {
+            /** Row -> the change this save writes. */
+            rows: new Map(),
+            capture: (e) => {
+                unit.rows.set(e, { generation: e.__version || 0, wasDelete: e.__state === 'delete' });
+                if (e.__name) affectedTables.add(e.__name);
+            },
+            /** A parent that a beforeSave hook brought along joins the unit of work. */
+            joined: (e) => { joined.push(e); changeSet.push(e); unit.capture(e); },
+            /** The row is about to be written: what its hooks changed is part of this save. */
+            sending: (e) => { const row = unit.rows.get(e); if (row) row.generation = e.__version || 0; },
         };
-        changeSet.forEach(capture);
-        // A parent that a beforeSave hook brought along joins the unit of work.
-        const onJoined = (e) => { joined.push(e); changeSet.push(e); capture(e); };
+        changeSet.forEach(unit.capture);
 
         try {
             // Atomicity: wrap the change set in a single transaction so a partial
@@ -3803,7 +3871,7 @@ class context {
                     const sp = this._nextSavepoint('mr_save');
                     await this._SQLEngine.savepoint(sp);
                     try {
-                        await this._processTrackedEntities(changeSet, onJoined);
+                        await this._processTrackedEntities(changeSet, unit);
                         this.__clearErrorHandler();
                         await this._SQLEngine.releaseSavepoint(sp);
                     } catch (error) {
@@ -3812,7 +3880,7 @@ class context {
                     }
                 } else {
                     await this._inOwnTransaction(async () => {
-                        await this._processTrackedEntities(changeSet, onJoined);
+                        await this._processTrackedEntities(changeSet, unit);
                         this.__clearErrorHandler();
                     });
                 }
@@ -3822,7 +3890,7 @@ class context {
                 this._queryCache.invalidateTable(tableName);
             }
 
-            this._reconcileFlushed(captured);
+            this._reconcileFlushed(unit.rows);
             if (this._hasListeners('savedChanges')) {
                 await this._emitAsync('savedChanges', { context: this, entries: this._entriesOf(changeSet) });
             }
@@ -3858,14 +3926,16 @@ class context {
      *       * delete            -> detach from the unit of work (the row is gone;
      *         it never becomes 'track', so it is released on the delete branch).
      *
-     * @param {Array<{entity:object, generation:number, wasDelete:boolean}>} captured
+     * @param {Map<object, {generation:number, wasDelete:boolean}>} rows
      */
-    _reconcileFlushed(captured) {
+    _reconcileFlushed(rows) {
         const detach = [];
-        for (const { entity, generation, wasDelete } of captured) {
+        for (const [entity, { generation, wasDelete }] of rows) {
             forgetParents(entity);
             if ((entity.__version || 0) !== generation) {
                 // A mutation landed during the flush; keep the new pending change.
+                // A new row is in the database now, so what is left to write is an UPDATE.
+                if (entity.__state === 'insert') entity.__state = 'modified';
                 continue;
             }
             if (!wasDelete) {
@@ -4614,9 +4684,13 @@ class context {
 
             // Security: Use Object.keys() instead of for...in to avoid prototype pollution
             for (const fieldName of Object.keys(changes)) {
+                // A foreign key that is not a column of the model itself goes by its navigation's name.
+                const relation = entity.__entity[fieldName] ? null : relationOfColumn(entity.__entity, fieldName);
+                const dirtyName = relation ? relation.field : fieldName;
+                if (relation && !tools.hasAccessor(entity, fieldName)) entity[dirtyName] = changes[fieldName];
                 entity[fieldName] = changes[fieldName];
-                if (!entity.__dirtyFields.includes(fieldName)) {
-                    entity.__dirtyFields.push(fieldName);
+                if (!entity.__dirtyFields.includes(dirtyName)) {
+                    entity.__dirtyFields.push(dirtyName);
                 }
             }
         } else {

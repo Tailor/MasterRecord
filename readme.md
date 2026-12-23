@@ -552,6 +552,19 @@ db.Post.add(Object.assign(new Post(), { title: 'Second', User: user }));
 await db.saveChanges();     // one user, two posts with its key; user.id is set
 ```
 
+A saved row takes another parent the same way: `post.User = otherUser` or `post.user_id = otherUser.id`, then `saveChanges()`.
+What you assign last counts.
+
+A new row can bring its children in a list. They get its key, whatever the child's `belongsTo` is called:
+
+```javascript
+db.User.add(Object.assign(new User(), { name: 'Bob', Posts: [{ title: 'Hello' }] }));
+await db.saveChanges();
+```
+
+With two lists of one table, name the foreign key of each: `Sent(db) { db.hasMany('Message', 'sender_id'); }` and
+`Received(db) { db.hasMany('Message', 'receiver_id'); }`.
+
 `insert()` writes only its own row: give it a saved parent or its key.
 
 ### Field Transformers
@@ -1966,6 +1979,9 @@ try {
 - Hooks can be async (use `async` keyword)
 - Exceptions in `before*` hooks prevent the operation
 - Hooks execute for each entity during batch operations
+- They run for `add()`, `.new()`, `insert()` and `bulkCreate()` alike, for the new parents a save brings along, and for the rows in a
+  new row's lists. `upsert()`, `executeUpdate()` and `bulkUpdate()` run none
+- A change made in `afterSave()` is not saved
 - Access entity state via `this.__state` ('insert', 'modified', 'delete')
 - Access changed fields via `this.__dirtyFields` array
 
