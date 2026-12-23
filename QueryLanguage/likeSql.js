@@ -21,11 +21,12 @@ export function isLikeFunc(func){
  * @param {string} func  like | ilike | not like | not ilike
  * @param {string} arg   a placeholder (?, $n) or a literal from the lambda
  * @param {'sqlite'|'mysql'|'postgres'} db
+ * @param {boolean} [quoted]  arg stood in quotes in the lambda: a text, also when it reads like a placeholder
  */
-export function likeSql(col, func, arg, db){
+export function likeSql(col, func, arg, db, quoted = false){
     const f = func.trim().replace(/\s+/g, ' ').toLowerCase();
     const not = f.startsWith('not ') ? 'NOT ' : '';
-    const value = (arg === '?' || /^\$\d+$/.test(String(arg))) ? arg : `'${tools.escapeSqlLiteral(String(arg))}'`;
+    const value = !quoted && (arg === '?' || /^\$\d+$/.test(String(arg))) ? arg : `'${tools.escapeSqlLiteral(String(arg))}'`;
     // MySQL string literals treat backslash as an escape themselves, so one backslash is written '\\'.
     const esc = db === 'mysql' ? "'\\\\'" : "'\\'";
     return f.endsWith('ilike')

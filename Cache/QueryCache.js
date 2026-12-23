@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import tools from '../Tools.js';
 import { log } from '../logging.js';
 
 /**
@@ -13,6 +14,8 @@ class QueryCache {
         this.enabled = options.enabled !== false;
         this.hitCount = 0;
         this.missCount = 0;
+        this.changes = new Map();                  // table -> how often it changed
+        this.cleared = 0;                          // how often clear() was called
 
         // Start cleanup timer
         this._startCleanupTimer();
@@ -30,8 +33,16 @@ class QueryCache {
             table: tableName
         };
         return crypto.createHash('sha256')
-            .update(JSON.stringify(keyData))
+            .update(tools.keyText(keyData))
             .digest('hex');
+    }
+
+    /**
+     * The state of a table. Take it before the rows are read and give it to
+     * set(): rows read before a change are then not cached after it.
+     */
+    stamp(tableName) {
+        return `${this.cleared}.${this.changes.get(tableName) || 0}`;
     }
 
     /**
@@ -66,8 +77,9 @@ class QueryCache {
     /**
      * Store query result in cache
      */
-    set(cacheKey, data, tableName) {
+    set(cacheKey, data, tableName, stamp) {
         if (!this.enabled) return;
+        if (stamp !== undefined && stamp !== this.stamp(tableName)) return;
 
         // LRU eviction if at capacity
         if (this.cache.size >= this.maxSize) {
@@ -90,6 +102,7 @@ class QueryCache {
      * Called automatically on INSERT/UPDATE/DELETE
      */
     invalidateTable(tableName) {
+        this.changes.set(tableName, (this.changes.get(tableName) || 0) + 1);
         let invalidated = 0;
         for (const [key, entry] of this.cache) {
             if (entry.tableName === tableName) {
@@ -105,6 +118,7 @@ class QueryCache {
      * Clear all cache entries
      */
     clear() {
+        this.cleared++;
         this.cache.clear();
         this.hitCount = 0;
         this.missCount = 0;

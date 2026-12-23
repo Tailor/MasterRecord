@@ -4,6 +4,7 @@
 import MigrationsAssembly from './MigrationsAssembly.js';
 import { createHistoryRepository } from './HistoryRepository.js';
 import HistoryRow from './HistoryRow.js';
+import { PlannedSchema, planOn, statementText } from './plannedSchema.js';
 
 /**
  * Decides which migrations to apply and which to revert (EF `Migrator`).
@@ -203,43 +204,39 @@ class Migrator {
     }
 
     /**
-     * The SQL a migration would run, captured instead of executed.
+     * The SQL a migration would run, written down instead of run. This is
+     * masterrecord's stand-in for EF's MigrationsSqlGenerator.
      *
-     * schema.js issues all DDL/DML through `context._execute`, so swapping that out
-     * records the statements while engine-level introspection (tableExists /
-     * getTableInfo) still reads the real database — the script therefore reflects
-     * what update-database would actually do. This is masterrecord's stand-in for
-     * EF's MigrationsSqlGenerator, which can generate SQL without a connection.
+     * The migration's own context gets an engine that writes nothing to the
+     * database, and answers what the migration asks about tables from `plan`:
+     * the tables as the statements before it leave them (plannedSchema.js).
      */
-    async _captureSql(id, direction) {
+    async _captureSql(id, direction, plan) {
         const file = this.migrationsAssembly.getMigrationFile(id);
         if (!file) throw new Error(`masterrecord: migration '${id}' has no file on disk.`);
         const MigrationCtor = await this._loadMigration(file);
         const instance = new MigrationCtor(this.dependencies.contextCtor);
         const mctx = (instance && instance.context) ? instance.context : this.context;
         const tableObj = await this._tableObject();
-
         const captured = [];
-        const fmt = (q, p) => {
-            const text = String(q).replace(/\s+/g, ' ').trim().replace(/;$/, '');
-            return (p && p.length) ? `${text}; -- params: ${JSON.stringify(p)}` : `${text};`;
-        };
-        const patch = (c) => {
-            const orig = c._execute;
-            c._execute = (q, p) => { captured.push(fmt(q, p)); return Promise.resolve({ changes: 0, rowCount: 0, affectedRows: 0 }); };
-            return () => { c._execute = orig; };
-        };
-        const restores = [patch(mctx)];
-        if (mctx !== this.context) restores.push(patch(this.context));
         try {
-            if (direction === 'down') await instance.down(tableObj);
-            else await instance.up(tableObj);
-            if (typeof instance.finalize === 'function') await instance.finalize();
+            if (typeof instance._ensureReady === 'function') await instance._ensureReady();
+            else await mctx._ensureReady();
+            const restore = planOn(mctx, plan, (sql, params) => captured.push(statementText(sql, params, plan.dialect)));
+            try {
+                if (direction === 'down') await instance.down(tableObj);
+                else await instance.up(tableObj);
+                if (typeof instance.finalize === 'function') await instance.finalize();
+                await plan.settled();
+            } finally {
+                restore();
+            }
+        } catch (e) {
+            throw new Error(`masterrecord: migration '${id}' cannot be written as a script: ${e.message}`, { cause: e });
         } finally {
-            for (const r of restores) r();
-        }
-        if (mctx !== this.context && typeof mctx.close === 'function') {
-            try { await mctx.close(); } catch (_) { /* best-effort teardown */ }
+            if (mctx !== this.context && typeof mctx.close === 'function') {
+                try { await mctx.close(); } catch (_) { /* best-effort teardown */ }
+            }
         }
         return captured;
     }
@@ -272,9 +269,12 @@ class Migrator {
 
         const plan = this.populateMigrations(applied, toMigration);
         const lines = [];
+        const fromEmpty = !appliedMigrations && (!fromMigration || String(fromMigration) === Migrator.InitialDatabase);
+        await this.context._ensureReady();
+        const planned = new PlannedSchema(this.context, { empty: fromEmpty });
 
         // EF emits the history-table bootstrap when scripting from an empty database.
-        if (!appliedMigrations && (!fromMigration || String(fromMigration) === Migrator.InitialDatabase)) {
+        if (fromEmpty || (appliedMigrations && !(await this.historyRepository.exists()))) {
             lines.push(this.historyRepository.getCreateIfNotExistsScript().replace(/;?$/, ';'));
             lines.push('');
         }
@@ -284,7 +284,7 @@ class Migrator {
         for (const id of plan.migrationsToRevert) {
             lines.push(`-- Migration: ${id} (down)`);
             if (idempotent) lines.push(this.historyRepository.getBeginIfExistsScript(id));
-            lines.push(...await this._captureSql(id, 'down'));
+            lines.push(...await this._captureSql(id, 'down', planned));
             lines.push(this.historyRepository.getDeleteScript(id).replace(/;?$/, ';'));
             if (idempotent) lines.push(endIf);
             lines.push('');
@@ -292,7 +292,7 @@ class Migrator {
         for (const id of plan.migrationsToApply) {
             lines.push(`-- Migration: ${id}`);
             if (idempotent) lines.push(this.historyRepository.getBeginIfNotExistsScript(id));
-            lines.push(...await this._captureSql(id, 'up'));
+            lines.push(...await this._captureSql(id, 'up', planned));
             // A literal INSERT, not a parameterized one: a script has to be runnable
             // as-is by a DBA, and '?' placeholders are not.
             lines.push(this.historyRepository.getInsertScript(

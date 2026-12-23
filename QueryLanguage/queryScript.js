@@ -349,6 +349,7 @@ class queryScript{
                         expre.func = (expre.negate === true ? "not " : "") + part.name;
                         delete expre.negate;
                         expre.arg = unquoted(part.query);
+                        if(expre.arg !== part.query) expre.quoted = true;
                         expre.isFunction = true;
                     }
 
@@ -419,13 +420,17 @@ class queryScript{
             if(cm) argColumn = cm[1];
             else if(isCondition) assertLiteral(arg, segment);
         }
+        let quoted = false;
         if(arg === "true" || arg === "false"){
             arg = arg === "true";
         }
         else if(arg && arg.charAt(0) === arg.charAt(arg.length - 1) && (arg.charAt(0) === "'" || arg.charAt(0) === '"')){
             arg = arg.slice(1, -1);
+            quoted = true;
         }
         const exprObj = { field: fields[0], func: func.toLowerCase(), arg };
+        // 'null' and '?' in quotes are texts: without this the engine reads them as no value and as a placeholder.
+        if(quoted){ exprObj.quoted = true; }
         if(argColumn){ exprObj.argColumn = argColumn; }
         // getFunctionsInQuery() wrote a call such as r.team.any(…) as r.team.func.
         if(fields.length > 1 && fields[fields.length - 1] === 'func'){ exprObj.call = true; }

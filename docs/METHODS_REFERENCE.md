@@ -192,7 +192,7 @@ A row of a query, and a new row once it is saved, has these methods.
 | `await row.delete()` | Mark it for deletion and save |
 | `await row.reload()` | Read the columns again; unsaved changes are gone |
 | `row.clone()` | A new row with the same columns, without the key; it is saved with the next save |
-| `row.toObject({ includeRelationships, depth })` | A plain object with the columns and the relations. Only the relations that are loaded, see [Entity serialization](../readme.md#toobjectoptions). A foreign key made by `belongsTo()` is not in it: read `row.author_id` |
+| `row.toObject({ includeRelationships, depth })` | A plain object with the columns and the relations, `depth` relations deep (1; `0` gives the columns only). Only the relations that are loaded, see [Entity serialization](../readme.md#toobjectoptions). A foreign key made by `belongsTo()` is not in it: read `row.author_id` |
 | `row.toJSON()` | `toObject()` without relations, used by `JSON.stringify()` |
 
 ### More context methods
@@ -229,9 +229,9 @@ pool, logging and retries.
 
 | Method | Description |
 |--------|-------------|
-| `await ctx.database.ensureCreated()` / `ensureDeleted()` | Create the database and all tables when it has none; drop the database |
+| `await ctx.database.ensureCreated()` / `ensureDeleted()` | Create the database and all tables when it has none; drop the database. One after the other on the same context gives an empty database (on SQLite since 1.58.0) |
 | `await ctx.database.hasTables()` / `canConnect()` | Is there a table? Does the database answer? |
-| `await ctx.database.generateCreateScript()` | The SQL that `ensureCreated()` would run |
+| `await ctx.database.generateCreateScript()` | The SQL that `ensureCreated()` would run, with the indexes (1.58.0; before, without them) |
 | `await ctx.database.migrate([target], { migrationsPath })` | Apply what is pending, or go up or down to a migration; `'0'` undoes all |
 | `getMigrations()` / `getPendingMigrations()` / `getAppliedMigrations()` / `getAppliedMigrationRows()` | Which migrations there are, wait, and ran (and when) |
 | `generateMigrationScript({ from, to, idempotent })` | The SQL of migrations, without running them |
@@ -253,7 +253,7 @@ The rest of `ctx.database` (reading the schema, locks, plans) is in the table ab
 | Reading and writing | `get(fn)`, `set(fn)`, `transform({ toDatabase, fromDatabase })`, `virtual()` (not a column) |
 | Indexes | `unique()`, `index([name])`, and `static compositeIndexes = [...]` on the class |
 | Checks | `required()`, `email()`, `minLength(n)`, `maxLength(n)`, `pattern(regex)`, `min(n)`, `max(n)`, `custom(fn)`, each with a message of your own |
-| Relations | `belongsTo(entity, [foreignKey])`, `hasOne(entity, [foreignKey])`, `hasMany(entity, [foreignKey])`, `hasManyThrough(joinEntity, [foreignKey])`, `manyToMany(entity, options)`, then `lazyLoadingOff()`. On the `belongsTo()`, which makes the foreign key: `onDelete('cascade' \| 'restrict' \| 'setNull' \| 'noAction')`, `stopCascadeOnDelete()`, `excludeForeignKeyFromMigrations()` |
+| Relations | `belongsTo(entity, [foreignKey])`, `hasOne(entity, [foreignKey])`, `hasMany(entity, [foreignKey])`, `hasManyThrough(joinEntity, [foreignKey])`, `manyToMany(entity, options)`, then `lazyLoadingOff()`. On the `belongsTo()`, which makes the foreign key: `onDelete('cascade' \| 'restrict' \| 'setNull' \| 'noAction')`, `stopCascadeOnDelete()`, `excludeForeignKeyFromMigrations()`. `stopCascadeOnDelete()` can also stand on the `hasMany()` or `hasOne()` (1.58.0) |
 | Hooks | `beforeSave()`, `afterSave()`, `beforeDelete()`, `afterDelete()` as methods of the class |
 
 A `belongsTo()` and a `hasOne()` are required until you add `nullable()`.
@@ -288,6 +288,7 @@ Next to these a condition can hold: `==`, `!=`, `<`, `<=`, `>`, `>=` between a c
 `null` or another column of the row; `+`, `-` and `*` over them (1.37.0); `&&`, `||`, `!` and brackets. Anything else, such as
 `u.email.toLowerCase()`, throws: a condition is read as text and never run as JavaScript. For the same reason a variable cannot stand in it: `u => u.name == name`
 throws (1.55.0). Write `$$` and pass the variable. Numbers, quoted text, `true`, `false` and `null` can stand in it.
+Quoted text is always that text: `r.name == 'null'` looks for the word, `r.name == null` for rows without a name (1.58.0). A value for `$$` can be a BigInt (1.58.0).
 
 Conditions may nest to any depth: `a && (b || (c && !(d || e)))` (1.46.0). Precedence is JavaScript's: `!`, then `&&`, then `||`. As in SQL, a comparison with a `null` column is neither true nor false, so `!(u.age == $$)` leaves out rows whose `age` is null, like `u.age != $$`.
 

@@ -20,7 +20,6 @@ class MySQLEngine {
         this.pool = null;
         this.db = null;
         this.dbType = 'mysql';
-        this.unsupportedWords = ["order"];
         // The open transaction, or null: { conn, followed, ended }. Its connection
         // runs every statement of the code inside it (see transactionFlow.js).
         this._txn = null;
@@ -190,10 +189,6 @@ class MySQLEngine {
      */
     async insert(queryObject) {
         const sqlObject = this._buildSQLInsertObjectParameterized(queryObject, queryObject.__entity);
-        if (sqlObject === -1) {
-            throw new Error('INSERT failed: No columns to insert');
-        }
-
         const query = `INSERT INTO \`${sqlObject.tableName}\` (${sqlObject.columns}) VALUES (${sqlObject.placeholders})`;
         const result = await this._runWithParams(query, sqlObject.params);
 
@@ -231,7 +226,7 @@ class MySQLEngine {
         const groups = [];
         let lastKey;
         for (const row of rows) {
-            const key = `${row.sql.tableName}\u0000${row.sql.columns}`;
+            const key = `${row.sql.tableName}\u0000${row.sql.columns}\u0000${row.sql.params.length}`;
             if (groups.length === 0 || key !== lastKey) {
                 groups.push([]);
                 lastKey = key;
@@ -667,7 +662,7 @@ class MySQLEngine {
                 const isNull = expr.negate === true;
                 return `${ent}.\`${field}\` is ${isNull ? '' : 'not '}null`;
             }
-            if (arg === "null") {
+            if (arg === "null" && !expr.quoted) {
                 if (func === "=") func = "is";
                 if (func === "!=") func = "is not";
                 tools.assertSafeOperator(func);
@@ -685,13 +680,13 @@ class MySQLEngine {
                 return `${ent}.${$that._qi(field)} ${func} ${ent}.${$that._qi(expr.argColumn)}`;
             }
             if(isLikeFunc(func)){
-                return likeSql(`${ent}.${$that._qi(field)}`, func, arg, 'mysql');
+                return likeSql(`${ent}.${$that._qi(field)}`, func, arg, 'mysql', expr.quoted);
             }
             if (func === "IN" || func === "NOT IN") {
                 return `${ent}.${$that._qi(field)} ${func} ${$that._withSubqueries(arg, query)}`;
             }
             tools.assertSafeOperator(func);
-            const isPlaceholder = (arg === '?');
+            const isPlaceholder = (arg === '?' && !expr.quoted);
             if (isPlaceholder) {
                 return `${ent}.${$that._qi(field)} ${func} ${arg}`;
             }
@@ -730,7 +725,6 @@ class MySQLEngine {
 
     getEntityList(entity) {
         const entitiesList = [];
-        const $that = this;
 
         for (const ent in entity) {
             if (!ent.startsWith("_")) {
@@ -740,26 +734,14 @@ class MySQLEngine {
                 }
                 if (!entity[ent].foreignKey) {
                     if (entity[ent].relationshipTable) {
-                        if ($that.chechUnsupportedWords(entity[ent].relationshipTable)) {
-                            entitiesList.push(`'${entity[ent].relationshipTable}'`);
-                        } else {
-                            entitiesList.push(entity[ent].relationshipTable);
-                        }
+                        entitiesList.push(entity[ent].relationshipTable);
                     } else {
-                        if ($that.chechUnsupportedWords(ent)) {
-                            entitiesList.push(`'${ent}'`);
-                        } else {
-                            entitiesList.push(ent);
-                        }
+                        entitiesList.push(ent);
                     }
                 } else {
                     if (entity[ent].relationshipType === "belongsTo") {
                         const name = entity[ent].foreignKey;
-                        if ($that.chechUnsupportedWords(name)) {
-                            entitiesList.push(`'${name}'`);
-                        } else {
-                            entitiesList.push(name);
-                        }
+                        entitiesList.push(name);
                     }
                 }
             }
@@ -769,22 +751,12 @@ class MySQLEngine {
         try {
             const pk = this.getPrimarykey(entity);
             if (pk) {
-                const hasPk = entitiesList.indexOf(pk) !== -1 || entitiesList.indexOf(`\`${pk}\``) !== -1;
+                const hasPk = entitiesList.indexOf(pk) !== -1;
                 if (!hasPk) { entitiesList.unshift(pk); }
             }
         } catch (_) { /* ignore */ }
 
         return entitiesList;
-    }
-
-    chechUnsupportedWords(word) {
-        for (const item in this.unsupportedWords) {
-            const text = this.unsupportedWords[item];
-            if (text === word) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**
@@ -1008,17 +980,16 @@ class MySQLEngine {
             }
         }
 
-        if (columnNames.length > 0) {
-            const placeholders = params.map(() => '?').join(', ');
-            return {
-                tableName: modelEntity.__name,
-                columns: columnNames.join(', '),
-                placeholders: placeholders,
-                params: params
-            };
-        } else {
-            return -1;
+        // Nothing is given: the row takes the defaults of its columns.
+        if (columnNames.length === 0) {
+            return { tableName: modelEntity.__name, columns: $that._qi(tools.columnOfEmptyRow(modelEntity)), placeholders: 'DEFAULT', params };
         }
+        return {
+            tableName: modelEntity.__name,
+            columns: columnNames.join(', '),
+            placeholders: params.map(() => '?').join(', '),
+            params: params
+        };
     }
 
     _buildDeleteObject(currentModel) {
@@ -1076,17 +1047,18 @@ class MySQLEngine {
                     console.warn(`⚠️  Field ${entityName}.${fieldName}: Auto-converting boolean ${value} to integer ${value ? 1 : 0}`);
                     return value ? 1 : 0;
                 }
-                throw new Error(`Type mismatch for ${entityName}.${fieldName}: Expected integer, got ${actualType} with value ${JSON.stringify(value)}`);
+                if (actualType === 'bigint') return value;
+                throw new Error(`Type mismatch for ${entityName}.${fieldName}: Expected integer, got ${actualType} with value ${tools.preview(value)}`);
 
             case "string":
                 if (actualType === 'string') {
                     return value;
                 }
-                if (['number', 'boolean'].includes(actualType)) {
+                if (['number', 'boolean', 'bigint'].includes(actualType)) {
                     console.warn(`⚠️  Field ${entityName}.${fieldName}: Auto-converting ${actualType} ${value} to string "${String(value)}"`);
                     return String(value);
                 }
-                throw new Error(`Type mismatch for ${entityName}.${fieldName}: Expected string, got ${actualType} with value ${JSON.stringify(value)}`);
+                throw new Error(`Type mismatch for ${entityName}.${fieldName}: Expected string, got ${actualType} with value ${tools.preview(value)}`);
 
             case "boolean":
             case "bool":
@@ -1106,7 +1078,7 @@ class MySQLEngine {
                 if (actualType === 'string' || actualType === 'number') {
                     return value;
                 }
-                throw new Error(`Type mismatch for ${entityName}.${fieldName}: Expected time (string/number), got ${actualType} with value ${JSON.stringify(value)}`);
+                throw new Error(`Type mismatch for ${entityName}.${fieldName}: Expected time (string/number), got ${actualType} with value ${tools.preview(value)}`);
 
             default:
                 if (actualType === 'object') {
@@ -1304,7 +1276,7 @@ class MySQLEngine {
             const valueType = (value === null) ? 'null' : (value === undefined ? 'undefined' : typeof value);
             let preview;
             try {
-                preview = (value === null || value === undefined) ? String(value) : JSON.stringify(value);
+                preview = (value === null || value === undefined) ? String(value) : tools.preview(value);
             } catch (_) {
                 preview = '[unserializable]';
             }

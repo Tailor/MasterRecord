@@ -528,6 +528,7 @@ class Migrations{
         });
     }
 
+    /** Write the snapshot; returns what the file holds. */
     createSnapShot(snap){
         // Place migrations alongside the Context file by default:
         // <ContextDir>/db/migrations/<context>_contextSnapShot.json
@@ -581,6 +582,7 @@ class Migrations{
         try{
             fs.writeFileSync(snapshotPath, jsonContent);
             console.log(`✓ Snapshot created at: ${snapshotPath}`);
+            return JSON.parse(jsonContent);
         }catch (e){
             console.log("Cannot write file ", e);
             throw e;

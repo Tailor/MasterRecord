@@ -84,4 +84,27 @@ for (const eng of engines('to-object')) {
         assert.equal(JSON.parse(JSON.stringify(author)).name, 'Ann');
         assert.equal(author.toObject().id, author.id);
     });
+
+    test(`[${eng.name}] depth says how many relations deep the object goes`, eng.opts, async () => {
+        const { db, Context } = await eng.open([ToAuthor, ToPost, ToTag]);
+        const author = db.ToAuthor.new();
+        author.name = 'Ann';
+        await db.saveChanges();
+        const post = db.ToPost.new();
+        post.title = 'First';
+        post.ToAuthor = author;
+        const tag = db.ToTag.new();
+        tag.word = 'red';
+        await db.saveChanges();
+        db.linkNavigation(post, 'ToTags', tag);
+        await db.saveChanges();
+        const [row] = await new Context().ToAuthor.include(a => a.ToPosts).thenInclude('p => p.ToTags').toList();
+        const columns = { id: author.id, name: 'Ann' };
+        const first = { id: post.id, title: 'First' };
+        assert.deepEqual(row.toObject({ depth: 0 }), columns);
+        assert.deepEqual(row.toObject({ depth: 1 }), { ...columns, ToPosts: [first] });
+        assert.deepEqual(row.toObject(), { ...columns, ToPosts: [first] }, 'one level when nothing is said');
+        assert.deepEqual(row.toObject({ depth: 2 }), { ...columns, ToPosts: [{ ...first, ToTags: [{ id: tag.id, word: 'red' }] }] });
+        assert.deepEqual(row.toObject({ depth: Infinity }), row.toObject({ depth: 2 }));
+    });
 }

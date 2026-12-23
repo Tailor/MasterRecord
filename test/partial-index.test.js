@@ -41,8 +41,8 @@ const single = { tableName: 'Setting', columnName: 'scope_id', indexName: 'one_d
 // ---- builder output ----
 test('SQLite emits a partial UNIQUE index (composite + single)', () => {
     const q = new SQLiteQuery();
-    assert.match(q.createCompositeIndex(idx), /CREATE UNIQUE INDEX IF NOT EXISTS one_default ON Setting\(scope_id\) WHERE is_default = 1/);
-    assert.match(q.createIndex(single), /CREATE UNIQUE INDEX IF NOT EXISTS one_default ON Setting\(scope_id\) WHERE is_default = 1/);
+    assert.match(q.createCompositeIndex(idx), /CREATE UNIQUE INDEX IF NOT EXISTS \[one_default\] ON \[Setting\]\(\[scope_id\]\) WHERE is_default = 1/);
+    assert.match(q.createIndex(single), /CREATE UNIQUE INDEX IF NOT EXISTS \[one_default\] ON \[Setting\]\(\[scope_id\]\) WHERE is_default = 1/);
 });
 
 test('Postgres emits a partial UNIQUE index (quoted) ', () => {

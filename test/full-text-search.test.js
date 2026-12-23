@@ -62,7 +62,7 @@ test('SQLite createFullTextIndex emits FTS5 virtual table + sync triggers', () =
     });
     // Virtual table with external content
     assert.match(stmts[0], /CREATE VIRTUAL TABLE IF NOT EXISTS \[MemoryDoc_fts\] USING fts5/);
-    assert.match(stmts[0], /title, body/);
+    assert.match(stmts[0], /\[title\], \[body\]/);
     assert.match(stmts[0], /content=\[MemoryDoc\]/);
     assert.match(stmts[0], /content_rowid=id/);
     // Three sync triggers (AFTER INSERT, DELETE, UPDATE)

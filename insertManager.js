@@ -3,6 +3,7 @@ import tools from './Tools.js';
 import queryScript from './QueryLanguage/queryScript.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
 import { isKey, isSavedRow, linkToOwner, parentRelations, takeParentKey } from './parentLinks.js';
+import { noteGiven, noteSent } from './Entity/sentValues.js';
 
 // Constants
 const TIMESTAMP_FIELDS = {
@@ -167,6 +168,7 @@ class InsertManager {
             });
         }
 
+        noteSent(currentModel);     // an edit from here on is not in this INSERT
         return cleanCurrentModel;
     }
 
@@ -203,7 +205,10 @@ class InsertManager {
         const row = rows && rows[0];
         if (!row) return;
         for (const col of computedCols) {
-            if (row[col] !== undefined) currentModel[col] = row[col];
+            if (row[col] === undefined) continue;
+            if (!modelEntity[col].computedSql && !isUnset(tools.dataValue(currentModel, col))) continue;    // given while the default was read
+            currentModel[col] = row[col];
+            noteGiven(currentModel, col);
         }
     }
 

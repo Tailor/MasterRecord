@@ -108,7 +108,7 @@ test('SQLite createTable for "text" column emits TEXT (regression for missing ca
         body: { name: 'body', type: 'text', nullable: true },
     };
     const sql = q.createTable(table);
-    assert.match(sql, /\bbody\s+TEXT\b/i, `SQLite should emit "body TEXT"; got ${sql}`);
+    assert.match(sql, /\[body\]\s+TEXT\b/i, `SQLite should emit "body TEXT"; got ${sql}`);
     assert.doesNotMatch(sql, /undefined/, 'SQLite must not emit "undefined" as a type');
 });
 
@@ -119,7 +119,7 @@ test('SQLite createTable for "mediumtext" emits TEXT', () => {
         body: { name: 'body', type: 'mediumtext', nullable: true },
     };
     const sql = q.createTable(table);
-    assert.match(sql, /\bbody\s+TEXT\b/i);
+    assert.match(sql, /\[body\]\s+TEXT\b/i);
     assert.doesNotMatch(sql, /MEDIUMTEXT/i, 'SQLite has no MEDIUMTEXT type');
 });
 
@@ -130,7 +130,7 @@ test('SQLite createTable for "longtext" emits TEXT', () => {
         body: { name: 'body', type: 'longtext', nullable: true },
     };
     const sql = q.createTable(table);
-    assert.match(sql, /\bbody\s+TEXT\b/i);
+    assert.match(sql, /\[body\]\s+TEXT\b/i);
     assert.doesNotMatch(sql, /LONGTEXT/i, 'SQLite has no LONGTEXT type');
 });
 
@@ -159,9 +159,9 @@ test('SQLite end-to-end: entity with text/mediumtext/longtext creates table with
     const ctx = new TextCtx();
     const q = new SQLiteQuery();
     const sql = q.createTable(ctx.Document.__entity);
-    assert.match(sql, /\bsmall\s+TEXT\b/i);
-    assert.match(sql, /\bmedium\s+TEXT\b/i);
-    assert.match(sql, /\blarge\s+TEXT\b/i);
+    assert.match(sql, /\[small\]\s+TEXT\b/i);
+    assert.match(sql, /\[medium\]\s+TEXT\b/i);
+    assert.match(sql, /\[large\]\s+TEXT\b/i);
     assert.doesNotMatch(sql, /undefined/);
     await ctx.close();
 });

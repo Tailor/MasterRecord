@@ -28,7 +28,7 @@ function loadedRelation(row, field) {
  */
 export function toObject(options = {}) {
     const includeRelationships = options.includeRelationships !== false;
-    const depth = options.depth || 1;
+    const depth = options.depth ?? 1;
     const visited = options._visited || new WeakSet();
     // Two rows that refer to each other: stop at the one already seen.
     if (visited.has(this)) return { __circular: true, __entityName: this.__name, id: this[this.__primaryKey] };

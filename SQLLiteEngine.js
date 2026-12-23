@@ -14,7 +14,9 @@ import { filterSql, ownParams, isRanked } from './QueryLanguage/filterSql.js';
 
 class SQLLiteEngine {
 
-    unsupportedWords = ["order"]
+    /** The name of a column in brackets, so that one named order or group is a name and no SQL word. */
+    _q(name){ return `[${name}]`; }
+
 
     async update(query){
         // Security: ONLY use parameterized queries - no fallback to string concatenation
@@ -155,10 +157,9 @@ class SQLLiteEngine {
     async insert(queryObject){
         // Use NEW SECURE parameterized version
         const sqlObject = this._buildSQLInsertObjectParameterized(queryObject, queryObject.__entity);
-        if(sqlObject === -1){
-            throw new Error('INSERT failed: No columns to insert');
-        }
-        const query = `INSERT INTO [${sqlObject.tableName}] (${sqlObject.columns})
+        const query = sqlObject.params.length === 0
+            ? `INSERT INTO [${sqlObject.tableName}] DEFAULT VALUES`
+            : `INSERT INTO [${sqlObject.tableName}] (${sqlObject.columns})
         VALUES (${sqlObject.placeholders})`;
         const queryObj = this._runWithParams(query, sqlObject.params);
         const open = {
@@ -382,7 +383,7 @@ class SQLLiteEngine {
             const entity = this.getEntity(query.parentName, query.entityMap);
             if(query.count){
                 if(query.count !== "none"){
-                    return `COUNT(${entity}.${query.count.selectFields[0]})`
+                    return `COUNT(${entity}.${this._q(query.count.selectFields[0])})`
                 }
                 else{
                     return `COUNT(*)`
@@ -484,7 +485,7 @@ class SQLLiteEngine {
             const entityAlias = this.getEntity(query.parentName, query.entityMap);
             const fieldList = [];
             for (const item in orderByEntity.selectFields) {
-                fieldList.push(`${entityAlias}.${orderByEntity.selectFields[item]} ${orderByType}`);
+                fieldList.push(`${entityAlias}.${this._q(orderByEntity.selectFields[item])} ${orderByType}`);
             };
             strQuery = "ORDER BY";
             strQuery += ` ${fieldList.join(', ')}`;
@@ -496,7 +497,7 @@ class SQLLiteEngine {
             const entityAlias = this.getEntity(query.parentName, query.entityMap);
             const extra = thenBy.map(t => {
                 if (entity && !entity[t.field]) throw new Error(`Invalid ORDER BY field: ${t.field} not found in ${entity.__name || 'entity'}`);
-                return `${entityAlias}.${t.field} ${t.dir === 'DESC' ? 'DESC' : 'ASC'}`;
+                return `${entityAlias}.${this._q(t.field)} ${t.dir === 'DESC' ? 'DESC' : 'ASC'}`;
             });
             strQuery = strQuery ? `${strQuery}, ${extra.join(', ')}` : `ORDER BY ${extra.join(', ')}`;
         }
@@ -606,6 +607,7 @@ class SQLLiteEngine {
                     field = item.fields[1];
                 }
             }
+            const col = `${ent}.${$that._q(field)}`;
             let func = expr.func;
             const arg = expr.arg;
             if((!func && typeof arg === 'undefined')){
@@ -614,44 +616,44 @@ class SQLLiteEngine {
             // Bare field or !field: interpret as IS [NOT] NULL for SQLite
             if(func === 'exists' && typeof arg === 'undefined'){
                 const isNull = expr.negate === true; // '!field' -> IS NULL
-                return `${ent}.${field}  is ${isNull ? '' : 'not '}null`;
+                return `${col} is ${isNull ? '' : 'not '}null`;
             }
-            if(arg === "null"){
+            if(arg === "null" && !expr.quoted){
                 if(func === "=") func = "is";
                 if(func === "!=") func = "is not";
                 tools.assertSafeOperator(func);
-                return `${ent}.${field}  ${func} ${arg}`;
+                return `${col} ${func} ${arg}`;
             }
             if(expr.func === 'arith' && expr.arith){
                 // b.used + b.held + $$ <= b.limit: arithmetic over this row's columns.
-                const sql = arithSql(expr.arith, (c) => `${ent}.[${c}]`);
+                const sql = arithSql(expr.arith, (c) => `${ent}.${$that._q(c)}`);
                 return expr.arith.negate ? `NOT (${sql})` : sql;
             }
             if(expr.argColumn){
                 // r.used < r.limit: compare two columns of the same row.
                 if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(expr.argColumn)) throw new Error(`masterrecord: '${expr.argColumn}' is not a column name.`);
                 tools.assertSafeOperator(func);
-                return `${ent}.${field}  ${func} ${ent}.[${expr.argColumn}]`;
+                return `${col} ${func} ${ent}.${$that._q(expr.argColumn)}`;
             }
             if(isLikeFunc(func)){
-                return likeSql(`${ent}.${field}`, func, arg, 'sqlite');
+                return likeSql(col, func, arg, 'sqlite', expr.quoted);
             }
             if(func === "IN" || func === "NOT IN"){
-                return `${ent}.${field}  ${func} ${$that._withSubqueries(arg, query)}`;
+                return `${col} ${func} ${$that._withSubqueries(arg, query)}`;
             }
             tools.assertSafeOperator(func);
             // Check if arg is a parameterized placeholder (? for MySQL/SQLite, $1/$2/etc for Postgres)
-            const isPlaceholder = (arg === '?' || /^\$\d+$/.test(arg));
+            const isPlaceholder = !expr.quoted && (arg === '?' || /^\$\d+$/.test(arg));
             if(isPlaceholder){
                 // Don't quote placeholders - they must remain as bare ? or $1
-                return `${ent}.${field}  ${func} ${arg}`;
+                return `${col} ${func} ${arg}`;
             }
             if(typeof arg === 'boolean'){
-                return `${ent}.${field}  ${func} ${booleanSql(arg, mainQuery[field], 'sqlite')}`;
+                return `${col} ${func} ${booleanSql(arg, mainQuery[field], 'sqlite')}`;
             }
             // Literal (inline lambda constant). Escape the single quote so a
             // value containing `'` can't break out of the string literal.
-            return `${ent}.${field}  ${func} '${tools.escapeSqlLiteral(arg)}'`;
+            return `${col} ${func} '${tools.escapeSqlLiteral(arg)}'`;
         }
 
         return groupSql(exprs, exprToSql);
@@ -676,14 +678,14 @@ class SQLLiteEngine {
         const $that = this;
         if(query.select){
             for (const item in query.select.selectFields) {
-                arr.push(`${$that.getEntity(entity.__name, query.entityMap)}.${query.select.selectFields[item]}`);
+                arr.push(`${$that.getEntity(entity.__name, query.entityMap)}.${$that._q(query.select.selectFields[item])}`);
             };
 
         }
         else{
             const entityList = this.getEntityList(entity);
             for (const item in entityList) {
-                arr.push(`${$that.getEntity(entity.__name, query.entityMap)}.${entityList[item]}`);
+                arr.push(`${$that.getEntity(entity.__name, query.entityMap)}.${$that._q(entityList[item])}`);
             };
         }
         return `${select} ${arr.join(', ')} `;
@@ -717,7 +719,6 @@ class SQLLiteEngine {
  // return a list of entity names and skip foreign keys and underscore.
  getEntityList(entity){
     const entitiesList = [];
-    const $that = this;
     for (const ent in entity) {
             if(!ent.startsWith("_")){
                 // Skip lifecycle hooks - they are not database columns
@@ -726,34 +727,17 @@ class SQLLiteEngine {
                 }
                 if(!entity[ent].foreignKey){
                     if(entity[ent].relationshipTable){
-                        if($that.chechUnsupportedWords(entity[ent].relationshipTable)){
-                            entitiesList.push(`'${entity[ent].relationshipTable}'`);
-                        }
-                        else{
-                            entitiesList.push(entity[ent].relationshipTable);
-                        }
+                        entitiesList.push(entity[ent].relationshipTable);
                     }
                     else{
-                        if($that.chechUnsupportedWords(ent)){
-                            entitiesList.push(`'${ent}'`);
-                        }
-                        else{
-                            entitiesList.push(ent);
-                        }
+                        entitiesList.push(ent);
                     }
                 }
                 else{
                     
                     if(entity[ent].relationshipType === "belongsTo"){
                         const name = entity[ent].foreignKey;
-                        if($that.chechUnsupportedWords(name)){
-                            entitiesList.push(`'${name}'`);
-                            //entitiesList.push(`'${ent}'`);
-                        }
-                        else{
-                            entitiesList.push(name);
-                            //entitiesList.push(ent);
-                        }
+                        entitiesList.push(name);
                     }
                     
                 }
@@ -763,22 +747,12 @@ class SQLLiteEngine {
     try{
         const pk = this.getPrimarykey(entity);
         if(pk){
-            const hasPk = entitiesList.indexOf(pk) !== -1 || entitiesList.indexOf(`[${pk}]`) !== -1 || entitiesList.indexOf(`'${pk}'`) !== -1;
+            const hasPk = entitiesList.indexOf(pk) !== -1;
             if(!hasPk){ entitiesList.unshift(pk); }
         }
     }catch(_){ /* ignore */ }
     return entitiesList
 }
-    chechUnsupportedWords(word){
-        for (const item in this.unsupportedWords) {
-            const text = this.unsupportedWords[item];
-            if(text === word){
-                return true
-            }
-        }
-        return false;
-    }
-
     async startTransaction(options = {}){
         // Prevent nested transactions (SQLite limitation). lock: BEGIN DEFERRED
         // (default) | IMMEDIATE (take the write lock now) | EXCLUSIVE. A SQLite
@@ -1157,7 +1131,8 @@ class SQLLiteEngine {
                     console.warn(`⚠️  Field ${entityName}.${fieldName}: Auto-converting boolean ${value} to integer ${value ? 1 : 0}`);
                     return value ? 1 : 0;
                 }
-                throw new Error(`Type mismatch for ${entityName}.${fieldName}: Expected integer, got ${actualType} with value ${JSON.stringify(value)}`);
+                if(actualType === 'bigint') return value;
+                throw new Error(`Type mismatch for ${entityName}.${fieldName}: Expected integer, got ${actualType} with value ${tools.preview(value)}`);
 
             case "string":
                 // Coerce to string
@@ -1165,11 +1140,11 @@ class SQLLiteEngine {
                     return value;
                 }
                 // Allow auto-conversion from primitives
-                if(['number', 'boolean'].includes(actualType)){
+                if(['number', 'boolean', 'bigint'].includes(actualType)){
                     console.warn(`⚠️  Field ${entityName}.${fieldName}: Auto-converting ${actualType} ${value} to string "${String(value)}"`);
                     return String(value);
                 }
-                throw new Error(`Type mismatch for ${entityName}.${fieldName}: Expected string, got ${actualType} with value ${JSON.stringify(value)}`);
+                throw new Error(`Type mismatch for ${entityName}.${fieldName}: Expected string, got ${actualType} with value ${tools.preview(value)}`);
 
             case "boolean":
             case "bool":
@@ -1190,7 +1165,7 @@ class SQLLiteEngine {
                 if(actualType === 'string' || actualType === 'number'){
                     return value;
                 }
-                throw new Error(`Type mismatch for ${entityName}.${fieldName}: Expected time (string/number), got ${actualType} with value ${JSON.stringify(value)}`);
+                throw new Error(`Type mismatch for ${entityName}.${fieldName}: Expected time (string/number), got ${actualType} with value ${tools.preview(value)}`);
 
             default:
                 // For unknown types, allow the value through but warn
@@ -1377,18 +1352,14 @@ class SQLLiteEngine {
             }
         }
 
-        if(columnNames.length > 0){
-            // Create placeholders: ?, ?, ?, ...
-            const placeholders = params.map(() => '?').join(', ');
-            return {
-                tableName: modelEntity.__name,
-                columns: columnNames.join(', '),
-                placeholders: placeholders,
-                params: params
-            };
-        } else {
-            return -1;
-        }
+        // Create placeholders: ?, ?, ?, ... None when nothing is given: insert() then writes the defaults.
+        const placeholders = params.map(() => '?').join(', ');
+        return {
+            tableName: modelEntity.__name,
+            columns: columnNames.join(', '),
+            placeholders: placeholders,
+            params: params
+        };
     }
 
     // will add double single quotes to allow string to be saved.
@@ -1402,7 +1373,7 @@ class SQLLiteEngine {
             const fieldName = details.fieldName || 'UnknownField';
             const valueType = (value === null) ? 'null' : (value === undefined ? 'undefined' : typeof value);
             let preview;
-            try{ preview = (value === null || value === undefined) ? String(value) : JSON.stringify(value); }
+            try{ preview = (value === null || value === undefined) ? String(value) : tools.preview(value); }
             catch(_){ preview = '[unserializable]'; }
             if(preview && preview.length > 120){ preview = preview.substring(0, 120) + '…'; }
             const message = `Field is not a string: entity=${entityName}, field=${fieldName}, type=${valueType}, value=${preview}`;
