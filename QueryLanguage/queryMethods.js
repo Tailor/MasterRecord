@@ -1160,7 +1160,7 @@ class queryMethods{
             const alias = engine.getEntity(this.__entity.__name, script.entityMap);
             script.pick = this.__picks.map(p => `${pickSql(`${alias}.${quote(p.column)}`, p.part, db)} AS ${quote(p.name)}`).join(', ');
             const { query, params } = engine.buildQuery(script, this.__entity, ctx);
-            const rows = await ctx._execWithRetry(() => engine.selectRows(query, params || script.parameters.getParams()));
+            const rows = await ctx._execWithRetry(() => engine.selectRows(query, params));
             return rows.map(r => Object.fromEntries(this.__picks.map(p => [p.name, pickValue(r[p.name], p.part, this.__entity[p.field], this.__entity.__name, p.field)])));
         } finally {
             this.__reset();
@@ -1359,6 +1359,13 @@ class queryMethods{
      *   nearest createFullTextIndex — caller is responsible for matching).
      * @param {string[]} [opts.in] - Columns to search. Required.
      * @param {string} [opts.query] - Search terms.
+     * @param {boolean} [opts.prefix=false] - Match words by how they begin, for a
+     *   search box: 'sec rev' finds "Security review". Every word must be found.
+     *   The query is plain words on every engine; signs are left out. On Postgres
+     *   the index must be made with `config: 'simple'` (stemmed words cannot be
+     *   matched by their beginning).
+     * @param {string} [opts.config] - Postgres only: the text-search config the
+     *   index was made with. Default: the database's own, or 'simple' with `prefix`.
      *
      * @example
      * await ctx.MemoryDoc
@@ -1368,7 +1375,7 @@ class queryMethods{
      *     .toList();
      */
     search(opts){
-        let columns, query;
+        let columns, query, prefix = false, config = null;
         if (typeof opts === 'string') {
             // Bare string form requires the caller to declare columns elsewhere;
             // we currently require explicit `in:` to keep the API honest.
@@ -1376,6 +1383,8 @@ class queryMethods{
         } else if (opts && typeof opts === 'object') {
             columns = opts.in;
             query = opts.query;
+            prefix = opts.prefix ?? false;
+            config = opts.config ?? null;
         }
         if (!Array.isArray(columns) || columns.length === 0) {
             throw new Error('search() requires `in: [columns]` to be a non-empty array');
@@ -1383,10 +1392,23 @@ class queryMethods{
         if (typeof query !== 'string' || query.length === 0) {
             throw new Error('search() requires `query` to be a non-empty string');
         }
+        if (typeof prefix !== 'boolean') {
+            throw new Error('search() requires `prefix` to be true or false');
+        }
+        // The config is written into the SQL text, so it may only be a name.
+        if (config !== null && !(typeof config === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(config))) {
+            throw new Error('search() requires `config` to be the name of a text-search configuration');
+        }
 
         // Stash the config on the script; engine buildQuery turns this into
         // the right FTS predicate at SQL-generation time.
-        this.__queryObject.script.search = { columns: columns.slice(), query };
+        this.__queryObject.script.search = {
+            columns: columns.slice(),
+            query,
+            // The plain words of a prefix search; each engine writes them its own way.
+            prefix: prefix ? (query.normalize('NFC').match(/[\p{L}\p{N}\p{M}]+/gu) || []) : null,
+            config,
+        };
         return this;
     }
 
@@ -1559,6 +1581,8 @@ class queryMethods{
         if(!fields || fields.length !== 1){
             throw new Error(`Query argument error in ${methodName}: a subquery must select exactly one column, e.g. ctx.${sub.__entity.__name}.where(...).select('x => x.id').`);
         }
+        // One column: a search in a subquery says which rows, and brings no rank.
+        if(script.search) script.search.ranked = false;
         const subDb = sub.__context.isSQLite ? 'sqlite' : sub.__context.isMySQL ? 'mysql' : sub.__context.isPostgres ? 'postgres' : 'unknown';
         if(subDb !== dbType){
             throw new Error(`Query argument error in ${methodName}: the subquery's context is ${subDb}, this query's is ${dbType}; both must be on the same database.`);
@@ -1573,13 +1597,13 @@ class queryMethods{
             sub.__reset();
             return { script, entity: sub.__entity, context: sub.__context };
         }
-        const { query } = engine.buildQuery(script, sub.__entity, sub.__context);
+        const { query, params } = engine.buildQuery(script, sub.__entity, sub.__context);
         let sql;
         if(dbType === 'postgres'){
-            sql = moveParameters(query, script, this.__queryObject.parameters);
+            sql = moveParameters(query, params, this.__queryObject.parameters);
         } else {
             sql = String(query).replace(/\s+/g, ' ').trim();
-            for(const v of script.parameters ? script.parameters.getParams() : []){ this.__queryObject.parameters.addParam(v, dbType); }
+            for(const v of params){ this.__queryObject.parameters.addParam(v, dbType); }
         }
         sub.__reset();
         return sql;

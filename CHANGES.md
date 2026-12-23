@@ -1,5 +1,22 @@
 # MasterRecord Changelog
 
+## v1.52.0 — `search()` counts everywhere, and finds words by how they begin
+
+**`search()` is part of the query everywhere.** `count()`, `exists()`, the aggregates, `groupBy()`, `join()`,
+`executeUpdate()` and `executeDelete()` left the search out and took every row that `where()` left, on all three engines:
+`ctx.Doc.search({...}).executeDelete()` deleted rows that did not match. If your app chains any of these after `search()`,
+it now gets the rows it asked for. Every engine writes its whole WHERE in one place (`QueryLanguage/filterSql.js`).
+
+- MySQL: `where(...)` with `search(...)` bound its values in the wrong order and found nothing.
+- SQLite: `where(...).and(...)` with `search(...)` bound them in the wrong order too.
+- PostgreSQL: a search that was tried again after a lost connection added its values a second time.
+- A search can be a subquery: it says which rows, and brings no `__rank`.
+
+**`search({ in, query, prefix: true })`** finds words by how they begin, for a search box: "sec rev" finds "Security
+review". It is the same on every engine, and what somebody types is only words, never an operator. On PostgreSQL the index
+must be made with `config: 'simple'`. `config` can also be given to `search()`, for an index that is not in the database's
+own language.
+
 ## v1.51.0 — a new row that points at a new parent gets its key
 
 **Fixed: the foreign key was saved as NULL, without an error,** when a new row was given its parent as an object:

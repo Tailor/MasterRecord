@@ -11,6 +11,7 @@ import FieldTransformer from './Entity/fieldTransformer.js';
 import { logCommand } from './logging.js';
 import { checkFault } from './faults.js';
 import { isInside } from './transactionFlow.js';
+import { filterSql, ownParams, isRanked } from './QueryLanguage/filterSql.js';
 
 class MySQLEngine {
 
@@ -111,8 +112,8 @@ class MySQLEngine {
 
     async executeUpdate(query, entity, setters){
         const alias = this.getEntity(entity.__name, query.entityMap) || entity.__name;
-        const whereSql = `${this.buildWhere(query, entity)} ${this.buildAnd(query, entity)}`.trim();
-        const whereParams = query.parameters ? query.parameters.getParams() : [];
+        const whereParams = ownParams(query);
+        const whereSql = filterSql(this, query, entity, whereParams);
         const setParams = [];
         const setSql = setClause(setters, (c) => `\`${c}\``, (v) => { setParams.push(v); return '?'; });
         const sql = `UPDATE \`${entity.__name}\` AS ${alias} SET ${setSql} ${whereSql}`;
@@ -121,8 +122,8 @@ class MySQLEngine {
 
     async executeDelete(query, entity){
         const alias = this.getEntity(entity.__name, query.entityMap) || entity.__name;
-        const whereSql = `${this.buildWhere(query, entity)} ${this.buildAnd(query, entity)}`.trim();
-        const whereParams = query.parameters ? query.parameters.getParams() : [];
+        const whereParams = ownParams(query);
+        const whereSql = filterSql(this, query, entity, whereParams);
         // Multi-table DELETE syntax so the alias works on every MySQL version
         // (single-table `DELETE FROM t AS a` needs 8.0.16+).
         const sql = `DELETE ${alias} FROM \`${entity.__name}\` AS ${alias} ${whereSql}`;
@@ -150,7 +151,7 @@ class MySQLEngine {
         ].join(', ');
         const params = [...selParams, ...(q.parameters ? q.parameters.getParams() : [])];
         const place = (v) => { params.push(v); return '?'; };
-        let sql = `SELECT ${sel} ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)} GROUP BY ${groups.map(g => `${alias}.${qi(g.column)}`).join(', ')}`;
+        let sql = `SELECT ${sel} ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)} GROUP BY ${groups.map(g => `${alias}.${qi(g.column)}`).join(', ')}`;
         if (having && having.length) {
             sql += ' HAVING ' + having.map(h => { const e = aggregateSql(h.agg, col, place); return `${e} ${h.op} ${place(h.value)}`; }).join(' AND ');
         }
@@ -165,8 +166,8 @@ class MySQLEngine {
     async getAggregate(queryObject, entity, fn, column){
         const q = queryObject.script;
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
-        const sql = `SELECT ${fn === 'COUNT_DISTINCT' ? 'COUNT(DISTINCT ' : fn === 'SUM_LENGTH' ? 'SUM(CHAR_LENGTH(' : fn + '('}${alias}.\`${column}\`)${fn === 'SUM_LENGTH' ? ')' : ''} AS value ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)}`;
-        const params = q.parameters ? q.parameters.getParams() : [];
+        const params = ownParams(q);
+        const sql = `SELECT ${fn === 'COUNT_DISTINCT' ? 'COUNT(DISTINCT ' : fn === 'SUM_LENGTH' ? 'SUM(CHAR_LENGTH(' : fn + '('}${alias}.\`${column}\`)${fn === 'SUM_LENGTH' ? ')' : ''} AS value ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)}`;
         const rows = await this._runWithParams(sql, params);
         return rows && rows[0] ? rows[0].value : null;
     }
@@ -176,8 +177,8 @@ class MySQLEngine {
         const q = queryObject.script;
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
         const col = `${alias}.\`${column}\``;
-        const sql = `SELECT LENGTH(${col}) AS size, SUBSTRING(${col}, ${start + 1}, ${length}) AS bytes ${this.buildFrom(q, entity)} ${this.buildWhere(q, entity)} ${this.buildAnd(q, entity)} ${this.buildOrderBy(q, entity)} LIMIT 1`;
-        const params = q.parameters ? q.parameters.getParams() : [];
+        const params = ownParams(q);
+        const sql = `SELECT LENGTH(${col}) AS size, SUBSTRING(${col}, ${start + 1}, ${length}) AS bytes ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)} ${this.buildOrderBy(q, entity)} LIMIT 1`;
         const rows = await this._runWithParams(sql, params);
         return rows && rows[0] ? rows[0] : null;
     }
@@ -301,8 +302,7 @@ class MySQLEngine {
             }
 
             if (queryString.query) {
-                const params = query.parameters ? query.parameters.getParams() : [];
-                const result = await this._runWithParams(queryString.query, params);
+                const result = await this._runWithParams(queryString.query, queryString.params || ownParams(query));
                 return result[0] || null;
             }
             return null;
@@ -325,17 +325,17 @@ class MySQLEngine {
         const query = queryObject.script;
         try {
             let sql;
+            const params = ownParams(query);
             if (query.raw) {
                 sql = query.raw;
             } else {
                 if (query.count === undefined) {
                     query.count = "none";
                 }
-                sql = `SELECT ${this.buildCount(query, entity)} ${this.buildFrom(query, entity)} ${this.buildWhere(query, entity)} ${this.buildAnd(query, entity)}`;
+                sql = `SELECT ${this.buildCount(query, entity)} ${this.buildFrom(query, entity)} ${filterSql(this, query, entity, params)}`;
             }
 
             if (sql) {
-                const params = query.parameters ? query.parameters.getParams() : [];
                 const result = await this._runWithParams(sql, params);
                 return result[0] || null;
             }
@@ -375,8 +375,7 @@ class MySQLEngine {
             }
 
             if (queryString.query) {
-                const params = query.parameters ? query.parameters.getParams() : [];
-                const result = await this._runWithParams(queryString.query, params);
+                const result = await this._runWithParams(queryString.query, queryString.params || ownParams(query));
                 return result || [];
             }
             return [];
@@ -443,38 +442,33 @@ class MySQLEngine {
             return { query: "" };
         }
 
+        const params = ownParams(query);
         const queryObject = {
             entity: this.getEntity(entity.__name, query.entityMap),
             select: this.buildSelect(query, entity),
             from: this.buildFrom(query, entity),
             include: this.buildInclude(query, entity, context, {}),
-            where: this.buildWhere(query, entity),
-            and: this.buildAnd(query, entity),
+            where: filterSql(this, query, entity, params),
             orderBy: this.buildOrderBy(query, entity),
             take: this.buildTake(query),
             skip: this.buildSkip(query)
         };
 
-        // MySQL FULLTEXT search bolted onto the assembled query: append
-        // MATCH(...) AGAINST(...) AS __rank to SELECT, the same expression
-        // into WHERE (or AND), and default to ORDER BY __rank DESC if the
-        // user didn't chain their own ordering.
-        const fts = this._buildSearch(query, entity);
-        if (fts) {
-            queryObject.select = queryObject.select.replace(/\s*$/, `, ${fts.rankSelect} `);
-            if (queryObject.where && queryObject.where.trim().length > 0) {
-                queryObject.where = `${queryObject.where} AND ${fts.predicate}`;
-            } else {
-                queryObject.where = `WHERE ${fts.predicate}`;
-            }
+        // A search adds its rank as __rank and sorts by it, unless the query
+        // has an order of its own. The rank stands in SELECT, before every
+        // other `?`, so its value is bound first.
+        if (isRanked(query)) {
+            queryObject.select = queryObject.select.replace(/\s*$/, `, ${this._searchMatch(query, entity)} AS __rank `);
+            params.unshift(this._searchTerm(query));
             if (!queryObject.orderBy || queryObject.orderBy.trim().length === 0) {
-                queryObject.orderBy = fts.defaultOrder;
+                queryObject.orderBy = 'ORDER BY __rank DESC';
             }
         }
 
-        const queryString = `${queryObject.select} ${queryObject.from} ${queryObject.include} ${queryObject.where} ${queryObject.and} ${queryObject.orderBy} ${queryObject.take} ${queryObject.skip}${query.lock ? ` FOR UPDATE${query.lock.skipLocked ? ' SKIP LOCKED' : query.lock.noWait ? ' NOWAIT' : ''}` : ''}`;
+        const queryString = `${queryObject.select} ${queryObject.from} ${queryObject.include} ${queryObject.where} ${queryObject.orderBy} ${queryObject.take} ${queryObject.skip}${query.lock ? ` FOR UPDATE${query.lock.skipLocked ? ' SKIP LOCKED' : query.lock.noWait ? ' NOWAIT' : ''}` : ''}`;
         return {
             query: queryString,
+            params,
             entity: this.getEntity(entity.__name, query.entityMap)
         };
     }
@@ -554,33 +548,23 @@ class MySQLEngine {
         return n;
     }
 
-    /**
-     * Build the MySQL FULLTEXT search plumbing for the current query if a
-     * `.search()` clause was chained. Returns null otherwise.
-     *
-     * MySQL emits `MATCH(col1, col2) AGAINST(? IN NATURAL LANGUAGE MODE)`.
-     * The MATCH expression appears twice: once in SELECT (aliased as
-     * __rank for ordering), once in WHERE. To keep parameter ordering
-     * consistent we bind the search term twice as separate parameters.
-     */
-    _buildSearch(query, entity) {
-        if (!query.search) return null;
+    /** What is bound for the search. With `prefix` it is `+sec* +rev*`: every word, by how it begins. */
+    _searchTerm(query) {
+        const { prefix } = query.search;
+        return prefix ? prefix.map(word => `+${word}*`).join(' ') : query.search.query;
+    }
+
+    /** MATCH ... AGAINST: a condition in WHERE, and in SELECT the relevance (higher is better). */
+    _searchMatch(query, entity) {
         const alias = this.getEntity(query.parentName || entity.__name, query.entityMap);
         const cols = query.search.columns.map(c => `${alias}.\`${c}\``).join(', ');
-        const phSelect = query.parameters
-            ? query.parameters.addParam(query.search.query, 'mysql')
-            : '?';
-        const phWhere = query.parameters
-            ? query.parameters.addParam(query.search.query, 'mysql')
-            : '?';
-        const matchSelect = `MATCH(${cols}) AGAINST(${phSelect} IN NATURAL LANGUAGE MODE)`;
-        const matchWhere = `MATCH(${cols}) AGAINST(${phWhere} IN NATURAL LANGUAGE MODE)`;
-        return {
-            rankSelect: `${matchSelect} AS __rank`,
-            predicate: matchWhere,
-            // MySQL relevance: higher = more relevant.
-            defaultOrder: `ORDER BY __rank DESC`,
-        };
+        return `MATCH(${cols}) AGAINST(? ${query.search.prefix ? 'IN BOOLEAN MODE' : 'IN NATURAL LANGUAGE MODE'})`;
+    }
+
+    /** The search as a condition (see QueryLanguage/filterSql.js). */
+    searchCondition(query, entity, params) {
+        params.push(this._searchTerm(query));
+        return this._searchMatch(query, entity);
     }
 
     /**

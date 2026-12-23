@@ -102,7 +102,9 @@ for (const d of docs) {
 | Option  | Type     | Required | Description                                                             |
 | ------- | -------- | -------- | ----------------------------------------------------------------------- |
 | `in`    | string[] | yes      | Columns to search. Must be a subset of what `createFullTextIndex` indexed. |
-| `query` | string   | yes      | Search terms. Engine-specific syntax (see below).                       |
+| `query` | string   | yes      | Search terms. Engine-specific syntax (see below), or plain words with `prefix`. |
+| `prefix` | boolean | no       | Match words by how they begin, for a search box (1.52.0). See [Search as you type](#search-as-you-type). |
+| `config` | string  | no       | PostgreSQL: the text-search config the index was made with. Default: the database's own, or `'simple'` with `prefix` (1.52.0). |
 
 Returns a chainable query builder, just like `.where()`. Each returned row gets a `__rank` field; results are ordered by rank descending by default.
 
@@ -119,6 +121,10 @@ const page = await ctx.MemoryDoc
     .skip(20)
     .toList();
 ```
+
+The search is part of the query everywhere: `.count()`, `.exists()`, `.sum()` and the other aggregates, `.groupBy()`,
+`.join()`, `.executeUpdate()`, `.executeDelete()` and as a subquery. **Before 1.52.0 these left the search out** and took
+every row that `.where()` left, and on MySQL `.where()` with `.search()` bound its values in the wrong order.
 
 If you chain your own `.orderBy()`, it replaces the default rank ordering:
 
@@ -165,15 +171,24 @@ The scale differs per engine — Postgres and MySQL return positive values where
 
 ## Patterns
 
-### Auto-complete / search-as-you-type
+### Search as you type
 
-Use a prefix query — supported on SQLite (`auth*`) and Postgres (`auth:*` with `to_tsquery`; with `plainto_tsquery` it's plain stemming). MySQL natural-language mode doesn't do prefix matching; switch to boolean mode if you need it.
-
-For broadly portable behavior with `plainto_tsquery` semantics, just pass the prefix:
+`prefix: true` works the same on every engine: each word is found by how it begins, and every word must be there.
 
 ```js
-ctx.MemoryDoc.search({ in: ['title'], query: 'auth' }).take(10).toList();
+// migration: words are kept as they are written
+this.createFullTextIndex({ tableName: 'MemoryDoc', columns: ['title', 'body'], config: 'simple' });
+
+// 'sec rev' finds "Security review"
+ctx.MemoryDoc.search({ in: ['title', 'body'], query: typed, prefix: true }).take(10).toList();
 ```
+
+- What somebody types is only words. Signs and operators are left out, so nothing typed can be an error; a query with no
+  letter or digit finds nothing.
+- **On PostgreSQL the index needs `config: 'simple'`.** The default config stores "security" as "secur", so "secu" and
+  "secur" would be found and "securi" would not. SQLite and MySQL do not shorten words.
+- MySQL does not index its stop words ("the", "and") nor words shorter than `innodb_ft_min_token_size` (3), so typing one
+  whole finds nothing there.
 
 ### Scoped search
 
