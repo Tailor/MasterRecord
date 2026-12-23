@@ -4,6 +4,7 @@ import tools from '../Tools.js';
 import QueryParameters from './queryParameters.js';
 import { parseArithmetic } from './arithSql.js';
 import { spellOperators, collapseSpaces, readConditions } from './conditionTree.js';
+import { ownPending } from './pendingSubqueries.js';
 import { assertLiteral, splitValues, unquoted } from './literalSql.js';
 
 // Escape special regex characters so user-supplied names can be safely
@@ -15,57 +16,49 @@ function escapeRegExp(str) {
 /** Is there a take() on this script? take(0) is one: it reads no rows. */
 export const hasTake = (script) => script.take !== null && script.take !== undefined && script.take !== false;
 
+/** A script with nothing asked for yet. */
+const emptyScript = () => ({
+    select : false,
+    where: false,
+    and : [],
+    raw: false,
+    entity : "",
+    entityMap : [],
+    take : null,   // null: no limit; 0: no rows
+    skip: 0,
+    orderBy : false,
+    orderByDesc : false,
+    // Full-text search config: { columns: [...], query: '...' } when set.
+    // Engine-specific buildQuery() turns this into FTS5 MATCH, tsvector @@,
+    // or MATCH AGAINST and adds a __rank column.
+    search : false,
+    parentName : "",
+    // Subqueries used as .any() values: { __mrsub0__: 'SELECT ...' }.
+    // The engines put each in place of its token in an IN list.
+    subqueries : {},
+    lock : null,
+    parameters: null   // the QueryParameters of this script
+});
+
+/**
+ * A script of its own with the same content. Its lists are new; what is in them is shared, because a clause that is
+ * read never changes (an added condition makes a new `where`, see buildScript).
+ */
+const copyOf = (script) => ownPending({
+    ...script,
+    and: [...script.and],
+    entityMap: script.entityMap.map((entry) => ({ ...entry })),
+    subqueries: { ...script.subqueries },
+    thenBy: script.thenBy && [...script.thenBy],
+});
+
 class queryScript{
 
-    constructor(){
-        this.parameters = new QueryParameters();
-        // Initialize script.parameters reference
+    /** @param {queryScript} [from] start with the content of this one */
+    constructor(from = null){
+        this.parameters = from ? from.parameters.copy() : new QueryParameters();
+        this.script = from ? copyOf(from.script) : emptyScript();
         this.script.parameters = this.parameters;
-    }
-
-    script = {
-        select : false,
-        where: false,
-        and : [],
-        raw: false,
-        entity : "",
-        entityMap : [],
-        take : null,   // null: no limit; 0: no rows
-        skip: 0,
-        orderBy : false,
-        orderByDesc : false,
-        // Full-text search config: { columns: [...], query: '...' } when set.
-        // Engine-specific buildQuery() turns this into FTS5 MATCH, tsvector @@,
-        // or MATCH AGAINST and adds a __rank column.
-        search : false,
-        parentName : "",
-        // Subqueries used as .any() values: { __mrsub0__: 'SELECT ...' }.
-        // The engines put each in place of its token in an IN list.
-        subqueries : {},
-        lock : null,
-        parameters: null  // Will hold QueryParameters instance
-    };
-
-
-    reset(){
-        this.parameters.reset();
-        this.script = {
-            select : false,
-            where: false,
-            and : [],
-            raw: false,
-            entity : "",
-            entityMap : [],
-            take : null,   // null: no limit; 0: no rows
-            skip: 0,
-            orderBy : false,
-            orderByDesc : false,
-            search : false,
-            parentName : "",
-            subqueries : {},
-        lock : null,
-            parameters: this.parameters
-        };
     }
 
     getScript(){
@@ -153,6 +146,7 @@ class queryScript{
         else if(type === "where"){
             // If where already exists, merge new expressions into existing where so multiple
             // chained where(...) calls combine into a single WHERE clause (joined by AND).
+            // The existing one is left as it is: the query this one was made from still has it.
             if(obj.where && obj.where[entityName] && cachedExpr[entityName]){
                 const existingQuery = obj.where[entityName].query || {};
                 const incomingQuery = cachedExpr[entityName].query || {};
@@ -168,16 +162,15 @@ class queryScript{
                     if(e.path){ e.path = e.path.map(g => ({ ...g, id: g.id + maxGroup })); }
                 }
 
-                existingQuery.expressions = existingExprs.concat(incomingExprs);
+                const query = { ...existingQuery, expressions: existingExprs.concat(incomingExprs) };
 
                 // Merge selectFields for completeness (not strictly required for WHERE)
                 const existingFields = existingQuery.selectFields || [];
                 const incomingFields = incomingQuery.selectFields || [];
                 const mergedFields = existingFields.concat(incomingFields.filter(f => existingFields.indexOf(f) === -1));
-                if(mergedFields.length > 0){ existingQuery.selectFields = mergedFields; }
+                if(mergedFields.length > 0){ query.selectFields = mergedFields; }
 
-                // Keep original obj.where; just ensure parentName is set correctly
-                obj.parentName = entityName;
+                obj.where = { ...obj.where, [entityName]: { ...obj.where[entityName], query } };
             }
             else{
                 obj[type] = cachedExpr;

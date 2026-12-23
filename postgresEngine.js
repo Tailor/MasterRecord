@@ -14,6 +14,7 @@ import { checkFault } from './faults.js';
 import { isInside } from './transactionFlow.js';
 import pg from 'pg';
 import { filterSql, ownParams, isRanked } from './QueryLanguage/filterSql.js';
+import { searchSql } from './QueryLanguage/postgresSearch.js';
 
 const { Pool } = pg;
 
@@ -540,7 +541,7 @@ class postgresEngine {
         // has an order of its own.
         if (isRanked(query)) {
             params.push(this._searchTerm(query));
-            selectClause = `${selectClause}, ts_rank(${this._searchColumn(query, entity)}, ${this._searchQuery(query, params.length)}) AS __rank`;
+            selectClause = `${selectClause}, ${this._searchSql(query, entity, params.length).rank} AS __rank`;
             if (!orderByClause || orderByClause.trim().length === 0) {
                 orderByClause = 'ORDER BY __rank DESC';
             }
@@ -554,9 +555,9 @@ class postgresEngine {
         };
     }
 
-    /** The tsvector column that createFullTextIndex made (migrationPostgresQuery._ftsColumnName()). */
-    _searchColumn(query, entity) {
-        return `${this.getEntity(query.parentName || entity.__name, query.entityMap)}.${this._q('__tsv')}`;
+    /** The condition and the rank of the search whose term is at place `n` (see QueryLanguage/postgresSearch.js). */
+    _searchSql(query, entity, n) {
+        return searchSql(query.search, entity.__name, this.getEntity(query.parentName || entity.__name, query.entityMap), n);
     }
 
     /**
@@ -568,18 +569,10 @@ class postgresEngine {
         return prefix ? prefix.map(word => `${word}:*`).join(' & ') : query.search.query;
     }
 
-    /** The tsquery of the value at place `n`. */
-    _searchQuery(query, n) {
-        const { prefix } = query.search;
-        // A stemming config would shorten the beginning somebody typed as well.
-        const config = query.search.config || (prefix ? 'simple' : null);
-        return `${prefix ? 'to_tsquery' : 'plainto_tsquery'}(${config ? `'${config}'::regconfig, ` : ''}$${n})`;
-    }
-
     /** The search as a condition (see QueryLanguage/filterSql.js). */
     searchCondition(query, entity, params) {
         params.push(this._searchTerm(query));
-        return `${this._searchColumn(query, entity)} @@ ${this._searchQuery(query, params.length)}`;
+        return this._searchSql(query, entity, params.length).condition;
     }
 
     /**
@@ -1257,7 +1250,7 @@ class postgresEngine {
             }
         } catch (error) {
             console.error('PostgreSQL query error:', error);
-            throw error;
+            throw tools.searchError(error) || error;
         }
     }
 

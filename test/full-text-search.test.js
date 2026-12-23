@@ -89,15 +89,14 @@ test('Postgres createFullTextIndex emits tsvector + GIN + trigger', () => {
     });
     // tsvector column
     assert.match(stmts[0], /ALTER TABLE "MemoryDoc" ADD COLUMN IF NOT EXISTS "__tsv" tsvector/);
+    // Trigger function exists, references NEW columns and labels the words of each
+    assert.match(stmts[1], /CREATE OR REPLACE FUNCTION "memorydoc_tsv_update"/);
+    assert.match(stmts[1], /setweight\(to_tsvector\('english', coalesce\(NEW\."title", ''\)\), 'A'\) \|\| setweight\(to_tsvector\('english', coalesce\(NEW\."body", ''\)\), 'B'\)/);
+    assert.match(stmts[1], /\$masterrecord\$/);
     // Backfill
-    assert.match(stmts[1], /UPDATE "MemoryDoc" SET "__tsv" = to_tsvector\('english'/);
+    assert.match(stmts[2], /UPDATE "MemoryDoc" SET "__tsv" = setweight\(to_tsvector\('english', coalesce\("title", ''\)\), 'A'\)/);
     // GIN index
-    assert.match(stmts[2], /CREATE INDEX IF NOT EXISTS "idx_memorydoc_fts" ON "MemoryDoc" USING GIN \("__tsv"\)/);
-    // Trigger function exists and references NEW columns
-    assert.match(stmts[3], /CREATE OR REPLACE FUNCTION "memorydoc_tsv_update"/);
-    assert.match(stmts[3], /NEW\."title"/);
-    assert.match(stmts[3], /NEW\."body"/);
-    assert.match(stmts[3], /\$masterrecord\$/);
+    assert.match(stmts[3], /CREATE INDEX IF NOT EXISTS "idx_memorydoc_fts" ON "MemoryDoc" USING GIN \("__tsv"\)/);
     // DROP+CREATE trigger
     assert.match(stmts[4], /DROP TRIGGER IF EXISTS "memorydoc_tsv_trigger" ON "MemoryDoc"/);
     assert.match(stmts[5], /CREATE TRIGGER "memorydoc_tsv_trigger" BEFORE INSERT OR UPDATE ON "MemoryDoc"/);
@@ -120,7 +119,7 @@ test('Postgres createFullTextIndex honors custom config (language)', () => {
         config: 'spanish',
     });
     assert.match(stmts[1], /to_tsvector\('spanish'/);
-    assert.match(stmts[3], /to_tsvector\('spanish'/);
+    assert.match(stmts[2], /to_tsvector\('spanish'/);
 });
 
 test('MySQL createFullTextIndex emits ALTER TABLE ADD FULLTEXT INDEX', () => {
@@ -166,6 +165,8 @@ test('search() requires { in: [...], query: ... }', () => {
     assert.throws(() => ctx.MemoryDoc.search({ in: [] }), /non-empty array/);
     assert.throws(() => ctx.MemoryDoc.search({ in: ['title'] }), /`query` to be a non-empty string/);
     assert.throws(() => ctx.MemoryDoc.search({ in: ['title'], query: '' }), /non-empty string/);
+    assert.throws(() => ctx.MemoryDoc.search({ in: ['title', 'nothing'], query: 'x' }), /search\('nothing'\) — 'nothing' is not a column of MemoryDoc/);
+    assert.throws(() => ctx.MemoryDoc.search({ in: ['title"} : x) OR (y'], query: 'x' }), /names of columns/);
     ctx.close();
 });
 
@@ -286,7 +287,7 @@ test('Postgres search SQL contains ts_rank, @@ predicate, and ORDER BY __rank DE
     );
     const engine = new PostgresEngine();
     const out = engine.buildQuery(script, entity, {});
-    assert.match(out.query, /ts_rank\(\w+\."__tsv", plainto_tsquery\(\$\d+\)\) AS __rank/);
+    assert.match(out.query, /ts_rank\(.*, \w+\."__tsv", plainto_tsquery\(\$2\)\) ELSE .* END AS __rank/);
     assert.match(out.query, /WHERE \w+\."__tsv" @@ plainto_tsquery\(\$\d+\)/);
     assert.match(out.query, /ORDER BY __rank DESC/);
     // Search term bound twice (once for SELECT, once for WHERE)

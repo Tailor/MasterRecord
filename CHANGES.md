@@ -1,5 +1,56 @@
 # MasterRecord Changelog
 
+## v1.56.0 — a query keeps its conditions when it is asked again, and `search({ in })` looks only where it says
+
+Both mistakes were silent. Everything here was tested on SQLite, PostgreSQL 16 and MySQL 8.4.
+
+**Fixed: asking a query twice.** Every call that ended a query emptied it, so the second call ran without the conditions, and a delete reached every row.
+
+```js
+const old = ctx.Card.where(c => c.age > $$, 90);
+await old.count();
+await old.executeDelete();      // before: deleted every card. Now: the old ones
+```
+
+| | Before | Now |
+|---|---|---|
+| `await q.count()`, then `await q.toList()` | every row of the table | the same rows, asked again |
+| `await q.count()`, then `await q.executeDelete()` or `executeUpdate()` | wrote every row | writes what `q` says |
+| `await q.orderBy(…).take(20).toList()`, then `await q.count()` | counted every row | counts what `q` says, not only the page |
+| The same query as a subquery twice | threw "already used" | works |
+| A `join()` asked twice | lost its conditions | the same rows |
+
+This holds for every way a query ends: `count`, `exists`, `any`, `first`, `last`, `single`, `find`, `toList`, `toObjectList`, `pluck`, the aggregates,
+`executeUpdate` and `executeDelete`. Every clause gives a new query now and leaves the one it was called on alone. A clause whose result is thrown away
+still counts: `q.and(…); await q.toList();`. See [Using a query more than once](./docs/METHODS_REFERENCE.md#using-a-query-more-than-once).
+
+**Fixed: `search({ in: ['title'], … })` on SQLite and PostgreSQL** also found words of every other column of the index. Now it looks in the columns that
+`in` names, and only their words count for the rank. Existing indexes keep working:
+
+| | What a search in some of the columns needs |
+|---|---|
+| SQLite | nothing |
+| PostgreSQL | nothing. With an index made before this version it is slow when very many rows match, until `rebuildFullTextIndex()` in a migration. Quickest are the first three columns of the index |
+| MySQL | a `FULLTEXT` index on exactly these columns, as before. The error now says so and shows the call that makes one |
+
+On 50,000 rows of about 5,000 letters on PostgreSQL, a search in the title takes 1 ms for a rare word and 0.3 s for a word that every row has; all
+columns take 1 ms and 0.3 s. See [Searching some of the columns](./docs/FULL_TEXT_SEARCH.md#searching-some-of-the-columns).
+
+**Also fixed**
+- `where(a).and(b).where(c)` gave its values to the wrong conditions on SQLite and MySQL, and so found the wrong rows. A query that starts with `and()` was a syntax error.
+- `rebuildFullTextIndex()` without `config` on PostgreSQL keeps the config of the index. It rebuilt the rows as `'english'`, whatever the index had.
+- A second `createFullTextIndex()` with other columns on PostgreSQL left the existing rows with the words of the old ones.
+
+**Changed: look at these before you update**
+- Two queries started from one variable, both before either is asked, throw: `const a = q.and(…); const b = q.and(…); await a.toList();`. Before, the
+  first had the conditions of both and the second none. Ask the first one before you start the second, or start each from the context.
+- A second `orderBy()` or `orderByDescending()` replaces the first. Add a column with `thenBy()`.
+- `executeUpdate()` and `executeDelete()` after `take()` or `skip()` throw. They ignored the limit and wrote every row that matched.
+- On a set kept in a variable, `const cards = ctx.Card`: `cards.asNoTracking().toList()` no longer makes the later queries of `cards` untracked, so
+  their rows are saved when they change. `cards.ignoreQueryFilters()` on a line of its own holds for every later query of `cards`, not only the first.
+- `search()` refuses a name in `in` that is not a column of the model.
+- PostgreSQL: a column that is not in the full-text index is an error in `in`. It was ignored.
+
 ## v1.55.0 — older faults that lost or mixed up data
 
 All of it was tested on SQLite, PostgreSQL 16 and MySQL 8.4.

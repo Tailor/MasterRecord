@@ -439,10 +439,19 @@ class SQLLiteEngine {
     /**
      * What is bound for the search. With `prefix` it is `"sec"* "rev"*`: every
      * word, by how it begins, quoted so that AND, OR, NOT and NEAR are words.
+     * `{"title" "body"} : (...)` looks in those columns of the index only.
      */
     _searchTerm(query){
-        const { prefix } = query.search;
-        return prefix ? (prefix.map(word => `"${word}"*`).join(' ') || '""') : query.search.query;
+        const { prefix, columns } = query.search;
+        const term = prefix ? (prefix.map(word => `"${word}"*`).join(' ') || '""') : query.search.query;
+        // A text that closes a parenthesis it did not open would end the filter: `a) OR (b`. It is no valid
+        // query, and as it is written SQLite says so.
+        let depth = 0;
+        for (const sign of term.replace(/"[^"]*"/g, '')) {
+            if (sign === '(') depth++;
+            else if (sign === ')' && --depth < 0) return term;
+        }
+        return `{${columns.map(column => `"${column}"`).join(' ')}} : (${term})`;
     }
 
     /** The search as a condition (see QueryLanguage/filterSql.js). */
@@ -1482,7 +1491,7 @@ class SQLLiteEngine {
             return out;
         } catch (error) {
             this._notifyCommand({ sql, params, durationMs: Number(process.hrtime.bigint() - start) / 1e6, engine: 'sqlite', error, ...(extra || {}) });
-            throw error;
+            throw tools.searchError(error, sql) || error;
         }
     }
 

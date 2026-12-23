@@ -554,7 +554,10 @@ class MySQLEngine {
         return prefix ? prefix.map(word => `+${word}*`).join(' ') : query.search.query;
     }
 
-    /** MATCH ... AGAINST: a condition in WHERE, and in SELECT the relevance (higher is better). */
+    /**
+     * MATCH ... AGAINST: a condition in WHERE, and in SELECT the relevance (higher is better). MySQL searches these
+     * columns only when a FULLTEXT index has exactly them (see tools.searchError).
+     */
     _searchMatch(query, entity) {
         const alias = this.getEntity(query.parentName || entity.__name, query.entityMap);
         const cols = query.search.columns.map(c => `${alias}.\`${c}\``).join(', ');
@@ -1173,7 +1176,7 @@ class MySQLEngine {
             }
         } catch (error) {
             console.error('MySQL query error:', error);
-            throw error;
+            throw tools.searchError(error) || error;
         }
     }
 

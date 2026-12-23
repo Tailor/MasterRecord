@@ -18,7 +18,6 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import modelBuilder from './Entity/entityModelBuilder.js';
 import query from './QueryLanguage/queryMethods.js';
-import { writeSubqueries } from './QueryLanguage/pendingSubqueries.js';
 import tools from './Tools.js';
 import DatabaseFacade from './Migrations/DatabaseFacade.js';
 import SQLLiteEngine from './SQLLiteEngine.js';
@@ -576,19 +575,12 @@ class context {
             );
         }
         this._ready = true;
-        // Subqueries of queries written before the engine was up.
-        if (this.__waitingScripts) for (const script of this.__waitingScripts.splice(0)) writeSubqueries(script, this._SQLEngine);
         // 'command' listeners registered before the engine was up attach now.
         if (this._hasListeners('command')) this._attachCommandObserver();
         // Faults injected before the engine was up attach now, too.
         if (this.__pendingFaults && this.__pendingFaults.length) {
             for (const p of this.__pendingFaults.splice(0)) p.attach(this._SQLEngine);
         }
-    }
-
-    /** Write the subqueries kept for this query's script once the engine is up. */
-    __whenReady(script) {
-        (this.__waitingScripts ||= []).push(script);
     }
 
     /**

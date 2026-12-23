@@ -6,6 +6,7 @@ import PostgresClient from '../postgresSyncConnect.js';
 import sqliteQuery from './migrationSQLiteQuery.js';
 import sqlquery from './migrationMySQLQuery.js';
 import postgresQuery from './migrationPostgresQuery.js';
+import { CONFIG_OF, triggerName } from '../QueryLanguage/postgresSearch.js';
 import { _poolKey } from '../context.js';
 import { normalizeDropNotNullSpec, sqliteDropNotNull, mysqlDropNotNull, postgresDropNotNull } from './dropNotNull.js';
 import { hasOwnColumn } from './ddlClauses.js';
@@ -1237,9 +1238,11 @@ class schema{
      *   SQLite     FTS5 'rebuild' of the external-content table (<tableName>_fts,
      *              or ftsTableName): rows written before the index existed, or
      *              while its triggers were missing, become searchable.
-     *   PostgreSQL recompute the tsvector column of every row from `columns`
-     *              (and `config`, 'english' by default), as createFullTextIndex
-     *              does when it creates the index. `columns` is required.
+     *   PostgreSQL recompute the tsvector column of every row from `columns`,
+     *              as createFullTextIndex does when it creates the index.
+     *              `columns` is required; without `config` the index keeps its
+     *              own. An index made before 1.56.0 is brought up to date: a
+     *              search in some of its columns is then as quick as in all.
      *   MySQL      no-op: a FULLTEXT index covers existing rows from creation and
      *              InnoDB maintains it.
      *
@@ -1253,7 +1256,12 @@ class schema{
         let builder;
         if(this.context.isSQLite){ builder = new sqliteQuery(); }
         else if(this.context.isMySQL){ builder = new sqlquery(); }
-        else if(this.context.isPostgres){ builder = new postgresQuery(); }
+        else if(this.context.isPostgres){
+            builder = new postgresQuery();
+            // Without a config the index keeps the one it has.
+            const [index] = info.config ? [] : await this.context.query(CONFIG_OF, [`"${info.tableName}"`, triggerName(info.tableName)]);
+            if(index && index.config){ info = { ...info, config: index.config }; }
+        }
         else { throw new Error('rebuildFullTextIndex: unsupported database engine'); }
         for(const stmt of builder.rebuildFullTextIndex(info)){
             await this.context._execute(stmt);
