@@ -51,6 +51,17 @@ export default ${this.name};
         if(type === "up"){ this.#up += os.EOL + stmt; }
         else{ this.#down += os.EOL + stmt; }
     }
+
+    /** A rule of a column that stays: { tableName, name, check, checkName }. */
+    addCheck(type, spec){ this.#rule(type, 'addCheck', spec); }
+    dropCheck(type, spec){ this.#rule(type, 'dropCheck', spec); }
+
+    #rule(type, call, spec){
+        const stmt = `     await this.${call}(${JSON.stringify(spec)});`;
+        if(type === "up"){ this.#up += os.EOL + stmt; }
+        else{ this.#down += os.EOL + stmt; }
+    }
+
     createTable(type, name){
         if(type === "up"){
             this.#up += os.EOL + `     await this.createTable(table.${name});`

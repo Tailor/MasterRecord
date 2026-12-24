@@ -237,9 +237,14 @@ class Migrations{
     #findUpdatedColumns(tables){
 
 
-        tables.forEach(function (item, _index) {
+        tables.forEach((item) => {
            
             const UD = diff.updatedDiff(item.old, item.new);
+            // It does not tell of a computed() that comes to a column, or goes from it.
+            for (const key of Object.keys(item.old)) {
+                const was = item.old[key], is = item.new[key];
+                if (was?.name && is?.name && Boolean(was.computedSql) !== Boolean(is.computedSql)) UD[key] = { ...UD[key], computedSql: is.computedSql };
+            }
             const isEmpty = Object.keys(UD).length === 0;
             if(!isEmpty){
                 for (const key in UD) {
@@ -253,6 +258,18 @@ class Migrations{
             }
            
         });
+        return tables;
+    }
+
+    /** The rules (check()) of columns that stay which change, come or go: { was, is }, null for none. */
+    #findRuleChanges(tables){
+        const rule = ({ name, check, checkName }, tableName) => (check ? { tableName, name, check, ...(checkName ? { checkName } : {}) } : null);
+        for (const item of tables) {
+            const after = this.#columnsOf(item.new);
+            item.ruleChanges = [...this.#columnsOf(item.old)].filter(([name]) => after.has(name))
+                .map(([name, column]) => ({ was: rule(column, item.name), is: rule(after.get(name), item.name) }))
+                .filter(({ was, is }) => JSON.stringify(was) !== JSON.stringify(is));
+        }
         return tables;
     }
 
@@ -320,6 +337,7 @@ class Migrations{
         tables = this.#findColumnChanges(tables);
         tables = this.#findRenamedColumns(tables);
         tables = this.#findUpdatedColumns(tables);
+        tables = this.#findRuleChanges(tables);
         tables = this.#findNewIndexes(tables);
         tables = this.#findDeletedIndexes(tables);
         tables = this.#findNewCompositeIndexes(tables);
@@ -637,6 +655,7 @@ class Migrations{
                (t.newColumns && t.newColumns.length) ||
                (t.deletedColumns && t.deletedColumns.length) ||
                (t.updatedColumns && t.updatedColumns.length) ||
+               (t.ruleChanges && t.ruleChanges.length) ||
                (t.newIndexes && t.newIndexes.length) ||
                (t.deletedIndexes && t.deletedIndexes.length) ||
                (t.newCompositeIndexes && t.newCompositeIndexes.length) ||
@@ -670,10 +689,7 @@ class Migrations{
         return spec;
     }
 
-    /**
-     * The same for alterColumn(), which says all of a column again except its check(): that
-     * stays on the table, and MySQL's MODIFY COLUMN would add it a second time.
-     */
+    /** The same for alterColumn(), which says all of a column again except its check(): that is dropCheck() and addCheck(). */
     #changedLiteral(def, tableName){
         const { check: _check, checkName: _checkName, ...spec } = this.#columnLiteral(def, tableName);
         return spec;
@@ -734,23 +750,29 @@ class Migrations{
             item.deletedIndexes.filter(goesFirst).forEach((indexInfo) => MT.dropIndex("up", indexInfo));
             item.deletedCompositeIndexes.filter(goesFirst).forEach((indexInfo) => MT.dropCompositeIndex("up", indexInfo));
 
-            // Add new columns. Bake the FULL column spec into the generated
+            // A rule goes before the columns change, for it may not fit the new type or name a
+            // column that goes, and the new one comes after.
+            item.ruleChanges.forEach(({ was, is }) => {
+                if (was) MT.dropCheck("up", was);
+                if (is) MT.dropCheck("down", is);
+            });
+
+            // First the columns that come, then those that change, then those that go: a computed()
+            // may change from one that goes to one that comes.
+            // Bake the FULL column spec into the generated
             // migration (self-contained) instead of `table.<col>`, which was
             // re-derived from a live snapshot↔entities diff at apply time and
             // silently no-op'd on any database whose diff was empty (snapshot
             // already advanced by the first DB migrated).
-            item.addedColumns.forEach(function (column, _index) {
-                MT.addColumn("up", self.#columnLiteral(after.get(column), item.name));
-            });
-            self.#outOfOrder(item.addedColumns, after).forEach((column) => MT.dropColumn("down", self.#columnLiteral(after.get(column), item.name)));
-
-            self.#outOfOrder(item.droppedColumns, before).forEach((column) => MT.dropColumn("up", self.#columnLiteral(before.get(column), item.name)));
+            item.addedColumns.forEach((column) => MT.addColumn("up", self.#columnLiteral(after.get(column), item.name)));
             item.droppedColumns.forEach((column) => MT.addColumn("down", self.#columnLiteral(before.get(column), item.name)));
 
             item.updatedColumns.forEach(function (column, _index) {
                 const field = column.table && column.table.name;
                 // A key that the class declares as well changes with that field, not with the relation.
                 if(!field || hasOwnColumn(item.new, field)){ return; }
+                // Only its rule.
+                if(Object.keys(column.changes).every(key => key === 'check' || key === 'checkName')){ return; }
                 const name = columnOf(item.new[field]);
                 // up applies the NEW definition, down restores the OLD one (EF's Down
                 // reverts the change rather than re-applying it).
@@ -758,6 +780,14 @@ class Migrations{
                     MT.alterColumn("up", self.#changedLiteral(after.get(name), item.name));
                     MT.alterColumn("down", self.#changedLiteral(before.get(name), item.name));
                 }
+            });
+
+            self.#outOfOrder(item.droppedColumns, before).forEach((column) => MT.dropColumn("up", self.#columnLiteral(before.get(column), item.name)));
+            self.#outOfOrder(item.addedColumns, after).forEach((column) => MT.dropColumn("down", self.#columnLiteral(after.get(column), item.name)));
+
+            item.ruleChanges.forEach(({ was, is }) => {
+                if (is) MT.addCheck("up", is);
+                if (was) MT.addCheck("down", was);
             });
 
             // A relation that comes or goes while its column stays: a foreign key on a table

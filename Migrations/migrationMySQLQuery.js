@@ -277,6 +277,14 @@ class migrationMySQLQuery {
         return `ALTER TABLE \`${fk.tableName}\` ADD CONSTRAINT \`${fk.name}\` FOREIGN KEY (\`${fk.column}\`) REFERENCES \`${fk.refTable}\` (\`${fk.refColumn}\`) ON DELETE ${fk.onDelete || 'CASCADE'}`;
     }
 
+    addCheck(rule){
+        return `ALTER TABLE \`${rule.tableName}\` ADD${checkClause(rule, (n) => '`' + String(n).replace(/`/g, '``') + '`')}`;
+    }
+
+    dropCheck(rule){
+        return `ALTER TABLE \`${rule.tableName}\` DROP CHECK \`${rule.checkName.replace(/`/g, '``')}\``;
+    }
+
     dropForeignKey(fk){
         return `ALTER TABLE \`${fk.tableName}\` DROP FOREIGN KEY \`${fk.name}\``;
     }

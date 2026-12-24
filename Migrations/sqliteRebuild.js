@@ -1,14 +1,15 @@
 /**
  * Making a SQLite table again, for a change that its ALTER TABLE does not know: another
- * type for a column, or a new column whose default is an expression or whose computed value
- * is stored.
+ * definition for a column, another rule, or a new column whose default is an expression or
+ * whose computed value is stored.
  *
  * The table gets another name, the new one is made, the rows are copied and the old one goes.
  * What belongs to the table without standing in its text has to be made again: its indexes and
  * its triggers, and the number that AUTOINCREMENT is at. Other tables, triggers and views name
  * the table; they must not follow it to its other name, or they name a table that is gone.
  */
-import { tokenize, tableDefinitions, TABLE_CONSTRAINT_WORDS } from './dropNotNull.js';
+import { tokenize, tableDefinitions, isTableClause } from './dropNotNull.js';
+import { clausesOf } from './checks.js';
 
 /** The name of the old table while the new one is filled. */
 export const TEMP = '_temp_alter_column_update';
@@ -30,9 +31,29 @@ export function sqliteTable(db, tableName) {
 /** The text of a table with one more column, after the last one. */
 export function withColumn(sql, definition) {
     const definitions = tableDefinitions(sql);
-    const end = definitions.findIndex(def => !def[0].quoted && TABLE_CONSTRAINT_WORDS.has(def[0].value.toUpperCase()));
+    const end = definitions.findIndex(isTableClause);
     const last = definitions.at(end < 0 ? -1 : end - 1).at(-1).end;
     return `${sql.slice(0, last)}, ${definition}${sql.slice(last)}`;
+}
+
+/** What alterColumn() never says of a column. */
+const STAY = ['CHECK', 'REFERENCES', 'COLLATE'];
+
+/**
+ * The text of a table in which one column is defined anew. Its rules, its foreign key and its
+ * collation stay, and the other kinds of clauses in `more`. The same text when the column is as
+ * `define(inKey)` says already; inKey: the primary key is a clause of the table.
+ */
+export function withChangedColumn(sql, column, define, more = []) {
+    const definitions = tableDefinitions(sql);
+    const def = definitions.find(d => !isTableClause(d) && d[0].value.toLowerCase() === column.toLowerCase());
+    if (!def) throw new Error(`no column '${column}' in ${sql}`);
+    const stay = clausesOf(def).filter(clause => STAY.includes(clause.kind) || more.includes(clause.kind));
+    const definition = define(definitions.some(d => isTableClause(d) && d.some((t, i) => isWord(t, 'PRIMARY') && isWord(d[i + 1], 'KEY'))));
+    const spelled = (tokens) => JSON.stringify(tokens.map(t => (t.kind === 'string' ? [t.value] : t.value.toLowerCase())));
+    if (spelled(def.filter((_t, i) => !stay.some(clause => i >= clause.from && i < clause.to))) === spelled(tokenize(definition))) return sql;
+    const kept = stay.map(clause => ` ${sql.slice(def[clause.from].start, def[clause.to - 1].end)}`).join('');
+    return `${sql.slice(0, def[0].start)}${definition}${kept}${sql.slice(def.at(-1).end)}`;
 }
 
 /** Does an index or trigger use one of these columns of its table (names in small letters)? */

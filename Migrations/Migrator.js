@@ -5,7 +5,7 @@ import MigrationsAssembly from './MigrationsAssembly.js';
 import { createHistoryRepository } from './HistoryRepository.js';
 import HistoryRow from './HistoryRow.js';
 import { PlannedSchema, planOn, statementText } from './plannedSchema.js';
-import { droppedColumns } from './droppedColumns.js';
+import { columnChanges, otherWords } from './columnChanges.js';
 
 /**
  * Decides which migrations to apply and which to revert (EF `Migrator`).
@@ -26,6 +26,8 @@ class Migrator {
         this.dependencies = dependencies;
         this._assembly = dependencies.migrationsAssembly
             || new MigrationsAssembly({ migrationsPath: dependencies.migrationsPath, files: dependencies.files });
+        this._read = new Map();                // id -> what its up() says of columns
+        this._made = new Map();                // the tables that createTable() made in this run
     }
 
     get migrationsAssembly() { return this._assembly; }
@@ -132,19 +134,37 @@ class Migrator {
         return (mod && mod.default !== undefined) ? mod.default : mod;
     }
 
-    /**
-     * The columns that the migrations after this one drop: { tableName, name, migration }. A new
-     * database never has them, because createTable() makes a table as its class is today.
-     */
-    async _droppedAfter(id) {
-        const dropped = [];
-        for (const later of this.getMigrations().filter(other => MigrationsAssembly.compareIds(other, id) > 0)) {
+    /** What the up() of a migration says of columns: { id, changes, words }, see columnChanges.js. */
+    async _readUp(id) {
+        if (!this._read.has(id)) {
             let up;
-            // One that cannot be loaded says so when its turn comes.
-            try { up = (await this._loadMigration(this.migrationsAssembly.getMigrationFile(later))).prototype.up; } catch { continue; }
-            for (const column of droppedColumns(up)) dropped.push({ ...column, migration: later.replace(/\.js$/, '') });
+            // One that cannot be loaded says so when its turn comes. Until then nobody knows what it does.
+            try { up = (await this._loadMigration(this.migrationsAssembly.getMigrationFile(id))).prototype.up; } catch { return { id, changes: [], words: null }; }
+            const migration = id.replace(/\.js$/, '');
+            this._read.set(id, { id: migration, changes: columnChanges(up).map(change => ({ ...change, migration })), words: otherWords(up) });
         }
-        return dropped;
+        return this._read.get(id);
+    }
+
+    /**
+     * What an up() has to know of the others, for a new database: there createTable() makes a table as
+     * its class is today, and so as all migrations leave it. See _columnsNow() in schema.js.
+     */
+    _lookAhead(id) {
+        const later = () => Promise.all(this.getMigrations().filter(other => MigrationsAssembly.compareIds(other, id) > 0).map(other => this._readUp(other)));
+        return {
+            /** The tables that createTable() made in this run: name -> the columns that are as it made them. In small letters. */
+            made: this._made,
+            /** What this migration does to columns and rules: columnChanges(), each with its `migration`. */
+            here: async () => (await this._readUp(id)).changes,
+            /** The same for those after it, in their order. */
+            changes: async () => (await later()).flatMap(read => read.changes),
+            /** Does this migration, or one up to `last`, name one of these in SQL of its own? Also when that is not certain. */
+            names: async (names, last) => {
+                const all = await later();
+                return [await this._readUp(id), ...all.slice(0, all.findIndex(read => read.id === last) + 1)].some(({ words }) => !words || names.some(name => words.has(name.toLowerCase())));
+            },
+        };
     }
 
     /**
@@ -168,7 +188,7 @@ class Migrator {
         const MigrationCtor = await this._loadMigration(file);
         const instance = new MigrationCtor(this.dependencies.contextCtor);
         if (typeof instance[direction] !== 'function') throw new Error(`masterrecord: migration '${id}' has no ${direction}().`);
-        if (direction === 'up') instance._droppedLater = () => this._droppedAfter(id);
+        if (direction === 'up') instance._ahead = this._lookAhead(id);
         const ctx = (instance && instance.context) ? instance.context : this.context;
         const tableObj = await this._tableObject();
 
@@ -233,7 +253,7 @@ class Migrator {
         if (!file) throw new Error(`masterrecord: migration '${id}' has no file on disk.`);
         const MigrationCtor = await this._loadMigration(file);
         const instance = new MigrationCtor(this.dependencies.contextCtor);
-        if (direction === 'up') instance._droppedLater = () => this._droppedAfter(id);
+        if (direction === 'up') instance._ahead = this._lookAhead(id);
         const mctx = (instance && instance.context) ? instance.context : this.context;
         const tableObj = await this._tableObject();
         const captured = [];
@@ -290,6 +310,7 @@ class Migrator {
         const fromEmpty = !appliedMigrations && (!fromMigration || String(fromMigration) === Migrator.InitialDatabase);
         await this.context._ensureReady();
         const planned = new PlannedSchema(this.context, { empty: fromEmpty });
+        this._made.clear();
 
         // EF emits the history-table bootstrap when scripting from an empty database.
         if (fromEmpty || (appliedMigrations && !(await this.historyRepository.exists()))) {
@@ -368,6 +389,7 @@ class Migrator {
             await this.databaseCreator.create();
         }
         await this.historyRepository.createIfNotExists();
+        this._made.clear();
 
         const plan = await this.plan(targetMigration);
         const reverted = [];

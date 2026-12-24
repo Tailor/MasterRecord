@@ -134,7 +134,8 @@ Migration files are classes that extend `masterrecord.schema`. They must impleme
 | `dropTable(table.User)` / `renameTable({ tableName, newName })` | Drop or rename a table |
 | `addColumn({ tableName, name, type, nullable, unique, default, defaultSql, check, checkName, computedSql, computedStored })` / `dropColumn({ tableName, name })` | Add or drop a column |
 | `renameColumn({ tableName, name, newName })` | Rename a column and keep its data |
-| `alterColumn({ tableName, table: { name, type, nullable, default, defaultSql } })` | [Change a column](#modifying-columns). SQLite rebuilds the table from the model and does not read the values you pass |
+| `alterColumn({ tableName, table: { name, type, nullable, default, defaultSql } })` | [Change a column](#modifying-columns). Its `check()` stays |
+| `addCheck({ tableName, name, check, checkName })` / `dropCheck({ tableName, name, check, checkName })` | [Add or drop a rule](#changing-a-rule-addcheck-and-dropcheck) of a table that exists (1.60.3) |
 | `dropNotNull({ tableName, name })` | [Make a column optional in place](#making-a-column-optional-in-place-dropnotnull) |
 | `createIndex({ tableName, columnName, indexName, unique, where })` / `dropIndex({ tableName, indexName })` | [An index](#indexes) on one column |
 | `createCompositeIndex({ tableName, columns, indexName, unique, where })` / `dropCompositeIndex({ tableName, indexName })` | An index on more than one column |
@@ -219,18 +220,39 @@ class MakeAgeRequired extends masterrecord.schema {
 export default MakeAgeRequired;
 ```
 
-On SQLite the table is rebuilt from the entity class, so change the class first. The rebuild keeps the rows, the table's indexes and triggers, and the foreign keys, triggers and views
-of other tables that name it (1.60.2). An index or trigger over a column that the class no longer has goes with that column, and the log says so. It is all or nothing: when a unique index does
-not fit the new values, the migration stops and the table is as it was. Inside a transaction of your own, a table that others point at is refused: SQLite does not let go of the foreign keys there,
-and would delete the rows that point at it.
+Say all of the column again. What you leave out goes: on MySQL and SQLite a `default`, `defaultSql` or `computedSql`. `add-migration` writes them all. The `check()` of the column stays;
+[`addCheck()` and `dropCheck()`](#changing-a-rule-addcheck-and-dropcheck) change that. A `unique` that you do not mention stays too.
 
-`alterColumn()` says all of a column again except its `check()`: the table keeps the one it has. Only when SQLite makes the table again for another change does it take the one of the class. Leave `defaultSql` or `computedSql` out on MySQL, and the column loses them;
-`add-migration` writes them.
+**On SQLite** the table is made again with the column as you give it, and everything else as it was (1.60.3; before, all of it came from the class, so `down()` changed nothing). When you leave out
+`nullable`, the class still says what the columns are. The rebuild keeps the rows, the table's indexes and triggers, and the foreign keys, triggers and views of other tables that name it (1.60.2).
+It is all or nothing: when a unique index does not fit the new values, the migration stops and the table is as it was. Inside a transaction of your own, a table that others point at is refused:
+SQLite does not let go of the foreign keys there, and would delete the rows that point at it.
+
+**A computed column** gets another expression with `computedSql`, and its values are worked out again. PostgreSQL 16 cannot change one in place, so there the column is dropped and added again, with
+its indexes, rules and foreign keys (1.60.3). It becomes the last column of its table. An ordinary column that becomes a computed one loses its values, and `down()` cannot bring them back.
+
+### Changing a rule: `addCheck` and `dropCheck`
+
+When a `check()` in the class changes, comes or goes, `add-migration` writes these two (1.60.3). They work on every database:
+
+```javascript
+async up(table) {
+    await this.init(table);
+    await this.dropCheck({ tableName: 'Order', name: 'qty', check: 'qty > 0' });
+    await this.addCheck({ tableName: 'Order', name: 'qty', check: 'qty > 0 AND qty < 100', checkName: 'ck_order_qty' });
+}
+```
+
+- `name` is the column that has the rule, and `checkName` the name of the rule itself. With a `checkName`, `dropCheck()` needs no more than that and `tableName`.
+- A rule without a name gets one from MySQL and PostgreSQL, and they keep it in words of their own. `dropCheck()` finds it by what it says: its columns, values and comparisons, and their order. When more than one
+  rule fits, it stops and asks for `checkName`. A rule that the table does not have is skipped, and the log says so.
+- `addCheck()` skips a rule that the table has already. It fails when a row breaks the rule: correct the rows first.
+- SQLite makes the table again for each of them, as `alterColumn()` does.
 
 ### Making a column optional in place: `dropNotNull`
 
-`alterColumn` restates the whole column (on PostgreSQL it also sets the type, and on SQLite it rebuilds the table from the
-model). To only relax NOT NULL — for example on a legacy column the model no longer declares — use `dropNotNull`:
+`alterColumn` restates the whole column (on PostgreSQL it also sets the type, and on SQLite it makes the table
+again). To only relax NOT NULL — for example on a legacy column the model no longer declares — use `dropNotNull`:
 
 ```javascript
 class AppTokenLegacyCredentials extends masterrecord.schema {
@@ -461,9 +483,21 @@ export default AddIndexes;
 `add-migration` writes the `dropIndex()` before the `dropColumn()`; in a migration of an older version it comes after it, which works too. `dropIndex()` and
 `dropCompositeIndex()` skip an index that is gone. `createIndex()` and `createCompositeIndex()` skip one whose name the table has already (1.60.1 on MySQL).
 
-**An index in one migration, and its column dropped in a later one.** In a new database `createTable()` makes the table as the class is today, so the column never comes. `createIndex()` and
-`createCompositeIndex()` then skip the index and log which migration drops the column (1.60.2). They find that in the later migrations, in a call that names both:
-`this.dropColumn({ tableName: 'User', name: 'nickname' })`. Names from a variable are not found. An index over any other column that is missing is an error.
+**A column that a later migration drops or renames.** In a new database `createTable()` makes the table as the class is today. So a column that goes later never comes, and one that gets another
+name later has it from the start. A migration in between still names the old column. `alterColumn()`, `renameColumn()`, `addCheck()`, `createIndex()` and `createCompositeIndex()` then skip a column
+that goes, and the log says which migration drops it; one that is renamed they change under its new name (1.60.2 for indexes that go, 1.60.3 for the rest). They find that in the later migrations, in
+calls that name everything: `this.dropColumn({ tableName: 'User', name: 'nickname' })`, `this.renameColumn({ tableName: 'User', name: 'nick', newName: 'nickname' })`. Names from a variable are not
+found. Any other column that is missing is an error.
+
+**A column that takes the name of another one.** Add the new column, copy the values, drop the old column and give the new one its name, in one migration or in several. Each step runs as it is
+written, on a database with rows and on a new one. In a new database the name at the end is there from the start; `renameColumn()` drops that empty column and the real one takes its place.
+
+```js
+await this.addColumn({ tableName: 'Item', name: 'amount_new', type: 'string', nullable: true });
+await this.context.execute('UPDATE "Item" SET amount_new = amount');   // MySQL: `Item`
+await this.dropColumn({ tableName: 'Item', name: 'amount' });
+await this.renameColumn({ tableName: 'Item', name: 'amount_new', newName: 'amount' });
+```
 
 **Removing a relation.** When a `belongsTo()` goes from the class, `add-migration` drops its column, for example `author_id`, with the foreign key and the indexes over it (1.60.1; before, the
 column stayed). Its values go too, so read the migration before you run it. When the class still declares `author_id` as a column, that column stays with its values, and so does the foreign
@@ -477,21 +511,31 @@ For an index over a part of the rows, such as one default per scope, see [Partia
 
 ### What older versions left out
 
-Before 1.60.2 two kinds of generated migrations lost something. Databases where they ran stay as they are until you repair them.
+Some migrations that an older version generated lost something. Databases where they ran stay as they are until you repair them.
 
-**A column added with `defaultSql()`, `check()` or `computed()`** came as an ordinary one, on every database. A new migration written by hand repairs it:
+**A column added with `defaultSql()`, `check()` or `computed()`** came as an ordinary one before 1.60.2, on every database. A new migration written by hand repairs it:
 
 ```javascript
-// defaultSql: say the column again. On SQLite this makes the table again from the class, with its rules too.
+// defaultSql: say the column again
 await this.alterColumn({ tableName: 'Order', name: 'placed_at', type: 'datetime', nullable: true, defaultSql: 'CURRENT_TIMESTAMP' });
 // computed: the values are worked out again
 await this.dropColumn({ tableName: 'Order', name: 'total' });
 await this.addColumn({ tableName: 'Order', name: 'total', type: 'integer', nullable: true, computedSql: 'price * qty' });
-// check: fails when a row breaks the rule. SQLite knows this from 3.53 on (better-sqlite3 13)
-await this.context.execute('ALTER TABLE "Order" ADD CONSTRAINT ck_order_qty CHECK (qty > 0)');   // MySQL: `Order`
+// check: fails when a row breaks the rule
+await this.addCheck({ tableName: 'Order', name: 'qty', check: 'qty > 0', checkName: 'ck_order_qty' });
 ```
 
-**A column that got another type, on SQLite**, took the indexes and triggers of its table along. Compare `await ctx.database.listIndexes('Order')` with your class, and make what is missing again with
+**A `check()` that changed**, and a `computed()` that changed on SQLite and PostgreSQL, stayed as it was before 1.60.3. Say what the class says now:
+
+```javascript
+await this.dropCheck({ tableName: 'Order', name: 'qty', check: 'qty > 0' });                      // the old rule
+await this.addCheck({ tableName: 'Order', name: 'qty', check: 'qty > 0 AND qty < 100' });         // the one of the class
+await this.alterColumn({ tableName: 'Order', name: 'total', type: 'integer', nullable: true, computedSql: 'price * qty' });
+```
+
+**A `unique()` column that got another type, on MySQL**, has one more unique index each time, such as `email_2`. `await this.dropIndex({ tableName: 'User', indexName: 'email_2' })` removes it.
+
+**A column that got another type, on SQLite**, before 1.60.2 took the indexes and triggers of its table along. Compare `await ctx.database.listIndexes('Order')` with your class, and make what is missing again with
 `createIndex()`, `createCompositeIndex()`, `createGuard()` or `createFullTextIndex()`. Other tables, triggers and views may name a table that is gone. This finds them:
 
 ```sql
@@ -527,9 +571,9 @@ The snapshot goes back to what it was before the migration, so the next `add-mig
 Migrations are designed to fail loudly and be observable — there are no silent no-ops:
 
 - **Generated migrations are self-contained.** `add-migration` bakes the full column spec into each `addColumn`/`dropColumn` (`await this.addColumn({ tableName, name, type, … })`), so a migration replays deterministically on every database regardless of how far the committed snapshot has advanced.
-- **Idempotent column ops.** `addColumn` skips if the column already exists (symmetric with `dropColumn`'s skip-if-gone and `createTable`'s `IF NOT EXISTS`), so re-running a migration — or applying one to a database that already has part of the schema — is safe. The existence check uses live introspection, which throws on a real error, so a genuine failure still aborts loudly. `dropIndex` and `dropCompositeIndex` skip an index that is gone (on MySQL since 1.59.0). `createIndex` and `createCompositeIndex` skip one whose column a later migration drops (1.60.2).
+- **Idempotent column ops.** `addColumn` skips if the column already exists (symmetric with `dropColumn`'s skip-if-gone and `createTable`'s `IF NOT EXISTS`), so re-running a migration — or applying one to a database that already has part of the schema — is safe. The existence check uses live introspection, which throws on a real error, so a genuine failure still aborts loudly. `dropIndex` and `dropCompositeIndex` skip an index that is gone (on MySQL since 1.59.0). In a new database a step on a column that [a later migration drops or renames](#indexes) is skipped or uses the new name (1.60.3).
 - **`down()` undoes the indexes too.** The generated `down()` drops the indexes that `up()` made and makes those again that it dropped (1.55.0).
-- **Loud failures.** `addColumn`/`dropColumn`/`alterColumn`/`dropNotNull` and the index operations throw on an incomplete operand or a context with no database; introspection (`tableExists`/`getTableInfo`) throws on a real error instead of masquerading as “table absent”; MySQL throws on partial-index `where`. A failed step aborts the migration rather than marking it applied.
+- **Loud failures.** `addColumn`/`dropColumn`/`alterColumn`/`addCheck`/`dropCheck`/`dropNotNull` and the index operations throw on an incomplete operand or a context with no database; introspection (`tableExists`/`getTableInfo`) throws on a real error instead of masquerading as “table absent”; MySQL throws on partial-index `where`. A failed step aborts the migration rather than marking it applied.
 - **Observable DDL.** Every statement run by a migration is logged as `[masterrecord:migration] …`, **including in production**. Set `MR_SILENT_MIGRATIONS=true` to suppress it.
 
 ## Seed Data
