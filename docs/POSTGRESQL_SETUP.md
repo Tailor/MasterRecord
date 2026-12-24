@@ -145,7 +145,7 @@ this.env({
 How it works:
 - The schema is applied to **every pooled connection** via libpq's `search_path` startup option, so introspection, migrations (DDL), and runtime queries all resolve to it — no per-query schema qualification needed.
 - **Connection pools are keyed by schema.** Two contexts pointed at the same database but different schemas get **separate** pools, so one context's `search_path` can never bleed into another's.
-- On connect, MasterRecord runs `CREATE SCHEMA IF NOT EXISTS "<schema>"`, so a fresh deploy self-creates the schema before any table is created in it.
+- On connect, MasterRecord creates the schema when it is missing, so a fresh deploy self-creates it before any table is created in it. The user needs the right to create schemas only then.
 - `schema: 'x'` looks in `x` only (1.55.0; before, it looked in `public` too, and used a table of the same name there). An extension or a table in `public` needs `searchPath: 'x,public'`.
 - With `searchPath`, a table of the same name in a later schema counts as existing: it is not created in the first one. When both have the same tables, use `schema`.
 

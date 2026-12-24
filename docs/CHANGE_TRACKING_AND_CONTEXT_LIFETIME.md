@@ -79,7 +79,7 @@ If you set a `no-track` default on a shared/long-lived context, remember every w
 | `await post.author` (lazy) | lazy-loading proxies | An unloaded navigation returns a Promise that loads it once and caches it; loaded navigations read synchronously. `lazyLoadingOff()` → `null` until loaded explicitly. |
 | `post.author = anAuthor` / `post.author_id = id` | relationship fix-up | Assigning a parent sets the FK and marks dirty; changing the FK invalidates a loaded parent. Engines persist the **key**, never the navigation object. |
 | `(await post.tags).add(tag)` / `.remove(tag)`, `ctx.entry(post).collection('tags')` | `Collection(n).Add/Remove` | `db.manyToMany('Tag')` synthesizes the join entity (EF skip navigation); add tracks a join row (new targets inserted first), remove schedules its DELETE; hasMany add sets the child FK. Persisted by `saveChanges()`. |
-| `post.author = aNewAuthor`, `author.posts = [post]` | relationship fix-up | A row that is not saved yet is saved together with the other, the parent first (1.53.0). |
+| `post.author = aNewAuthor`, `aNewAuthor.posts = [post]` | relationship fix-up | The new author is saved together with the post, the author first (1.53.0). To an author that is saved already, add a post with `(await author.posts).add(post)`: a list that you assign or `push()` to is not looked at then. |
 
 `clearChangeTracker()` drops pending changes, so on a shared context it can destroy another in-flight request's writes — it is not a safe per-request mitigation. Use request-scoped contexts or `asNoTracking()` instead.
 
@@ -191,7 +191,7 @@ try { ...; await db.commit(); } catch (e) { await db.rollback(); throw e; }
 // savepoints inside an open transaction
 await db.createSavepoint('beforeBulk');
 ...
-await db.rollbackToSavepoint('beforeBulk');   // undo since the savepoint; the savepoint is gone afterwards
+await db.rollbackToSavepoint('beforeBulk');   // undo since the savepoint; make a new one to go on (SQLite removes it)
 // or: await db.releaseSavepoint('beforeBulk');  keep the work
 ```
 

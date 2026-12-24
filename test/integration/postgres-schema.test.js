@@ -91,4 +91,28 @@ for (const eng of engines('pg-schema').filter(e => e.name === 'postgres')) {
         }
         assert.equal(lines.filter(l => /'PsRow' is made in the schema 'mr_tenant'; 'public' has a table of that name too/.test(l)).length, 1);
     });
+
+    test('[postgres] schema: a user without the right to make schemas uses one that is there', eng.opts, async () => {
+        const { db } = await eng.open([PsRow]);
+        await drop(db);
+        const plain = { schema: 'mr_tenant', user: 'mr_plain', password: 'local-trust' };
+        const gone = async () => { await db.execute('DROP OWNED BY mr_plain').catch(() => {}); await db.execute('DROP ROLE IF EXISTS mr_plain'); };
+        await gone();
+        await db.execute("CREATE ROLE mr_plain LOGIN PASSWORD 'local-trust'");
+        try {
+            await assert.rejects(() => using(plain, () => {}), /permission denied/);
+            const [{ left }] = await db.query("SELECT COUNT(*)::int AS left FROM pg_stat_activity WHERE usename = 'mr_plain'");
+            assert.equal(left, 0, 'a connection that failed leaves none open');
+
+            await eng.open([PsRow], { settings: { schema: 'mr_tenant' } });
+            await db.execute('GRANT USAGE ON SCHEMA mr_tenant TO mr_plain');
+            await db.execute('GRANT ALL ON ALL TABLES IN SCHEMA mr_tenant TO mr_plain');
+            await db.execute('GRANT ALL ON ALL SEQUENCES IN SCHEMA mr_tenant TO mr_plain');
+            await using(plain, async (tenant) => {
+                await tenant.PsRow.insert({ name: 'plain' });
+                assert.deepEqual(await names(tenant, 'PsRow'), ['plain']);
+                await tenant.close();
+            });
+        } finally { await drop(db); await gone(); }
+    });
 }
