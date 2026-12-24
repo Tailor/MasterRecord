@@ -1177,7 +1177,7 @@ a file's pooled connection at once; it throws while a context is still open on t
 
 ```javascript
 await db.transaction(async () => {
-    // PostgreSQL LOCK TABLE … IN SHARE ROW EXCLUSIVE MODE; SQLite: the write lock now; MySQL throws.
+    // First, before anything is read. PostgreSQL LOCK TABLE … IN SHARE ROW EXCLUSIVE MODE; SQLite: the write lock now; MySQL throws.
     await db.database.lockTable(['Proof', 'ProofVersion'], { mode: 'share row exclusive' });
     // …
 });
@@ -1189,6 +1189,17 @@ other.connectionInTransaction;  // true when this code was called from inside an
 const fault = db.injectFault({ op: 'addColumn', table: 'T', when: 'after', error: { message: 'lost', code: 'ETIMEDOUT' } });
 db.injectFault({ op: 'write', times: Infinity, error: 'must not write' });   // every write fails until clearFaults()
 db.clearFaults();
+```
+
+**`lockTable()` on SQLite** waits while another process has the write lock, up to the connection's `timeout` (a setting
+beside `connection`, in milliseconds; 5000 without it). After that it fails with `SQLITE_BUSY`.
+
+It can only wait when nothing was read in the transaction before it. SQLite does not wait for the write lock in a
+transaction that has read: `lockTable()` then fails with `SQLITE_BUSY` at once, whatever the `timeout`. When you must read
+first, or are not sure, take the lock at the start. That always waits, up to the same `timeout`:
+
+```javascript
+await fileDb.transaction(async () => { /* read, decide, write */ }, { lock: 'immediate' });   // SQLite only
 ```
 
 ### Query plans and maintenance (1.48.0)

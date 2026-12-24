@@ -1,5 +1,17 @@
 # MasterRecord Changelog
 
+## v1.59.1 — `lockTable()` waits for the write lock on SQLite
+
+Tested on SQLite (journal modes `delete` and `wal`), PostgreSQL 16 and MySQL 8.4. Nothing changes on PostgreSQL and MySQL.
+
+| On SQLite | Before | Now |
+|---|---|---|
+| `database.lockTable()` while another process has the write lock | failed with `SQLITE_BUSY` at once, whatever the `timeout` | waits up to the connection's `timeout`, then fails with `SQLITE_BUSY` |
+
+- **Why:** it asked first whether the tables exist. That is a read, and SQLite does not wait for the write lock in a transaction that has read. Now it takes the lock first and looks for the tables after it.
+- **Call it before the first read of the transaction.** After a read SQLite still cannot wait. `transaction(fn, { lock: 'immediate' })` takes the lock at the start and always waits. The guide says so now.
+- A table that does not exist gives the same error as before. If the first table of the list exists and a later one does not, the write lock is already taken by then, and stays until the transaction ends.
+
 ## v1.58.0 — the older faults that were left
 
 All of it was tested on SQLite, PostgreSQL 16 and MySQL 8.4.
