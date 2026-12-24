@@ -1,5 +1,30 @@
 # MasterRecord Changelog
 
+## v1.60.2 — generated migrations that change a column
+
+Tested on SQLite, PostgreSQL 16 and MySQL 8.4: up, down, the script and a new database.
+
+**Fixed**
+
+| | Before | Now |
+|---|---|---|
+| A column that gets another type, on SQLite | every index and trigger of its table was gone, without a word, unique indexes too | they stay |
+| The same when another table points at that table | no row could be added to the other table any more: `no such table: main._temp_alter_column_update`. Triggers and views that name the table failed too | works |
+| `defaultSql()`, `check()` and `computed()` of a column added to a table that exists | lost: the column came as an ordinary one | the column has them. When it goes, `down()` brings it back with them |
+| A `defaultSql()` or `computed()` column that gets another type, on MySQL | the default went, and the computed column became an ordinary one | both stay |
+| A `computed()` column that gets another type, on PostgreSQL | failed | works |
+| A new database, when one migration adds an index to a column and a later one drops that column | `update-database` failed: there is no such column | works. The index is skipped, and the log says which migration drops the column |
+
+An index over a column that is missing for any other reason, such as a wrong name, is an error as before.
+
+**Look at these before you update**
+- **Migrations that are there already do not change.** One that added a column with `defaultSql()`, `check()` or `computed()` still adds it without. Put them in the migration, or in databases where it has run [add them by hand](docs/MIGRATIONS_GUIDE.md#what-older-versions-left-out).
+- **SQLite databases where a column got another type** with an older version may miss indexes and triggers, and other tables may name a table that is gone. [How to find and repair that](docs/MIGRATIONS_GUIDE.md#what-older-versions-left-out).
+- On SQLite a unique index now stays when its table is made again. When the change makes two values the same, the migration stops and nothing has changed. Before, the index vanished.
+- On SQLite, inside a transaction of your own, `alterColumn()` and `syncTable()` refuse to make a table again that others point at. Before, that deleted the rows that point at it. `update-database` is not affected.
+- `alterColumn()` does not change a `check()`: the one the table has stays. Only when SQLite makes the table again for another change does it take the one of the class.
+- MySQL refuses a `check()` of a column that names another column. Such a migration now fails there; before, the rule was left out.
+
 ## v1.60.1 — generated migrations that change a relation or an index
 
 Tested on SQLite, PostgreSQL 16 and MySQL 8.4: up, down, the script and a new database.

@@ -166,8 +166,9 @@ class migrationPostgresQuery {
 
             // Change type. PostgreSQL turns no text into another type unless told
             // how. A text keeps the plain form: a cast would cut a value that is
-            // too long for VARCHAR(n), where the plain form is an error.
-            const using = /^(VARCHAR|TEXT|BYTEA)/.test(type) ? '' : ` USING "${colName}"::${type}`;
+            // too long for VARCHAR(n), where the plain form is an error. A computed
+            // column is computed again, and takes no USING.
+            const using = col.computedSql || /^(VARCHAR|TEXT|BYTEA)/.test(type) ? '' : ` USING "${colName}"::${type}`;
             statements.push(`ALTER TABLE "${tableName}" ALTER COLUMN "${colName}" TYPE ${type}${using}`);
 
             // Change nullability

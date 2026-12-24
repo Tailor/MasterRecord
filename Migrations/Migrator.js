@@ -5,6 +5,7 @@ import MigrationsAssembly from './MigrationsAssembly.js';
 import { createHistoryRepository } from './HistoryRepository.js';
 import HistoryRow from './HistoryRow.js';
 import { PlannedSchema, planOn, statementText } from './plannedSchema.js';
+import { droppedColumns } from './droppedColumns.js';
 
 /**
  * Decides which migrations to apply and which to revert (EF `Migrator`).
@@ -132,6 +133,21 @@ class Migrator {
     }
 
     /**
+     * The columns that the migrations after this one drop: { tableName, name, migration }. A new
+     * database never has them, because createTable() makes a table as its class is today.
+     */
+    async _droppedAfter(id) {
+        const dropped = [];
+        for (const later of this.getMigrations().filter(other => MigrationsAssembly.compareIds(other, id) > 0)) {
+            let up;
+            // One that cannot be loaded says so when its turn comes.
+            try { up = (await this._loadMigration(this.migrationsAssembly.getMigrationFile(later))).prototype.up; } catch { continue; }
+            for (const column of droppedColumns(up)) dropped.push({ ...column, migration: later.replace(/\.js$/, '') });
+        }
+        return dropped;
+    }
+
+    /**
      * Revert every applied migration that is newer than `targetMigration`, and its
      * record, newest first. Unlike migrate(target) it applies nothing.
      * @returns {Promise<string[]>} The migrations it reverted
@@ -152,6 +168,7 @@ class Migrator {
         const MigrationCtor = await this._loadMigration(file);
         const instance = new MigrationCtor(this.dependencies.contextCtor);
         if (typeof instance[direction] !== 'function') throw new Error(`masterrecord: migration '${id}' has no ${direction}().`);
+        if (direction === 'up') instance._droppedLater = () => this._droppedAfter(id);
         const ctx = (instance && instance.context) ? instance.context : this.context;
         const tableObj = await this._tableObject();
 
@@ -216,6 +233,7 @@ class Migrator {
         if (!file) throw new Error(`masterrecord: migration '${id}' has no file on disk.`);
         const MigrationCtor = await this._loadMigration(file);
         const instance = new MigrationCtor(this.dependencies.contextCtor);
+        if (direction === 'up') instance._droppedLater = () => this._droppedAfter(id);
         const mctx = (instance && instance.context) ? instance.context : this.context;
         const tableObj = await this._tableObject();
         const captured = [];
