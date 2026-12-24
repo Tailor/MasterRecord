@@ -246,7 +246,7 @@ The rest of `ctx.database` (reading the schema, locks, plans) is in the table ab
 
 | Kind | Methods |
 |------|---------|
-| Types | `string([n])`, `text()`, `mediumtext()`, `longtext()`, `integer()`, `bigint()`, `float()`, `decimal()`, `boolean()`, `date()`, `time()`, `datetime()`, `timestamp()`, `json()`, `owned([Class])`, `uuid()`, `binary()`, `type(name, [size])` for others, such as `type('jsonb')`. What they are on each engine: [Field types](../readme.md#field-types) |
+| Types | `string([n])`, `text()`, `mediumtext()`, `longtext()`, `integer()`, `bigint()`, `float()`, `decimal([precision, scale])`, `boolean()`, `date()`, `time()`, `datetime()`, `timestamp()`, `json()`, `owned([Class])`, `uuid()`, `binary()`, `type(name, [size])` for others, such as `type('jsonb')`. What they are on each engine: [Field types](../readme.md#field-types) |
 | Keys | `primary()`, `auto()`; two or more `primary()` columns make a composite key |
 | NULL | `nullable()` (the default), `notNullable()`; `notNullable({ allowEmpty: true })` also accepts `''` in a text (1.44.0) |
 | Values | `default(value)`, `defaultSql(sql)`, `computed(sql, { stored })`, `check(sql, [name])`, `rowVersion()`, `concurrencyToken()` |

@@ -500,7 +500,8 @@ class User {
 | `mediumtext`      | TEXT          | MEDIUMTEXT    | TEXT      |
 | `longtext`        | TEXT          | LONGTEXT      | TEXT      |
 | `float`           | DOUBLE PRECISION | DOUBLE     | REAL      |
-| `decimal`         | DECIMAL       | DECIMAL       | REAL      |
+| `decimal`         | DECIMAL       | DECIMAL(38,10) | REAL     |
+| `decimal(12, 2)`  | DECIMAL(12,2) | DECIMAL(12,2) | REAL      |
 | `boolean`         | BOOLEAN       | TINYINT       | INTEGER   |
 | `date`            | TEXT          | TEXT          | TEXT      |
 | `time`            | TEXT          | TEXT          | TEXT      |
@@ -511,7 +512,7 @@ class User {
 | `uuid`            | UUID          | VARCHAR(36)   | TEXT      |
 | `binary`          | BYTEA         | BLOB          | BLOB      |
 
-`string(n)` is `VARCHAR(n)` on PostgreSQL and MySQL. MySQL's `DECIMAL` without a precision keeps no decimals: store money as whole cents in an `integer`.
+`string(n)` is `VARCHAR(n)` on PostgreSQL and MySQL. `decimal(12, 2)` has twelve digits, of which two are decimals (1.61.0). SQLite's `REAL` is not exact: store money as whole cents in an `integer` when your app runs there too.
 
 A `json()` column takes text and gives back the object: write `JSON.stringify(value)`, or let a [transformer](#field-transformers-advanced) do it.
 `owned()` takes and gives an object.

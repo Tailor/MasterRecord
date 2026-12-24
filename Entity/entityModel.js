@@ -134,8 +134,18 @@ class EntityModel {
         return this;
     }
 
-    decimal(){
+    /**
+     * A number with decimals: `db.decimal(12, 2)` is DECIMAL(12, 2) on PostgreSQL and MySQL, twelve digits of which two
+     * are decimals. Without a size PostgreSQL keeps every one, and MySQL ten. SQLite has REAL for both.
+     */
+    decimal(precision, scale = 0){
         this.obj.type = "decimal";
+        if(precision === undefined) return this;
+        const fits = (n, least, most) => Number.isInteger(n) && n >= least && n <= most;
+        if(!fits(precision, 1, 65) || !fits(scale, 0, Math.min(precision, 30))){
+            throw new Error(`decimal(precision, scale): a precision of 1 to 65 and a scale of 0 to 30 that is not above it, got decimal(${precision}, ${scale})`);
+        }
+        this.obj.typeSize = `${precision},${scale}`;
         return this;
     }
 

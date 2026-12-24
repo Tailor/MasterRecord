@@ -1,4 +1,4 @@
-import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause, hasOwnColumn, seedText } from "./ddlClauses.js";
+import { defaultClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause, hasOwnColumn, seedText } from "./ddlClauses.js";
 
 /**
  * A name in brackets, so that a table or column named order, group or index is
@@ -59,29 +59,12 @@ class migrationSQLiteQuery {
             colName = table.foreignKey;
         }
         colName = q(colName);
-        // DEFAULT clause
-        let defaultClause = "";
-        if(table.default !== undefined && table.default !== null){
-            let def = table.default;
-            if(table.type === 'boolean'){
-                def = (def === true || def === 'true') ? 1 : 0;
-                defaultClause = ` DEFAULT ${def}`;
-            }
-            else if(table.type === 'integer' || table.type === 'float' || table.type === 'decimal'){
-                defaultClause = ` DEFAULT ${def}`;
-            }
-            else{
-                const esc = String(def).replace(/'/g, "''");
-                defaultClause = ` DEFAULT '${esc}'`;
-            }
-        }
-
         assertDdlOptions(table);
         if (table.computedSql) {
             // DB-generated: no default / PK / autoincrement; the ORM never writes it.
             return `${colName} ${type}${computedClause(table, 'sqlite')}${nullName}${unique}${checkClause(table, q)}`;
         }
-        return `${colName} ${type}${nullName}${defaultClause || defaultSqlClause(table, 'sqlite')}${checkClause(table, q)}${unique}${primaryKey}${auto}`;
+        return `${colName} ${type}${nullName}${defaultClause(table, 'sqlite')}${checkClause(table, q)}${unique}${primaryKey}${auto}`;
     }
 
     // Public accessor for the resolved SQLite column type (affinity) of a

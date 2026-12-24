@@ -1,11 +1,6 @@
-import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause, hasOwnColumn, mysqlText } from "./ddlClauses.js";
+import { stringLength, decimalSize, defaultClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause, hasOwnColumn, mysqlText } from "./ddlClauses.js";
 
 // verison 0.0.4
-/** The length of a db.string(n) column: a whole number from 1 to 65535, else 255. */
-function stringLength(size){
-    const n = Number(size);
-    return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 255;
-}
 
 class migrationMySQLQuery {
 
@@ -56,42 +51,13 @@ class migrationMySQLQuery {
         if(table.relationshipType === 'belongsTo' && table.foreignKey){
             tableName = table.foreignKey;
         }
-        let defaultValue  = "";
-        if(table.default !== undefined && table.default !== null){
-            let def = table.default;
-            if(table.type === 'boolean'){
-                def = this.boolType(def);
-                defaultValue = ` DEFAULT ${def}`;
-            }
-            else if(table.type === 'integer' || table.type === 'float' || table.type === 'decimal'){
-                defaultValue = ` DEFAULT ${def}`;
-            }
-            else{
-                const esc = mysqlText(def);
-                defaultValue = ` DEFAULT '${esc}'`;
-            }
-        }
-
         assertDdlOptions(table);
         const q = (n) => '`' + String(n).replace(/`/g, '``') + '`';
         if (table.computedSql) {
             // DB-generated: no default / PK / autoincrement; the ORM never writes it.
             return `${q(tableName)} ${type}${computedClause(table, 'mysql')}${nullName}${unique}${checkClause(table, q)}`;
         }
-        return `${q(tableName)} ${type}${nullName}${defaultValue || defaultSqlClause(table, 'mysql')}${checkClause(table, q)}${unique}${primaryKey}${auto}`;
-    }
-
-    boolType(type){
-        switch(type) {
-            case "true":
-            case true:
-                return "1";
-            case "false":
-            case false:
-                return "0";
-            default:
-                return type;
-        }
+        return `${q(tableName)} ${type}${nullName}${defaultClause(table, 'mysql')}${checkClause(table, q)}${unique}${primaryKey}${auto}`;
     }
 
     typeManager(type, size){
@@ -109,7 +75,8 @@ class migrationMySQLQuery {
                 // JavaScript numbers are doubles; FLOAT(24) kept only 24 bits.
                 return "DOUBLE"
             case "decimal":
-                return "DECIMAL"
+                // Without a size MySQL keeps no decimals at all.
+                return `DECIMAL(${decimalSize(size || '38,10')})`
             case "datetime":
             case "timestamp":
             case "date":

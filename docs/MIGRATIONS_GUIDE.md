@@ -130,7 +130,7 @@ Migration files are classes that extend `masterrecord.schema`. They must impleme
 
 | Method | Description |
 |---|---|
-| `createTable(table.User)` | Create the table with its indexes and foreign keys. A table that exists gets the columns it misses |
+| `createTable(table.User)` | Create the table with its indexes and foreign keys. A table that exists goes to `syncTable()` |
 | `dropTable(table.User)` / `renameTable({ tableName, newName })` | Drop or rename a table |
 | `addColumn({ tableName, name, type, nullable, unique, default, defaultSql, check, checkName, computedSql, computedStored })` / `dropColumn({ tableName, name })` | Add or drop a column |
 | `renameColumn({ tableName, name, newName })` | Rename a column and keep its data |
@@ -141,9 +141,9 @@ Migration files are classes that extend `masterrecord.schema`. They must impleme
 | `createCompositeIndex({ tableName, columns, indexName, unique, where })` / `dropCompositeIndex({ tableName, indexName })` | An index on more than one column |
 | `createFullTextIndex()` / `dropFullTextIndex()` / `rebuildFullTextIndex()` | [Full-text search](#full-text-search-indexes) |
 | `createGuard()` / `dropGuard()` | [Row guards](#row-guards-refusing-writes-declaratively-createguard--dropguard) |
-| `addForeignKey({ tableName, column, refTable, refColumn, onDelete, name })` / `dropForeignKey({ tableName, name })` | A foreign key on a table that exists, on MySQL and PostgreSQL. SQLite throws: there the key is made with the table |
+| `addForeignKey({ tableName, column, refTable, refColumn, onDelete, name })` / `dropForeignKey({ tableName, column, name, withIndex })` | [A foreign key](#foreign-keys-addforeignkey-and-dropforeignkey) of a table that exists (on SQLite since 1.61.0) |
 | `seed(tableName, row)` / `bulkSeed(tableName, rows)` | [Seed data](#seed-data) |
-| `syncTable(table.User)` | Compare the table with the model and change what differs |
+| `syncTable(table.User)` | [Make a table that exists follow the model](#a-table-that-is-there-already-synctable) |
 | `createDatabase()` | Create the database when it is missing; `init()` does this already |
 | `context.execute(sql, params)` | SQL of your own |
 
@@ -194,6 +194,8 @@ export default AddPhoneToUser;
 
 Without `nullable: true` the column is NOT NULL, and a table that holds rows refuses that unless there is also a `default`.
 
+`default` takes what the class says: text, a number, a boolean, a `Date`, and for a `json` column an object or a list (1.61.0). On MySQL, `text`, `json` and the date types take one too (1.61.0).
+
 ### Modifying columns
 
 ```javascript
@@ -221,14 +223,16 @@ export default MakeAgeRequired;
 ```
 
 Say all of the column again. What you leave out goes: a `default`, `defaultSql` or `computedSql` (on PostgreSQL a default since 1.60.3). `add-migration` writes them all. The `check()` of the
-column stays; [`addCheck()` and `dropCheck()`](#changing-a-rule-addcheck-and-dropcheck) change that. A new default is for new rows: those that are there keep their values.
+column stays; [`addCheck()` and `dropCheck()`](#changing-a-rule-addcheck-and-dropcheck) change that. A new default is for new rows: those that are there keep their values. Only when the column becomes required
+do the rows without a value get it, as Entity Framework does (1.61.0 on MySQL and PostgreSQL; before, the migration stopped).
+
+To change only the type, give the name and the type and nothing else: `{ name: 'age', type: 'bigint' }`. All the rest stays as it is, on every database (1.61.0).
 
 **`unique`** that you do not mention stays as it is. `unique: true` makes the column unique, and `unique: false` takes that away again, on every database (1.60.3). It takes away what `unique()` made,
 not an index of `createIndex()`; when such a one keeps the column unique, the log says so. A column with a value in more than one row cannot become unique. The migration then stops and says how many
 values that are, and no row is changed or removed. `NULL` may be in many rows.
 
-**On SQLite** the table is made again with the column as you give it, and everything else as it was (1.60.3; before, all of it came from the class, so `down()` changed nothing). When you leave out
-`nullable`, the class still says what the columns are. The rebuild keeps the rows, the table's indexes and triggers, and the foreign keys, triggers and views of other tables that name it (1.60.2).
+**On SQLite** the table is made again with the column as you give it, and everything else as it was (1.60.3; before, all of it came from the class, so `down()` changed nothing). The rebuild keeps the rows, the table's indexes and triggers, and the foreign keys, triggers and views of other tables that name it (1.60.2).
 It is all or nothing: when a unique index does not fit the new values, the migration stops and the table is as it was. Inside a transaction of your own, a table that others point at is refused:
 SQLite does not let go of the foreign keys there, and would delete the rows that point at it.
 
@@ -252,6 +256,33 @@ async up(table) {
   rule fits, it stops and asks for `checkName`. A rule that the table does not have is skipped, and the log says so.
 - `addCheck()` skips a rule that the table has already. It fails when a row breaks the rule: correct the rows first.
 - SQLite makes the table again for each of them, as `alterColumn()` does.
+
+### Foreign keys: `addForeignKey` and `dropForeignKey`
+
+A `belongsTo()` that comes to a class, goes from it, or gets another `onDelete` changes the foreign key too, and `add-migration` writes these calls (1.61.0). They work on every database:
+
+```javascript
+await this.addForeignKey({ tableName: 'Post', column: 'author_id', refTable: 'User', onDelete: 'SET NULL' });
+await this.dropForeignKey({ tableName: 'Post', column: 'author_id', withIndex: true });
+```
+
+- `onDelete` is `'CASCADE'` when you leave it out, or `'SET NULL'`, `'RESTRICT'` or `'NO ACTION'`. `refColumn` is `id` when you leave it out.
+- `addForeignKey()` also gives the column an index, which a deleted parent needs to find its children. It skips a foreign key that the column has already. It stops when a row points at a parent that does not
+  exist, says how many there are, and changes nothing.
+- `dropForeignKey()` finds the key by its column, whatever it is called, or by its `name`. The column stays with its values. `withIndex: true` also takes the index that came with the key.
+- To give a key another `onDelete`, drop it and add it again.
+- SQLite makes the table again for each of them, as `alterColumn()` does.
+
+### A table that is there already: `syncTable`
+
+`createTable()` of a table that exists, and `syncTable()`, make it follow its class (1.61.0 as described here):
+
+- A column that is missing comes, with its default, its foreign key and its indexes.
+- A column that is there gets the default of the class and is optional or required as the class says. The rows without a value get the default first. When a row still has none, PostgreSQL leaves the column
+  optional and says so in the log, SQLite writes `0` or an empty text, and MySQL stops with an error.
+- The type changes on SQLite, and on MySQL when something else about the column changes too. PostgreSQL keeps it. Use `alterColumn()` for a type.
+- A column that the class does not have stays, with its values. Before 1.61.0 SQLite dropped it when it had to make the table again.
+- Rules, indexes and foreign keys of columns that are there stay as they are, and so does the expression of a computed column.
 
 ### Making a column optional in place: `dropNotNull`
 
@@ -492,7 +523,7 @@ name later has it from the start. A migration in between still names the old col
 skip a column that goes, and the log says which migration drops it; one that is renamed they change under its new name (1.60.2 for indexes that go, 1.60.3 for the rest). `createFullTextIndex()` leaves
 the column out, and comes over the others. They find that in the later migrations, in
 calls that name everything: `this.dropColumn({ tableName: 'User', name: 'nickname' })`, `this.renameColumn({ tableName: 'User', name: 'nick', newName: 'nickname' })`. Names from a variable are not
-found. Any other column that is missing is an error.
+found, and neither is a column that only SQL of your own names. Any other column that is missing is an error.
 
 **A column that takes the name of another one.** Add the new column, copy the values, drop the old column and give the new one its name, in one migration or in several. Each step runs as it is
 written, on a database with rows and on a new one. In a new database the name at the end is there from the start; `renameColumn()` drops that empty column and the real one takes its place.
@@ -505,8 +536,8 @@ await this.renameColumn({ tableName: 'Item', name: 'amount_new', newName: 'amoun
 ```
 
 **Removing a relation.** When a `belongsTo()` goes from the class, `add-migration` drops its column, for example `author_id`, with the foreign key and the indexes over it (1.60.1; before, the
-column stayed). Its values go too, so read the migration before you run it. When the class still declares `author_id` as a column, that column stays with its values, and so does the foreign
-key: drop it with `dropForeignKey()` on MySQL and PostgreSQL. The other way round, a relation over a column that is there already gets no foreign key until you call `addForeignKey()`.
+column stayed). Its values go too, so read the migration before you run it. When the class still declares `author_id` as a column, that column stays with its values, and only the foreign key
+goes. The other way round, a relation over a column that is there already gives it a foreign key (both 1.61.0).
 A [script](#migration-commands) for SQLite that drops such a column needs SQLite 3.53 (`better-sqlite3` 13); `update-database` does not.
 
 MySQL needs an index for every foreign key. When you drop the last one that a foreign key can use, it first gets an index with the name of the foreign key (1.59.0).
@@ -514,9 +545,36 @@ Before, MySQL refused: `Cannot drop index … needed in a foreign key constraint
 
 For an index over a part of the rows, such as one default per scope, see [Partial indexes](#partial-indexes-a-declarative-where-1430).
 
+**A class that is gone.** When a class is no longer in the context, `add-migration` names it and writes the `dropTable()` in a comment, because its rows would go too. Take the comment away to drop the table (1.61.0;
+before, it said nothing).
+
 ### What older versions left out
 
 Some migrations that an older version generated lost something. Databases where they ran stay as they are until you repair them.
+
+**A relation that was added to a table that exists, that went, or that got another `onDelete`**, changed the column but not the foreign key before 1.61.0, and on SQLite and PostgreSQL its column has no index.
+Compare the tables with your classes, and say it once more:
+
+```javascript
+await this.dropForeignKey({ tableName: 'Post', column: 'author_id' });      // only for another onDelete
+await this.addForeignKey({ tableName: 'Post', column: 'author_id', refTable: 'User', onDelete: 'SET NULL' });
+```
+
+**A composite index that got other columns, another order, `unique` or `where` under the same name**, stayed as it was before 1.61.0. Drop it with `dropCompositeIndex()` and make it again.
+
+**A `string()` that got a length, or another one**, kept the old one before 1.61.0. The next `add-migration` does not find that one, for its snapshot has the length already. Say the column again with `alterColumn()`; `typeSize` is the length:
+
+```javascript
+await this.alterColumn({ tableName: 'User', name: 'email', type: 'string', typeSize: 320, nullable: false });
+```
+
+**A `decimal()` column on MySQL** was made without decimals before 1.61.0: 12.5 became 13. Give it a size with `db.decimal(12, 2)` and run `add-migration`. The decimals that were cut off do not come back.
+
+**Rows that `seed()` or `bulkSeed()` gave an id, on PostgreSQL**, did not move the counter of the table before 1.61.0, so that a new row could fail with `duplicate key value`. This moves it:
+
+```sql
+SELECT setval(pg_get_serial_sequence('"Role"', 'id'), (SELECT MAX(id) FROM "Role"));
+```
 
 **A column added with `defaultSql()`, `check()` or `computed()`** came as an ordinary one before 1.60.2, on every database. A new migration written by hand repairs it:
 
@@ -642,6 +700,8 @@ export default SeedUsers;
 
 Seeds are idempotent — re-running a migration won't create duplicate rows, because MasterRecord emits the database-native "insert or ignore" form (`INSERT OR IGNORE`, `INSERT IGNORE`, or `ON CONFLICT DO NOTHING`). This requires a unique constraint or primary key on the target table. On SQLite and MySQL the same form also leaves out, without an error, a row that breaks another rule, such as NOT NULL.
 
+A row may have an id of its own; on PostgreSQL the counter of the table then moves on, so that the next row gets a free one (1.61.0). An object or a list is written as JSON.
+
 Rows of one `bulkSeed()` may have different columns: a column that a row leaves out gets its default (1.55.0). Rows next to each other with the same columns go in one INSERT, so sort them that way when there are many.
 
 Seeds declared on the context (`this.dbset(Role).seed([...])`) are written into the migrations that `add-migration` generates, see [Automatic seed data](../readme.md#automatic-seed-data).
@@ -696,6 +756,7 @@ masterrecord update-database-all
 # Inspect without changing anything
 masterrecord migrations-status <ContextName>     # applied (with timestamps) vs pending
 masterrecord script <ContextName> [-o file.sql]  # SQL for pending migrations, NOT applied (DBA review)
+masterrecord script <ContextName> --no-transactions  # the same without a transaction around each migration
 masterrecord get-migrations <ContextName>        # the migration files
 
 # Delete the latest migration, see "Removing a migration"
@@ -721,8 +782,9 @@ Short names: `em` enable-migrations, `am` add-migration, `ud` update-database, `
 What to know before you use some of them:
 
 - `script` starts from the tables of the connected database, and each migration continues from what the ones before it leave. Connect to a database in the same state as the one the SQL is for; for a new one that is an empty database (1.58.0). It changes nothing: what a migration writes with `seed()`, `this.context.execute()` or the model goes into the script, with its values in place (1.58.0; before, it was really written). A row added through the model without its key cannot be scripted, because only the database gives the key: use `seed()`. Statements that a migration sends through the raw driver, `this.context.db`, are not caught. `--idempotent` wraps each migration in a check; only PostgreSQL has it.
-- Run a script so that it stops at the first error: `sqlite3 -bail app.db < file.sql`, or `psql -v ON_ERROR_STOP=1 -f file.sql`. Both go on after one otherwise, up to the line that records the migration as
-  applied. On SQLite a table that is made again is as it was when a row does not fit, also without `-bail` (1.60.3).
+- Run a script so that it stops at the first error: `sqlite3 -bail app.db < file.sql`, or `psql -v ON_ERROR_STOP=1 -f file.sql`. The script says so in its first lines. Also without that, a migration that fails is
+  taken back as a whole, is not recorded, and none after it runs (1.61.0; before, the shell went on and the migration counted as applied). `--no-transactions` leaves that out, for a tool that has a transaction of its own.
+  MySQL cannot take a `CREATE` or `ALTER` back: its client stops at the first error by itself.
 - `update-database-target <migrationFileName>` (`udt`) only goes back: it reverts the newer migrations and their records, and applies nothing (1.55.0; before, it kept the records). [`ctx.database.migrate(name)`](#from-code) goes both ways.
 - `update-database-restart` (`udr`) takes every applied migration back, newest first, and applies them all again. The rows in their tables are gone, so it asks for `--force` (1.58.0; before, it ran every `up()` once more and recorded nothing).
 
@@ -756,6 +818,12 @@ Without `migrationsPath`, masterrecord looks for the snapshot of the context und
 `getMigrations()`, `getAppliedMigrations()` and `getAppliedMigrationRows()` list migrations, `baseline(name)` records one without running it,
 `generateMigrationScript({ from, to, idempotent })` returns `{ sql, … }`, and `hasPendingModelChanges()` tells whether the model changed since the last
 migration, which is a good check in CI.
+
+### When an update stops halfway
+
+A migration that fails is taken back as a whole on SQLite and PostgreSQL, and those before it stay. Correct it and run `update-database` again: it goes on from there, also in a new database, where
+`createTable()` made the tables as the classes are today (1.61.0; before, a rename in a later migration then failed, and you had to begin with an empty database). To know what the first run
+made, masterrecord keeps a small table `_masterrecord_migrations_run` until the last migration has run.
 
 ### Two kinds of migration state
 

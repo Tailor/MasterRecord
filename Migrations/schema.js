@@ -7,10 +7,11 @@ import sqliteQuery from './migrationSQLiteQuery.js';
 import sqlquery from './migrationMySQLQuery.js';
 import postgresQuery from './migrationPostgresQuery.js';
 import { CONFIG_OF, triggerName } from '../QueryLanguage/postgresSearch.js';
+import { hasDefaultOf } from './liveDefault.js';
 import { advanceSequence } from '../QueryLanguage/postgresSequence.js';
 import { _poolKey } from '../context.js';
 import { wordsOf, mysqlColumnLine, mysqlDefinitionWithType, normalizeDropNotNullSpec, sqliteDropNotNull, mysqlDropNotNull, postgresDropNotNull } from './dropNotNull.js';
-import { checkClause, columnOf, fieldOf, hasOwnColumn, sqliteCannotAdd } from './ddlClauses.js';
+import { checkClause, columnOf, defaultClause, fieldOf, fillEmpty, hasOwnColumn, sqliteCannotAdd } from './ddlClauses.js';
 import { TEMP, sqliteTable, withColumn, withChangedColumn, rebuildStatements, runRebuild, scriptStatements, isUniqueIn, withoutColumn } from './sqliteRebuild.js';
 import { checksIn, columnsOf, findChecks, hasCheck, isAuto, mysqlChecks, postgresObjects, withCheck, withNames, withoutChecks } from './checks.js';
 import { sqliteForeignKeys, sqliteDropForeignKeys } from './sqliteForeignKeys.js';
@@ -575,209 +576,63 @@ class schema{
         }
     }
 
-    // Compute diffs and apply minimal changes
+    /**
+     * Make a table that is there follow its class. The columns that it lacks come, with their foreign keys and indexes.
+     * The others get the default of the class, and may be empty when it says so. Their type changes on SQLite, and on
+     * MySQL along with the rest. A column that the class does not have stays.
+     */
     async syncTable(table){
-        const engine = this.context._SQLEngine;
+        await this._ensureReady();
+        const { isSQLite, isMySQL, _SQLEngine: engine } = this.context;
         const tableName = table.__name;
-        const existing = engine.getTableInfo ? await engine.getTableInfo(tableName) : [];
-        // Build a set of existing columns (sqlite: name, mysql: name)
-        const existingNames = new Set((existing || []).map(c => (c.name || c.COLUMN_NAME))); // both engines map to name
-        // Add missing columns only (safe path)
-        let sqliteForceRebuild = false;
-        for (var key in table) {
-            // Skip metadata properties (indexes, __compositeIndexes, __name, etc.)
-            if(key === 'indexes' || key.startsWith('__')) continue;
-            if(typeof table[key] === 'object' && !Array.isArray(table[key])){
-                const col = table[key];
-                // Skip if missing name/type (not a valid column definition)
-                if(!col.name || !col.type) continue;
-                // Skip relationships
-                if(col.type === 'hasOne' || col.type === 'hasMany' || col.type === 'hasManyThrough' || hasOwnColumn(table, key)) continue;
-                const colName = (col.relationshipType === 'belongsTo' && col.foreignKey) ? col.foreignKey : col.name;
-                if(!existingNames.has(colName)){
-                    // add column — carry the WHOLE definition, not just the
-                    // name/type. Dropping `nullable`/`unique`/`default` here
-                    // made every synced column NOT NULL (columnMapping treats a
-                    // missing `nullable` as false), so a later insert that left
-                    // the column empty failed against a column the entity had
-                    // declared optional.
-                    const newCol = {
-                        ...col,
-                        tableName: tableName,
-                        name: colName
-                    };
-                    // MySQL path uses addColum with realDataType
-                    if(this.context.isSQLite){
-                        // A generated (computed) column cannot be ADDed as STORED in
-                        // SQLite — rebuild the table from the definition instead
-                        // (EF's SQLite provider rebuilds for unsupported ALTERs).
-                        if (col.computedSql) { sqliteForceRebuild = true; continue; }
-                                                var queryBuilder = new sqliteQuery();
-                        // Build a conservative column add (no NOT NULL without default)
-                        const add = queryBuilder.addColum({ tableName, name: colName });
-                        await this.context._execute(add);
-                    }
-                    if(this.context.isMySQL){
-                                                var queryBuilder = new sqlquery();
-                        newCol.realDataType = queryBuilder.typeManager(col.type, col.typeSize);
-                        const query = queryBuilder.addColum(newCol);
-                        await this.context._execute(query);
-                    }
-                    if(this.context.isPostgres){
-                                                var queryBuilder = new postgresQuery();
-                        newCol.realDataType = queryBuilder.typeManager(col.type, col.typeSize);
-                        const query = queryBuilder.addColum(newCol);
-                        await this.context._execute(query);
-                    }
-                }
-            }
+        if(isSQLite) await this._sqliteLeftOver(tableName);
+        const fields = Object.keys(table)
+            .filter(key => key !== 'indexes' && !key.startsWith('__') && table[key]?.name && table[key].type && !['hasOne', 'hasMany', 'hasManyThrough'].includes(table[key].type) && !hasOwnColumn(table, key))
+            .map(key => ({ ...table[key], tableName, name: columnOf(table[key]), nullable: table[key].nullable !== false, indexes: table[key].indexes || [] }));
+        const read = async () => new Map((await engine.getTableInfo(tableName)).map(c => [c.name.toLowerCase(), c]));
+
+        let there = await read();
+        const added = fields.filter(field => !there.has(field.name.toLowerCase()));
+        for(const field of added){
+            // SQLite adds no required column without a value for the rows that are there: they get one below.
+            const isLater = isSQLite && !field.nullable && !isDefaultOf(field) && !field.computedSql;
+            await this.addColumn(isLater ? { ...field, nullable: true } : field);
+            const key = field.relationshipType !== 'belongsTo' && this._foreignKeysFor(table).find(fk => fk.column === field.name);
+            if(key) await this.addForeignKey(key);
+            for(const indexName of field.indexes) await this.createIndex({ tableName, columnName: field.name, indexName });
         }
-        // Detect modifications (nullable/default/type)
-        const desiredCols = [];
-        for (var key in table) {
-            if(key === 'indexes' || key.startsWith('__')) continue;
-            if(typeof table[key] === 'object' && !Array.isArray(table[key])){
-                const col = table[key];
-                if(!col.name || !col.type) continue;
-                if(col.type === 'hasOne' || col.type === 'hasMany' || col.type === 'hasManyThrough' || hasOwnColumn(table, key)) continue;
-                const colName = (col.relationshipType === 'belongsTo' && col.foreignKey) ? col.foreignKey : col.name;
-                desiredCols.push({ name: colName, col });
-            }
+        if(added.length) there = await read();
+
+        const changed = fields.filter(field => {
+            const live = there.get(field.name.toLowerCase());
+            if(!live || field.primary) return false;
+            if(!!Number(live.hidden) !== !!field.computedSql) return true;
+            if(field.computedSql) return false;
+            const isNullable = isSQLite ? !live.notnull : String(live.is_nullable).toUpperCase() === 'YES';
+            // SQLite has five types: string and text are the same one.
+            const isOther = isSQLite && live.type && new sqliteQuery().resolveColumnType(field.type).toUpperCase() !== live.type.toUpperCase();
+            return isNullable !== field.nullable || !hasDefaultOf(live, field, this.context.isMySQL ? 'mysql' : null) || isOther;
+        }).map(({ unique: _unique, check: _check, indexes: _indexes, ...field }) => field);
+
+        if(isSQLite) await this._sqliteAlterColumns(tableName, changed);
+        for(const field of isSQLite ? [] : changed){
+            if(isMySQL || field.computedSql || Number(there.get(field.name.toLowerCase()).hidden)) await this.alterColumn(field);
+            else await this._postgresFollow(tableName, field, there.get(field.name.toLowerCase()));
         }
+    }
 
-        const needRebuildSQLite = () => {
-            if(!this.context.isSQLite) return false;
-            if(sqliteForceRebuild) return true;
-            const sqliteBuilder = new sqliteQuery();
-            const byName = {};
-            for(const row of existing){ byName[row.name] = row; }
-            for(const d of desiredCols){
-                const row = byName[d.name];
-                if(!row) continue;
-                const notnull = row.notnull === 1;
-                const desiredNotNull = d.col.nullable === false;
-                // compare default (normalize quotes)
-                const exDefRaw = row.dflt_value == null ? null : String(row.dflt_value);
-                let exDef = exDefRaw;
-                if(typeof exDef === 'string' && exDef.length >= 2 && exDef.startsWith("'") && exDef.endsWith("'")){
-                    exDef = exDef.slice(1, -1);
-                }
-                // defaultSql() is an expression: compare it to the stored
-                // expression text (SQLite keeps it verbatim, possibly parenthesized).
-                const normExpr = (s) => s == null ? null : String(s).trim().replace(/^\((.*)\)$/s, '$1').trim().toUpperCase();
-                const hasDefaultSql = d.col.default == null && d.col.defaultSql != null;
-                const dsDef = hasDefaultSql ? normExpr(d.col.defaultSql) : (d.col.default == null ? null : String(d.col.default));
-                const exCmp = hasDefaultSql ? normExpr(exDefRaw) : exDef;
-                if(desiredNotNull !== notnull) return true;
-                if(exCmp !== dsDef) return true;
-                // Type change at SQLite's AFFINITY level. Compare the resolved
-                // SQLite type of the desired column to the existing column's
-                // declared type. This catches ANY real change (integer->text,
-                // float->text, …) — the previous hardcoded boolean/string/
-                // integer checks missed most — while treating same-affinity
-                // changes (string->text, both TEXT; int->bigint, both INTEGER)
-                // as a no-op so we don't rebuild unnecessarily.
-                const desiredResolved = sqliteBuilder.resolveColumnType(d.col.type).toUpperCase();
-                const existingResolved = String(row.type || '').toUpperCase();
-                if(existingResolved && desiredResolved !== existingResolved){
-                    return true;
-                }
-            }
-            return false;
-        };
-
-        if(this.context.isMySQL){
-            // Apply MODIFY for defaults/nullability
-                        var queryBuilder = new sqlquery();
-            const byName = {};
-            for(const row of existing){ byName[row.name || row.COLUMN_NAME] = row; }
-            for(const d of desiredCols){
-                const row = byName[d.name];
-                if(!row) continue;
-                const desiredNotNull = d.col.nullable === false;
-                const existingNullable = (row.is_nullable || row.IS_NULLABLE || '').toString().toUpperCase() === 'YES';
-                // default normalize
-                const dsDef = d.col.default;
-                let exDef2 = row.dflt_value || row.COLUMN_DEFAULT;
-                if(typeof exDef2 === 'string' && exDef2.length >= 2 && exDef2.startsWith("'") && exDef2.endsWith("'")){
-                    exDef2 = exDef2.slice(1, -1);
-                }
-                const differsNull = (desiredNotNull === true && existingNullable === true) || (desiredNotNull !== true && existingNullable === false);
-                const differsDef = (dsDef ?? null) !== (exDef2 ?? null);
-                if(differsNull || differsDef){
-                    const type = queryBuilder.typeManager(d.col.type, d.col.typeSize);
-                    const nullPart = desiredNotNull ? 'NOT NULL' : 'NULL';
-                    let defPart = '';
-                    if(dsDef !== undefined && dsDef !== null){
-                        if(d.col.type === 'boolean'){
-                            defPart = ` DEFAULT ${queryBuilder.boolType(dsDef)}`;
-                        } else if(d.col.type === 'integer' || d.col.type === 'float' || d.col.type === 'decimal'){
-                            defPart = ` DEFAULT ${dsDef}`;
-                        } else {
-                            const esc = String(dsDef).replace(/'/g, "''");
-                            defPart = ` DEFAULT '${esc}'`;
-                        }
-                    } else {
-                        defPart = ' DEFAULT NULL';
-                    }
-                    // Backtick-quote the identifiers so a reserved word (e.g. a
-                    // column named `key`, `order`, `group`) doesn't produce a
-                    // syntax error. createTable, addColumn (via the builder) and
-                    // the Postgres branch below all quote; this inline MODIFY was
-                    // the one path that didn't.
-                    const alter = `ALTER TABLE \`${tableName}\` MODIFY COLUMN \`${d.name}\` ${type} ${nullPart}${defPart}`;
-                    await this.context._execute(alter);
-                }
-            }
-        }
-
-        if(this.context.isPostgres){
-            // Reconcile nullability and defaults, the way the MySQL branch
-            // above does. Without this a column that was created NOT NULL by
-            // an older sync stayed NOT NULL forever, even though the entity
-            // declared it optional.
-            const byName = {};
-            for(const row of existing){ byName[row.name] = row; }
-            for(const d of desiredCols){
-                const row = byName[d.name];
-                if(!row) continue;
-                if(d.col.primary) continue;              // never touch the key
-                const desiredNotNull = d.col.nullable === false;
-                const existingNullable = String(row.is_nullable || '').toUpperCase() === 'YES';
-                if(desiredNotNull && existingNullable){
-                    // Only safe when no row would violate it; Postgres tells us
-                    // by failing, and a failure here must not abort the deploy.
-                    try {
-                        await this.context._execute(`ALTER TABLE "${tableName}" ALTER COLUMN "${d.name}" SET NOT NULL`);
-                    } catch (e) {
-                        if(process.env.MR_SILENT_MIGRATIONS !== 'true'){
-                            console.log(`[masterrecord:sync] could not set NOT NULL on ${tableName}.${d.name}: ${e.message}`);
-                        }
-                    }
-                } else if(!desiredNotNull && !existingNullable){
-                    await this.context._execute(`ALTER TABLE "${tableName}" ALTER COLUMN "${d.name}" DROP NOT NULL`);
-                }
-            }
-        }
-
-        if(needRebuildSQLite()){
-            var queryBuilder = new sqliteQuery();
-
-            await this._sqliteLeftOver(tableName);
-
-            // The rebuilt table must keep its FOREIGN KEY constraints.
-            Object.defineProperty(table, '__foreignKeys', { value: this._foreignKeysFor(table), enumerable: false, writable: true, configurable: true });
-            await this._sqliteRebuild(tableName, (_sql, columns) => {
-                const oldNames = new Set(columns.map(r => r.name));
-                const newNames = new Set(desiredCols.map(d => d.name));
-                return {
-                    create: queryBuilder.createTable(table),
-                    gone: [...oldNames].filter(name => !newNames.has(name)),
-                    // Computed (generated) columns cannot be inserted into — the
-                    // rebuilt table derives them again.
-                    copy: desiredCols.filter(d => oldNames.has(d.name) && !d.col.computedSql).map(d => ({ column: d.name, value: this._sqliteValue(d.name, d.col) })),
-                };
-            });
+    /** PostgreSQL: may a column be empty, and what is its default? Its type stays. */
+    async _postgresFollow(tableName, column, live){
+        const alter = `ALTER TABLE "${tableName}" ALTER COLUMN "${column.name}"`;
+        if(!hasDefaultOf(live, column)) await this.context._execute(`${alter} ${isDefaultOf(column) ? `SET${defaultClause(column, 'postgres')}` : 'DROP DEFAULT'}`);
+        const isNullable = String(live.is_nullable).toUpperCase() === 'YES';
+        if(isNullable === column.nullable) return;
+        if(column.nullable) return this.context._execute(`${alter} DROP NOT NULL`);
+        if(isDefaultOf(column)) await this.context._execute(fillEmpty(column, 'postgres'));
+        // Only when every row has a value. PostgreSQL says so, and that is no reason to stop.
+        try { await this.context._execute(`${alter} SET NOT NULL`); }
+        catch(e){
+            if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:sync] could not set NOT NULL on ${tableName}.${column.name}: ${e.message}`);
         }
     }
 
@@ -798,14 +653,7 @@ class schema{
      */
     _sqliteValue(name, col){
         if(col.nullable !== false) return `[${name}]`;
-        let fallback = col.default;
-        if(fallback == null){
-            const t = String(col.type || '').toLowerCase();
-            fallback = col.defaultSql ? `(${col.defaultSql})`
-                : (t === 'integer' || t === 'float' || t === 'decimal' || t === 'boolean') ? 0 : "''";
-        } else if(typeof fallback === 'string'){
-            fallback = `'${fallback.replace(/'/g, "''")}'`;
-        }
+        const fallback = defaultClause(col, 'sqlite').replace(/^ DEFAULT /, '') || (['integer', 'float', 'decimal', 'boolean'].includes(col.type) ? 0 : "''");
         return `COALESCE([${name}], ${fallback})`;
     }
 
@@ -946,36 +794,39 @@ class schema{
     /**
      * SQLite has no ALTER COLUMN: the table is made again with the column as it is given, and all else
      * as it was. Nothing happens when that changes nothing: string and text are both TEXT. As on the
-     * other databases it stays unique, and the primary key, when that is not mentioned.
-     * When only the name and the type are given, the rest of the column is that of the class.
+     * other databases it stays unique, and the primary key, when that is not mentioned, and all the rest
+     * of the column too when only the name and the type are given.
      * To make a column optional without this, use dropNotNull().
      */
     async _sqliteAlterColumn(tableName, column){
         const columns = await this.context._SQLEngine.getTableInfo(tableName);
         const isIt = (c) => c.name.toLowerCase() === column.name.toLowerCase();
         if(columns.length && !columns.some(isIt)) throw new Error(`masterrecord: alterColumn — the table '${tableName}' has no column '${column.name}'.`);
-        if(column.nullable === undefined){
-            const entity = (this.context.__entities || []).find(e => e && e.__name === tableName)
-                || (this._tableObj && this._tableObj[tableName])
-                || (this.fullTable && this.fullTable[tableName]);
-            if (!entity || !entity.__name) {
-                throw new Error(
-                    `masterrecord: alterColumn could not resolve the full schema for table '${tableName}' ` +
-                    `to rebuild it on SQLite. Ensure the context registers this entity (dbset), or say \`nullable\` too.`
-                );
-            }
-            return this.syncTable(entity);
-        }
         await this._sqliteLeftOver(tableName);
-        const { check: _check, ...definition } = column;
-        const stay = [...(column.unique === undefined ? ['UNIQUE'] : []), ...(column.primary === undefined ? ['PRIMARY'] : [])];
+        // As on the other databases, what is not said stays as it is.
+        const live = columns.find(isIt);
+        const isGiven = column.nullable !== undefined || isDefaultOf(column) || !!column.computedSql;
+        await this._sqliteAlterColumns(tableName, [{
+            ...column,
+            ...(column.nullable === undefined ? { nullable: !live?.notnull } : {}),
+            ...(isGiven || (live?.dflt_value ?? null) === null ? {} : { defaultSql: live.dflt_value }),
+        }]);
+    }
+
+    /** SQLite: make the table again with these columns as they are given. Nothing happens when they are so already. */
+    async _sqliteAlterColumns(tableName, changed){
+        if(!changed.length) return;
+        const givenFor = (name) => changed.find(column => column.name.toLowerCase() === name.toLowerCase());
         await this._sqliteRebuild(tableName, (sql, live) => {
-            const create = withChangedColumn(sql, column.name, (inKey) => new sqliteQuery().columnDefinition(definition, inKey), stay);
+            const create = changed.reduce((text, { check: _check, ...column }) => {
+                const stay = [...(column.unique === undefined ? ['UNIQUE'] : []), ...(column.primary === undefined ? ['PRIMARY'] : [])];
+                return withChangedColumn(text, column.name, (inKey) => new sqliteQuery().columnDefinition(column, inKey), stay);
+            }, sql);
             if(create === sql) return null;
             return {
                 create,
                 // What the database works out it works out again; a column that it no longer does keeps the values.
-                copy: live.filter(c => (isIt(c) ? !column.computedSql : !c.hidden)).map(c => ({ column: c.name, value: isIt(c) ? this._sqliteValue(c.name, column) : `[${c.name}]` })),
+                copy: live.filter(c => (givenFor(c.name) ? !givenFor(c.name).computedSql : !c.hidden)).map(c => ({ column: c.name, value: givenFor(c.name) ? this._sqliteValue(c.name, givenFor(c.name)) : `[${c.name}]` })),
             };
         });
     }
@@ -1003,6 +854,11 @@ class schema{
             // It is the primary key as it is, and a table has one.
             ...(live && Number(live.pk) ? { primary: false, nullable: false } : {}),
         };
+        // The rows without a value get the default, once the column has its new type.
+        if(live && live.is_nullable === 'YES' && !live.hidden && next.nullable === false && isDefaultOf(column) && !column.computedSql){
+            await this.context._execute(builder.alterColumn({ ...next, nullable: true, unique: false }));
+            await this.context._execute(fillEmpty(next, 'mysql'));
+        }
         const isVirtual = Number(live?.hidden) === 2;
         if(live && isVirtual !== (!!column.computedSql && column.computedStored === false)) await this._mysqlAnotherColumn(tableName, live, next);
         else if(live && !isGiven && !live.hidden){
