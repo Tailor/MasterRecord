@@ -500,7 +500,8 @@ class User {
 | `mediumtext`      | TEXT          | MEDIUMTEXT    | TEXT      |
 | `longtext`        | TEXT          | LONGTEXT      | TEXT      |
 | `float`           | DOUBLE PRECISION | DOUBLE     | REAL      |
-| `decimal`         | DECIMAL       | DECIMAL       | REAL      |
+| `decimal`         | DECIMAL       | DECIMAL(38,10) | REAL     |
+| `decimal(12, 2)`  | DECIMAL(12,2) | DECIMAL(12,2) | REAL      |
 | `boolean`         | BOOLEAN       | TINYINT       | INTEGER   |
 | `date`            | TEXT          | TEXT          | TEXT      |
 | `time`            | TEXT          | TEXT          | TEXT      |
@@ -511,9 +512,9 @@ class User {
 | `uuid`            | UUID          | VARCHAR(36)   | TEXT      |
 | `binary`          | BYTEA         | BLOB          | BLOB      |
 
-`string(n)` is `VARCHAR(n)` on PostgreSQL and MySQL. MySQL's `DECIMAL` without a precision keeps no decimals: store money as whole cents in an `integer`.
+`string(n)` is `VARCHAR(n)` on PostgreSQL and MySQL. `decimal(12, 2)` has twelve digits, of which two are decimals (1.61.0). SQLite's `REAL` is not exact: store money as whole cents in an `integer` when your app runs there too.
 
-A `json()` column takes text and gives back the object: write `JSON.stringify(value)`, or let a [transformer](#field-transformers-advanced) do it.
+A `json()` column takes text: write `JSON.stringify(value)`. Reading gives the object on PostgreSQL and MySQL, and the text on SQLite. A [transformer](#field-transformers-advanced) makes it an object on all three.
 `owned()` takes and gives an object.
 
 > **Temporal types are TEXT everywhere.** `date`, `time`, `datetime`, and
@@ -522,7 +523,7 @@ A `json()` column takes text and gives back the object: write `JSON.stringify(va
 > SQLite, MySQL, and PostgreSQL. Write epoch-millis or ISO-8601 strings — a
 > native temporal column would reject those values at INSERT. Set them in app
 > code or a `beforeSave` hook rather than via a DB-side `CURRENT_TIMESTAMP`
-> default. A `Date` object is not stored by an insert: the column stays NULL.
+> default. A `Date` object is stored as its UTC text (`date.toISOString()`).
 
 ### Relationships
 
@@ -1091,6 +1092,8 @@ class AppContext extends context {
     }
 }
 ```
+
+A set has the name of its table: `db.myapp_User`. Relations keep the names of the classes: `db.belongsTo('User')`.
 
 ### Transactions
 
@@ -2063,7 +2066,7 @@ class User {
 
 ### Available Constraint Methods
 
-- `.notNullable()` - Column cannot be NULL; a save also refuses a blank string
+- `.notNullable()` - Column cannot be NULL; `insert()`, `add()` and a change of a saved row also refuse a blank string (a row made with `new()`, `upsert()`, `executeUpdate()` and the bulk methods do not)
 - `.notNullable({ allowEmpty: true })` - Column cannot be NULL, but a string or text column may hold `''` (1.44.0)
 - `.nullable()` - Column can be NULL (default)
 - `.unique()` - Unique constraint (enforces uniqueness at DB level)

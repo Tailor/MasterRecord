@@ -7,6 +7,8 @@
 // there, which PostgreSQL allows because they are numbered. The list is under
 // a symbol, so JSON.stringify(script), used for cache keys, does not see it.
 
+import { onOneLine, outsideTexts } from './literalSql.js';
+
 const PENDING = Symbol('masterrecord.pendingSubqueries');
 
 /** Keep `sub` ({ script, entity, context }) for `token` of `script`. */
@@ -34,6 +36,5 @@ export function writeSubqueries(script, engine){
 /** A PostgreSQL subquery as one line, its $n renumbered to the places its values get in `parameters`. */
 export function moveParameters(query, params, parameters){
     const places = params.map(v => parameters.addParam(v, 'postgres'));
-    return String(query).replace(/\s+/g, ' ').trim()
-        .replace(/\$(\d+)\b/g, (m, n) => (places[Number(n) - 1] !== undefined ? places[Number(n) - 1] : m));
+    return outsideTexts(onOneLine(query), (part) => part.replace(/\$(\d+)\b/g, (m, n) => (places[Number(n) - 1] !== undefined ? places[Number(n) - 1] : m)));
 }

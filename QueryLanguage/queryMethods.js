@@ -4,14 +4,18 @@ import entityTrackerModel from '../Entity/entityTrackerModel.js';
 import tools from '../Tools.js';
 import QueryChain from './queryChain.js';
 import queryScript, { hasTake } from './queryScript.js';
+import { takeQuoted, putQuotedBack } from './lambdaText.js';
+import { onOneLine } from './literalSql.js';
+import { aggregateValue } from './aggregateSql.js';
 import JoinQuery from './joinQuery.js';
 import MySQLEngine from '../mySQLEngine.js';
 import { readPicks, checkPart, pickSql, pickValue, readColumn } from './pickColumns.js';
 import { keepSubquery, moveParameters, writeSubqueries } from './pendingSubqueries.js';
 import { operationOf, upsertSql, SET_OPS } from './setterOps.js';
 import FieldTransformer from '../Entity/fieldTransformer.js';
-import { isDateColumn, postgresDateText } from '../Entity/dates.js';
+import { storedValue, comparedValue } from '../Entity/storedValue.js';
 import { toObject } from '../Entity/plainObject.js';
+import { reload } from '../Entity/reloadRow.js';
 import insertManager from '../insertManager.js';
 import { isObject, relationOfColumn } from '../parentLinks.js';
 
@@ -268,6 +272,23 @@ class queryMethods extends QueryChain {
 
     __copy(){ return new queryMethods(this.__entity, this.__context, this); }
 
+    /** raw() sends its SQL as it is. What else the query asks for would be left out without a word, so it is refused. */
+    __run(){
+        const q = super.__run();
+        const s = q.__queryObject.script;
+        if (s.raw && (s.where || s.and.length || s.search)) {
+            throw new Error('masterrecord: raw() sends your SQL as it is, without the conditions of the query. Write them in the SQL.');
+        }
+        if (s.raw && (s.orderBy || s.orderByDesc || (s.thenBy && s.thenBy.length) || hasTake(s) || s.skip)) {
+            throw new Error('masterrecord: raw() sends your SQL as it is, without orderBy(), take() or skip(). Write them in the SQL.');
+        }
+        return q;
+    }
+
+    __notWithRaw(name){
+        if (this.__queryObject.script.raw) throw new Error(`masterrecord: ${name}() cannot be combined with raw().`);
+    }
+
     /** Whether `other`, made from this query, has the same rows: clauses only add conditions, so none was added. */
     __sameRows(other){
         const a = this.__queryObject.script, b = other.__queryObject.script;
@@ -456,6 +477,11 @@ class queryMethods extends QueryChain {
         return { size, bytes };
     }
 
+    /** What the class says about a column: at the field of that name, or at the relation that keeps its key in it. */
+    __fieldOf(name){
+        return this.__entity[name] || this.__entity[relationOfColumn(this.__entity, name)?.field];
+    }
+
     /** The table's name and alias, for a query without any clause that named it. */
     __nameTable(){
         if (this.__queryObject.script.entityMap.length === 0) this.__queryObject.skipClause(this.__entity.__name);
@@ -478,19 +504,18 @@ class queryMethods extends QueryChain {
             field = single[3];
         }
         if (!field || typeof field !== 'string') throw new TypeError(`masterrecord: ${fn === 'SUM_LENGTH' ? 'sumLength' : fn.toLowerCase()}(field) requires a column name.`);
-        const def = this.__entity[field];
+        const def = this.__fieldOf(field);
         if (!def || typeof def !== 'object' || def.type === 'hasOne' || def.type === 'hasMany' || def.type === 'hasManyThrough') {
             throw new Error(`masterrecord: ${fn === 'SUM_LENGTH' ? 'sumLength' : fn.toLowerCase()}('${field}') — '${field}' is not a column of ${this.__entity.__name}.`);
         }
         const column = (def.relationshipType === 'belongsTo' && def.foreignKey) ? def.foreignKey : (def.name || field);
         const q = this.__runOnRows();
+        q.__notWithRaw(fn.toLowerCase());
         q.__addQueryFilters();
         q.__nameTable();
         const engine = await q.__ready();
         const v = await q.__context._execWithRetry(() => engine.getAggregate(q.__queryObject, q.__entity, fn, column));
-        if (v === null || v === undefined) return emptyValue;
-        const n = Number(v);
-        return Number.isNaN(n) ? v : n;
+        return v === null || v === undefined ? emptyValue : aggregateValue(v, fn, def);
     }
 
     /** EF Distinct(): SELECT DISTINCT over the projected columns. */
@@ -535,10 +560,8 @@ class queryMethods extends QueryChain {
         const m = text.match(/=>\s*\w+\.(\w+)\s*;?\s*$/) || (/^\w+$/.test(text) ? [null, text] : null);
         if (!m) throw new TypeError(`masterrecord: thenBy expects a column lambda like 'u => u.name' or a column name, got ${JSON.stringify(fieldOrLambda)}`);
         const field = m[1];
-        if (!this.__entity[field] || typeof this.__entity[field] !== 'object') {
-            throw new Error(`masterrecord: thenBy — '${field}' is not a column of ${this.__entity.__name}.`);
-        }
-        return this.__with(q => { (q.__queryObject.script.thenBy ||= []).push({ field, dir }); });
+        const { column } = this.__columnNameFrom(field, 'thenBy');
+        return this.__with(q => { (q.__queryObject.script.thenBy ||= []).push({ field: column, dir }); });
     }
 
     /**
@@ -613,7 +636,7 @@ class queryMethods extends QueryChain {
     /** { f, column } for a field name that is a real column of this entity, else a named error. */
     __writableColumn(col, method){
         const def = this.__entity;
-        const f = def[col];
+        const f = this.__fieldOf(col);
         if (!f || typeof f !== 'object' || f.type === 'hasOne' || f.type === 'hasMany' || f.type === 'hasManyThrough' || f.lifecycle === true) {
             throw new Error(`masterrecord: ${method} — '${col}' is not a column of ${def.__name}.`);
         }
@@ -621,12 +644,9 @@ class queryMethods extends QueryChain {
         return { f, column };
     }
 
-    /** A value as the database stores it: field transformers, a Date's stored form, and 1/0 for booleans off PostgreSQL. */
+    /** A value as the database stores it: field transformers, a Date's stored form, text for a column of text, and 1/0 for booleans off PostgreSQL. */
     __toDbValue(f, col, value){
-        let v = FieldTransformer.toDatabase(value, f, this.__entity.__name, col);
-        if (this.__context.isPostgres) { if (isDateColumn(f)) v = postgresDateText(v) ?? v; }
-        else if (typeof v === 'boolean') v = v ? 1 : 0;
-        return v;
+        return storedValue(value, f, this.__entity.__name, col, this.__context.isPostgres);
     }
 
     __checkNumericOp(op, f, col, method){
@@ -911,14 +931,14 @@ class queryMethods extends QueryChain {
      */
     async executeDelete(){
         const q = this.__runWrite('executeDelete');
-        return q.__runExecute(eng => eng.executeDelete(q.__queryObject.script, q.__entity));
+        return q.__runExecute(eng => eng.executeDelete(q.__queryObject.script, q.__entity), true);
     }
 
     /** The copy that a set-based write runs. It refuses what the statement would leave out: that would reach more rows than written. */
     __runWrite(name){
         const q = this.__run();
         const s = q.__queryObject.script;
-        if (s.raw) throw new Error(`masterrecord: ${name}() cannot be combined with raw().`);
+        q.__notWithRaw(name);
         if (q.__includes.length) throw new Error(`masterrecord: ${name}() does not support include() — filter on the table's own columns.`);
         if (hasTake(s) || s.skip) {
             throw new Error(`masterrecord: ${name}() writes every row the conditions match and cannot be limited with take() or skip(). Read the keys of those rows first and name them: .where('r => r.id.any($$)', ids).${name}(...).`);
@@ -932,12 +952,13 @@ class queryMethods extends QueryChain {
         return q;
     }
 
-    async __runExecute(fn){
+    async __runExecute(fn, deletes = false){
         const ctx = this.__context;
         const engine = await this.__ready();
         const run = async () => {
             const affected = await fn(engine);
-            ctx._tableChanged(this.__entity.__name);
+            if (deletes) ctx._rowsDeleted(this.__entity.__name);
+            else ctx._tableChanged(this.__entity.__name);
             return affected;
         };
         // Inside a user transaction (this context's, or the one another context
@@ -1085,6 +1106,7 @@ class queryMethods extends QueryChain {
     /** Terminal for groupBy(): project aggregates per group (see groupBy()). */
     async aggregate(spec, opts = {}){
         const q = this.__run();
+        q.__notWithRaw('groupBy');
         const groups = q.__groupBy;
         if (!groups || !groups.length) throw new Error('masterrecord: aggregate() must follow groupBy().');
         if (!spec || typeof spec !== 'object' || !Object.keys(spec).length) throw new Error('masterrecord: aggregate({ alias: "count" | [fn, column] }) requires at least one aggregate.');
@@ -1110,9 +1132,14 @@ class queryMethods extends QueryChain {
         for (const [alias, cond] of Object.entries(opts.having || {})) {
             const agg = aggs.find(a => a.alias === alias);
             if (!agg) throw new Error(`masterrecord: having refers to unknown aggregate '${alias}'.`);
-            const [op, value] = Array.isArray(cond) ? cond : ['==', cond];
+            const [op, given] = Array.isArray(cond) ? cond : ['==', cond];
             const ops = { '==': '=', '=': '=', '!=': '<>', '<>': '<>', '>': '>', '>=': '>=', '<': '<', '<=': '<=' };
             if (!ops[op]) throw new Error(`masterrecord: having operator '${op}' not supported (==, !=, >, >=, <, <=).`);
+            const def = q.__fieldOf(agg.column);
+            // A count, sum or average is a number, whatever the value was given as; a minimum or maximum is what the column holds.
+            const isNumber = (agg.fn !== 'MIN' && agg.fn !== 'MAX') || def?.type === 'boolean';
+            const value = !isNumber ? comparedValue(given, def, q.__context.isPostgres)
+                : typeof given === 'boolean' || (typeof given === 'string' && given.trim() !== '' && Number.isFinite(Number(given))) ? Number(given) : given;
             having.push({ agg, op: ops[op], value });
         }
         const orderBy = (opts.orderBy || []).map(o => {
@@ -1127,8 +1154,8 @@ class queryMethods extends QueryChain {
         const rows = await q.__context._execWithRetry(() => engine.getGrouped(q.__queryObject, q.__entity, groups, aggs, having, orderBy));
         return (rows || []).map(r => {
             const o = {};
-            for (const g of groups) o[g.field] = r[g.column];
-            for (const a of aggs) { const v = r[a.alias]; const n = Number(v); o[a.alias] = (v === null || v === undefined) ? null : (Number.isNaN(n) ? v : n); }
+            for (const g of groups) o[g.field] = FieldTransformer.materialize(r[g.column], q.__fieldOf(g.field));
+            for (const a of aggs) o[a.alias] = aggregateValue(r[a.alias], a.fn, q.__fieldOf(a.column));
             return o;
         });
     }
@@ -1136,7 +1163,7 @@ class queryMethods extends QueryChain {
     /** { field, column } for a lambda ('o => o.status') or bare column name; validates it is a scalar column. */
     __columnNameFrom(query, method){
         const field = /=>/.test(String(query)) ? readColumn(query, method).field : this.__navNameFrom(query);
-        const def = field ? this.__entity[field] : null;
+        const def = field ? this.__fieldOf(field) : null;
         if (!def || typeof def !== 'object' || def.type === 'hasOne' || def.type === 'hasMany' || def.type === 'hasManyThrough') {
             throw new Error(`masterrecord: ${method}('${field}') — '${field}' is not a column of ${this.__entity.__name}.`);
         }
@@ -1160,7 +1187,7 @@ class queryMethods extends QueryChain {
     pick(...specs){
         const picks = readPicks(specs).map(p => {
             const { column } = this.__columnNameFrom(p.field, 'pick');
-            checkPart(p.part, this.__entity[p.field], p.field);
+            checkPart(p.part, this.__fieldOf(p.field), p.field);
             return { ...p, column };
         });
         return this.__with(q => { q.__picks = picks; });
@@ -1178,8 +1205,8 @@ class queryMethods extends QueryChain {
         const alias = engine.getEntity(this.__entity.__name, script.entityMap);
         script.pick = this.__picks.map(p => `${pickSql(`${alias}.${quote(p.column)}`, p.part, db)} AS ${quote(p.name)}`).join(', ');
         const { query, params } = engine.buildQuery(script, this.__entity, ctx);
-        const rows = await ctx._execWithRetry(() => engine.selectRows(query, params));
-        return rows.map(r => Object.fromEntries(this.__picks.map(p => [p.name, pickValue(r[p.name], p.part, this.__entity[p.field], this.__entity.__name, p.field)])));
+        const rows = await ctx._execWithRetry(() => engine.selectRows(query, params, this.__picks.filter(p => this.__fieldOf(p.field).type === 'bigint').map(p => p.name)));
+        return rows.map(r => Object.fromEntries(this.__picks.map(p => [p.name, pickValue(r[p.name], p.part, this.__fieldOf(p.field), this.__entity.__name, p.field)])));
     }
 
     /** LEFT JOIN: like join(), keeping rows with no match (the joined columns are null). */
@@ -1432,10 +1459,16 @@ class queryMethods extends QueryChain {
     async count(query,  ...args){
         const values = this.__values(args);
         const q = this.__runOnRows();
-        if(query){
+        if (q.__queryObject.script.raw) {
+            if (query) q.__notWithRaw('count(condition)');
+            return q.__countRaw();
+        }
+        // A column, 'e => e.amount', counts the rows that have a value in it. Anything else is a condition, as in where().
+        if(query && /^\s*\(?\s*[\w$]+\s*\)?\s*=>\s*[\w$]+\s*\.\s*\w+\s*;?\s*$/.test(query.toString())){
             const str = q.__validateAndCollectParameters(query.toString(), values, 'count');
             q.__queryObject.count(str, q.__entity.__name);
         }
+        else if(query) q.__addCondition('and', query, values);
 
         // Global query filters (soft delete / tenant) apply to counts too.
         q.__addQueryFilters();
@@ -1452,12 +1485,21 @@ class queryMethods extends QueryChain {
         return toCountNumber(raw);
     }
 
-    /** The name of the entity's primary key column, or null. */
-    __primaryKeyName() {
-        for (const fieldName in this.__entity) {
-            if (this.__entity[fieldName]?.primary === true) return fieldName;
-        }
-        return null;
+    /** raw('SELECT COUNT(*) …').count() is what that SQL counted; of any other raw() it is the number of its rows. */
+    async __countRaw(){
+        const script = this.__queryObject.script;
+        const engine = await this.__ready();
+        const rows = await this.__context._execWithRetry(() => engine.all(script, this.__entity, this.__context)) || [];
+        const values = rows.length === 1 ? Object.values(rows[0]) : [];
+        return values.length === 1 && /\bselect\s+\w+\s*\(/i.test(script.raw) ? toCountNumber(values[0]) : rows.length;
+    }
+
+    /** Sort by the primary key, by every column of a composite one. */
+    __orderByKey(descending) {
+        tools.primaryKeys(this.__entity).forEach((key, i) => {
+            if (i === 0) this.__addOrder(descending ? 'orderByDescending' : 'orderBy', `e => e.${key}`);
+            else (this.__queryObject.script.thenBy ||= []).push({ field: key, dir: descending ? 'DESC' : 'ASC' });
+        });
     }
 
     /** Whether the query says what order it wants: a sort, or a full-text search (best match first). */
@@ -1471,8 +1513,7 @@ class queryMethods extends QueryChain {
      */
     async first() {
         const q = this.__run();
-        const primaryKey = q.__primaryKeyName();
-        if (primaryKey && !q.__hasOrder()) q.__addOrder('orderBy', `e => e.${primaryKey}`);
+        if (!q.__hasOrder()) q.__orderByKey(false);
         q.__queryObject.script.take = 1;
         return q.__single();
     }
@@ -1482,6 +1523,7 @@ class queryMethods extends QueryChain {
      */
     async last() {
         const q = this.__run();
+        q.__notWithRaw('last');
         const s = q.__queryObject.script;
         if (s.search && !(s.orderBy || s.orderByDesc || (s.thenBy && s.thenBy.length))) {
             throw new Error('masterrecord: last() after search() needs an orderBy(): a search has no last row of its own.');
@@ -1492,8 +1534,7 @@ class queryMethods extends QueryChain {
             s.orderByDesc = ascending;
             s.thenBy = (s.thenBy || []).map((key) => ({ ...key, dir: key.dir === 'DESC' ? 'ASC' : 'DESC' }));
         } else {
-            const primaryKey = q.__primaryKeyName();
-            if (primaryKey) q.__addOrder('orderByDescending', `e => e.${primaryKey}`);
+            q.__orderByKey(true);
         }
         s.take = 1;
         return q.__single();
@@ -1507,6 +1548,7 @@ class queryMethods extends QueryChain {
     }
 
     async __exists() {
+        if (this.__queryObject.script.take === 0) return false;
         this.__queryObject.script.take = 1;
         return (await this.__single()) !== null;
     }
@@ -1519,17 +1561,20 @@ class queryMethods extends QueryChain {
             throw new Error('pluck() requires a field name string');
         }
 
-        if (!this.__entity[fieldName]) {
+        const def = this.__fieldOf(fieldName);
+        if (!def) {
             throw new Error(`Field '${fieldName}' does not exist on ${this.__entity.__name}`);
         }
+        // Of a relation it is the key, whichever of its two names is given.
+        const column = def.relationshipType === 'belongsTo' && def.foreignKey ? def.foreignKey : fieldName;
 
         // SQL projection (SELECT <field> only) with no tracking — pluck is a
         // read of one column, not a full-entity load.
         const q = this.__run();
         q.__noTracking = true;
-        q.__addSelect(`r => r.${fieldName}`);
+        q.__addSelect(`r => r.${column}`);
         const rows = await q.__toList();
-        return rows.map(entity => entity[fieldName]);
+        return rows.map(entity => entity[column]);
     }
 
     /**
@@ -1563,6 +1608,7 @@ class queryMethods extends QueryChain {
      * filters apply. `sub` is a copy of its own (see __values).
      */
     __subquerySql(sub, methodName, dbType){
+        sub.__notWithRaw('any');
         sub.__addQueryFilters();
         sub.__nameTable();
         const script = sub.__queryObject.script;
@@ -1585,17 +1631,21 @@ class queryMethods extends QueryChain {
         const { query, params } = engine.buildQuery(script, sub.__entity, sub.__context);
         if(dbType === 'postgres') return moveParameters(query, params, this.__queryObject.parameters);
         for(const v of params){ this.__queryObject.parameters.addParam(v, dbType); }
-        return String(query).replace(/\s+/g, ' ').trim();
+        // MySQL refuses a LIMIT in the subquery of an IN itself, not in a table inside it.
+        if(dbType === 'mysql' && (hasTake(script) || script.skip)) return `SELECT * FROM (${onOneLine(query)}) AS limited_`;
+        return onOneLine(query);
     }
 
     __validateAndCollectParameters(str, args, methodName){
+        // What stands in quotes is a text: a $ in it is no placeholder.
+        const { text, quoted } = takeQuoted(str);
         // Normalize `<ident>.$$` (e.g. `ctx.$$`, `this.$$`) to bare `$$` so
         // TypeScript/ESLint-clean lambdas like `(u) => u.id == ctx.$$` work
         // identically to `'u => u.id == $$'`. The lambda is never evaluated
         // at runtime — only stringified — so the property path doesn't matter.
         // Note: `$$$$` in a String.prototype.replace replacement string means
         // a literal `$$` (each `$$` escapes to a single `$`).
-        str = str.replace(/[A-Za-z_$][\w$]*\.\$\$/g, '$$$$');
+        str = text.replace(/[A-Za-z_$][\w$]*\.\$\$/g, '$$$$');
 
         // Count placeholders - support both $$ (standard) and $ (backwards compatibility)
         // Match $$ first to avoid double-counting, then match remaining single $
@@ -1646,6 +1696,8 @@ class queryMethods extends QueryChain {
                 // IN ('Acme', 'Inc.').
                 const nextAt = str.includes('$$') ? str.indexOf('$$') : str.search(/\$(?!\d)/);
                 const inAny = nextAt >= 0 && /\.any\(\s*$/.test(str.slice(0, nextAt));
+                const column = this.__columnBeside(str, nextAt);
+                const compared = (value) => comparedValue(value, column, this.__context.isPostgres);
 
                 // A masterrecord query as the value of .any($$) is a subquery:
                 // `r.board_id.any($$)` with ctx.Board.where(...).select('b => b.id')
@@ -1705,7 +1757,7 @@ class queryMethods extends QueryChain {
                         }
                     }
                     // Add array parameters and get comma-separated placeholders
-                    const placeholders = this.__queryObject.parameters.addParams(itemArray, dbType);
+                    const placeholders = this.__queryObject.parameters.addParams(itemArray.map(compared), dbType);
                     // Replace ONLY FIRST $$ occurrence (not all with /g flag)
                     // This ensures each parameter gets replaced in order
                     if(str.includes('$$')){
@@ -1727,7 +1779,7 @@ class queryMethods extends QueryChain {
                     }
 
                     // Add parameter and replace placeholder
-                    const placeholder = this.__queryObject.parameters.addParam(item, dbType);
+                    const placeholder = this.__queryObject.parameters.addParam(compared(item), dbType);
                     // Replace ONLY FIRST $$ occurrence (not all with /g flag)
                     // This ensures each parameter gets replaced in order
                     if(str.includes('$$')){
@@ -1739,7 +1791,16 @@ class queryMethods extends QueryChain {
                 }
             }
         }
-        return str;
+        return putQuotedBack(str, quoted);
+    }
+
+    /** The definition of the column that the placeholder at `at` is compared with, `r.name == $$`, `r.name.any($$)` or `$$ == r.name`; undefined when it is none. */
+    __columnBeside(str, at){
+        const before = str.slice(0, at);
+        const m = /\.([A-Za-z_]\w*)\s*(?:[=!]==?|[<>]=?)\s*$/.exec(before)
+            || /\.([A-Za-z_]\w*)\.(?:any|like|ilike)\([^()]*$/.exec(before)
+            || /^\$\$?\s*(?:[=!]==?|[<>]=?)\s*[A-Za-z_$][\w$]*\.([A-Za-z_]\w*)/.exec(str.slice(at));
+        return m ? this.__fieldOf(m[1]) : undefined;
     }
 
     // Convenience method: Find record by primary key ID
@@ -2075,6 +2136,7 @@ class queryMethods extends QueryChain {
             }
 
             // Mark entity for deletion — dirty, so register it in the dirty index.
+            this.__context.__noteRemoved(this);
             this.__state = 'delete';
             if (typeof this.__context.__markDirty === 'function') {
                 this.__context.__markDirty(this);
@@ -2087,62 +2149,7 @@ class queryMethods extends QueryChain {
         };
 
         // Reload entity from database
-        newEntity.reload = async function() {
-            if (!this.__context) {
-                throw new Error('Cannot reload: entity is not attached to a context');
-            }
-
-            // Get primary key
-            let primaryKey = null;
-            for (const fieldName in this.__entity) {
-                if (this.__entity[fieldName]?.primary === true) {
-                    primaryKey = fieldName;
-                    break;
-                }
-            }
-
-            const primaryKeyValue = this[primaryKey];
-
-            if (!primaryKeyValue) {
-                throw new Error('Cannot reload: entity has no primary key value');
-            }
-
-            // Fetch fresh from database
-            const EntityClass = this.__context[this.__name];
-            // No tracking: reading the values for THIS instance must not release it
-            // or track a second copy.
-            const fresh = await EntityClass.asNoTracking().findById(primaryKeyValue);
-            if (!fresh) {
-                throw new Error(
-                    `Cannot reload: ${this.__name} with ${primaryKey}=${primaryKeyValue} not found`
-                );
-            }
-
-            // Copy all field values from fresh entity to this entity
-            for (const fieldName in this.__entity) {
-                if (fieldName.startsWith('__')) continue;
-
-                const fieldDef = this.__entity[fieldName];
-                const isRelationship = fieldDef?.type === 'hasMany' ||
-                                       fieldDef?.type === 'hasOne' ||
-                                       fieldDef?.relationshipType === 'belongsTo';
-
-                // Only reload scalar fields
-                if (!isRelationship) {
-                    tools.setSlot(this, "_" + fieldName, tools.getSlot(fresh, "_" + fieldName));
-                }
-            }
-
-            // Reset dirty fields and state
-            this.__dirtyFields = [];
-            this.__state = 'track';
-            // Reload resets ORIGINAL values to the database state (EF Reload())
-            // so the next concurrency check compares against the current row.
-            if (typeof this.__context._refreshOriginalValues === 'function') {
-                this.__context._refreshOriginalValues(this);
-            }
-            return this;
-        };
+        newEntity.reload = reload;
 
         // Clone entity for duplication
         newEntity.clone = function() {
@@ -2237,6 +2244,7 @@ class queryMethods extends QueryChain {
     }
 
     remove(entityValue){
+        this.__context.__noteRemoved(entityValue);
         entityValue.__state = "delete";
         if (entityValue.__noTracking) entityValue.__noTracking = false;
         entityValue.__entity = this.__entity;

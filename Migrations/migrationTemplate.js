@@ -95,11 +95,15 @@ export default ${this.name};
         else{ this.#down += os.EOL + lines; }
     }
 
-    /** Said in up(): the column of a relation stays as it is, and so does what the database has of a foreign key. */
-    foreignKeyNote({ tableName, column, comes }){
+    /** The foreign key of a column that stays; `goes`: no other one comes in its place. */
+    addForeignKey(type, fk){ this.#rule(type, 'addForeignKey', fk); }
+    dropForeignKey(type, { tableName, column, refTable, name }, goes){ this.#rule(type, 'dropForeignKey', { tableName, column, refTable, name, ...(goes ? { withIndex: true } : {}) }); }
+
+    /** Said in up(): a class is not in the context any more, and what to do when nothing else uses its table. */
+    classGone(tableName){
         this.#up += os.EOL + [
-            `     // ${tableName}.${column} stays, with its values. This migration does not ${comes ? 'add a foreign key to it' : 'take its foreign key away'}:`,
-            `     // MySQL and PostgreSQL do that with this.${comes ? 'addForeignKey' : 'dropForeignKey'}(), SQLite only when the table is made.`,
+            `     // ${tableName} is not in this context any more. Its table stays, with its rows. If nothing uses it, drop it here:`,
+            `     //   await this.dropTable({ __name: ${JSON.stringify(tableName)} });`,
         ].join(os.EOL);
     }
 

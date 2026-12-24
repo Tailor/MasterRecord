@@ -5,7 +5,8 @@ import QueryParameters from './queryParameters.js';
 import { parseArithmetic } from './arithSql.js';
 import { spellOperators, collapseSpaces, readConditions } from './conditionTree.js';
 import { ownPending } from './pendingSubqueries.js';
-import { assertLiteral, splitValues, unquoted } from './literalSql.js';
+import { assertLiteral, splitValues } from './literalSql.js';
+import { takeQuoted, putQuotedBack, quotedValue } from './lambdaText.js';
 
 // Escape special regex characters so user-supplied names can be safely
 // interpolated into RegExp constructors (prevents "Unmatched ')'" etc.)
@@ -111,7 +112,15 @@ class queryScript{
         return this.script;
     }
 
-    buildScript(text, type, obj, entityName){
+    buildScript(lambda, type, obj, entityName){
+        const { text, quoted } = takeQuoted(lambda);
+        this.quoted = quoted;
+        try { return this.readScript(text, type, obj, entityName); }
+        catch(error){ error.message = putQuotedBack(error.message, quoted); throw error; }
+    }
+
+    /** `text` is the lambda with a mark for each quoted text (see lambdaText.js). */
+    readScript(text, type, obj, entityName){
 
         const cachedExpr = {}; // this function will just get the high level
 
@@ -272,7 +281,8 @@ class queryScript{
             }
             if (close < 0) break;
             const query = text.slice(open + 1, close);
-            items.push({ name: fName, query: query, inside: query, parentFeild: this.getParentField(text, `${fName}(${query})`), input: text });
+            const column = /[\w$]+$/.exec(text.slice(0, m.index));
+            items.push({ name: fName, query: query, inside: query, parentFeild: column ? column[0] : "", input: text });
             // keep the dot: `x.k.func`
             text = text.slice(0, m.index + 1) + 'func' + text.slice(close + 1);
             re.lastIndex = m.index + 1 + 'func'.length;
@@ -281,17 +291,6 @@ class queryScript{
             functions: items,
             query : text
         };
-    }
-
-    getParentField(text, funcName){
-       const split = text.split(".");
-       for (let i = 0; i < split.length; i++) {
-
-            if(split[i].includes(funcName)){
-                return split[i -1];
-            }
-        }
-        return "";
     }
 
     findExpression(fieldName, expression){
@@ -334,10 +333,13 @@ class queryScript{
                             expre.arg = undefined;
                             expre.isFunction = true;
                         } else {
-                        for (const value of splitValues(part.query)) assertLiteral(value, `${part.parentFeild}.any(${part.query})`);
+                        const values = splitValues(part.query);
+                        for (const value of values) assertLiteral(value, `${part.parentFeild}.any(${part.query})`);
                         expre.func = expre.negate === true ? "NOT IN" : "IN";
                         delete expre.negate;
                         expre.arg = `(${part.query})`;
+                        // Each value: SQL as it is (a placeholder, a number, a subquery), or { text } for one that stood in quotes.
+                        expre.values = values.map((value) => { const text = quotedValue(value, this.quoted); return text === undefined ? value.trim() : { text }; });
                         expre.isFunction = true;
                         }
                     }
@@ -348,8 +350,9 @@ class queryScript{
                         var expre = this.findExpression(part.parentFeild, cachedExpr.query.expressions)
                         expre.func = (expre.negate === true ? "not " : "") + part.name;
                         delete expre.negate;
-                        expre.arg = unquoted(part.query);
-                        if(expre.arg !== part.query) expre.quoted = true;
+                        const text = quotedValue(part.query, this.quoted);
+                        expre.arg = text ?? part.query;
+                        if(text !== undefined) expre.quoted = true;
                         expre.isFunction = true;
                     }
 
@@ -424,8 +427,8 @@ class queryScript{
         if(arg === "true" || arg === "false"){
             arg = arg === "true";
         }
-        else if(arg && arg.charAt(0) === arg.charAt(arg.length - 1) && (arg.charAt(0) === "'" || arg.charAt(0) === '"')){
-            arg = arg.slice(1, -1);
+        else if(quotedValue(arg, this.quoted) !== undefined){
+            arg = quotedValue(arg, this.quoted);
             quoted = true;
         }
         const exprObj = { field: fields[0], func: func.toLowerCase(), arg };

@@ -365,6 +365,18 @@ export function mysqlDefinitionWithNull(definition) {
     return out;
 }
 
+/** The same definition with another type. A text keeps its character set and collation, which no other type has. */
+export function mysqlDefinitionWithType(definition, type) {
+    const tokens = tokenize(definition, { backslashEscapes: true });
+    const isWord = (t, word) => !!t && t.kind === 'word' && t.value.toUpperCase() === word;
+    let at = 1;
+    if (tokens[1]?.value === '(') while (tokens[at - 1].value !== ')') at++;
+    while (isWord(tokens[at], 'UNSIGNED') || isWord(tokens[at], 'ZEROFILL')) at++;
+    const isText = /char|text/i.test(type);
+    while (!isText && (isWord(tokens[at], 'COLLATE') || isWord(tokens[at], 'CHARACTER'))) at += isWord(tokens[at], 'COLLATE') ? 2 : 3;
+    return `${type}${tokens[at] ? ` ${definition.slice(tokens[at].start)}` : ''}`;
+}
+
 export async function mysqlDropNotNull(query, execute, tableName, names) {
     const result = { tableName, changed: [], skipped: [], method: 'modify' };
     const cols = await query(MYSQL_COLUMN_SQL, [tableName]);

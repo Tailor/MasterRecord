@@ -1,10 +1,14 @@
-import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause, hasOwnColumn, seedText } from "./ddlClauses.js";
+import { stringLength, decimalSize, defaultClause, fillEmpty, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause, hasOwnColumn, seedText } from "./ddlClauses.js";
 import { triggerName, vectorOf } from "../QueryLanguage/postgresSearch.js";
 // Version 1.0.0 - PostgreSQL migration query builder
-/** The length of a db.string(n) column: a whole number from 1 to 65535, else 255. */
-function stringLength(size){
-    const n = Number(size);
-    return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 255;
+
+/** What kind of values a type has: 'number', 'text', or its own name. */
+const kindOf = (type) => (/^(smallint|integer|bigint|numeric|decimal|real|double|float)/i.test(type) ? 'number' : /^(character|varchar|text)/i.test(type) ? 'text' : String(type).toLowerCase().replace(/^jsonb$/, 'json'));
+
+/** May a column that has the type `live` in the database take the default of a class that says `type`? A text takes any. */
+export function takesDefaultOf(live, type) {
+    const kind = kindOf(live);
+    return kind === 'text' || kind === kindOf(new migrationPostgresQuery().typeManager(type));
 }
 
 class migrationPostgresQuery {
@@ -70,30 +74,13 @@ class migrationPostgresQuery {
             tableName = table.foreignKey;
         }
 
-        let defaultValue = "";
-        if(table.default !== undefined && table.default !== null){
-            let def = table.default;
-            if(table.type === 'boolean' || table.type === 'bool'){
-                // PostgreSQL uses TRUE/FALSE for booleans
-                def = (def === true || def === 'true') ? 'TRUE' : 'FALSE';
-                defaultValue = ` DEFAULT ${def}`;
-            }
-            else if(table.type === 'integer' || table.type === 'float' || table.type === 'decimal'){
-                defaultValue = ` DEFAULT ${def}`;
-            }
-            else{
-                const esc = String(def).replace(/'/g, "''");
-                defaultValue = ` DEFAULT '${esc}'`;
-            }
-        }
-
         assertDdlOptions(table);
         const q = (n) => '"' + String(n).replace(/"/g, '""') + '"';
         if (table.computedSql) {
             // DB-generated (Postgres: STORED only); no default / PK / serial.
             return `${q(tableName)} ${type}${computedClause(table, 'postgres')}${nullName}${unique}${checkClause(table, q)}`;
         }
-        return `${q(tableName)} ${type}${nullName}${defaultValue || defaultSqlClause(table, 'postgres')}${checkClause(table, q)}${unique}${primaryKey}${auto}`;
+        return `${q(tableName)} ${type}${nullName}${defaultClause(table, 'postgres')}${checkClause(table, q)}${unique}${primaryKey}${auto}`;
     }
 
     typeManager(type, size){
@@ -111,7 +98,7 @@ class migrationPostgresQuery {
                 // JavaScript numbers are doubles; REAL kept only 24 bits (about 7 digits).
                 return "DOUBLE PRECISION"
             case "decimal":
-                return "DECIMAL"
+                return size ? `DECIMAL(${decimalSize(size)})` : "DECIMAL"
             case "datetime":
             case "timestamp":
             case "date":
@@ -147,8 +134,33 @@ class migrationPostgresQuery {
         }
     }
 
-    // table is the altered field
-    alterColumn(table){
+    /**
+     * SQL that makes a value of one type into one of another, also where PostgreSQL has no cast between the
+     * two. A text keeps to the plain form: a cast would cut a value that is too long for VARCHAR(n), where the
+     * plain form is an error.
+     *
+     * @param {string} value - SQL
+     * @param {string} from - Its type, as information_schema has it
+     * @param {string} to - The new one, as typeManager() has it
+     */
+    castOf(value, from, to){
+        const [old, now] = [kindOf(from), kindOf(to)];
+        if(old === now) return now === 'text' ? value : `${value}::${to}`;
+        if(old === 'bytea') return `convert_from(${value}, 'UTF8')${now === 'text' ? '' : `::${to}`}`;
+        if(now === 'bytea') return `convert_to(${value}::text, 'UTF8')`;
+        if(now === 'text') return value;
+        if(old === 'boolean' && now === 'number') return `${value}::integer::${to}`;
+        if(old === 'number' && now === 'boolean') return `(${value} <> 0)`;
+        if(now === 'json' && old !== 'text') return `to_json(${value})::${to}`;
+        // The value in it, not its text: "5" is 5.
+        if(old === 'json') return `(${value} #>> '{}')::${to}`;
+        // No value of one is a value of the other, but a column can have none.
+        if(old === 'uuid' || now === 'uuid') return `${value}::text::${to}`;
+        return `${value}::${to}`;
+    }
+
+    /** table is the altered field; `from`: the type that the column has, when that is known; `isRequired`: it has a value in every row. */
+    alterColumn(table, from = 'text', isRequired = false){
         if(table){
             // PostgreSQL uses different syntax for ALTER COLUMN
             // ALTER TABLE table_name ALTER COLUMN column_name TYPE new_type;
@@ -165,37 +177,21 @@ class migrationPostgresQuery {
             const statements = [];
 
             // Change type. PostgreSQL turns no text into another type unless told
-            // how. A text keeps the plain form: a cast would cut a value that is
-            // too long for VARCHAR(n), where the plain form is an error. A computed
-            // column is computed again, and takes no USING.
-            const using = col.computedSql || /^(VARCHAR|TEXT|BYTEA)/.test(type) ? '' : ` USING "${colName}"::${type}`;
+            // how. A computed column is computed again, and takes no USING.
+            const value = this.castOf(`"${colName}"`, from, type);
+            const using = col.computedSql || value === `"${colName}"` ? '' : ` USING ${value}`;
             statements.push(`ALTER TABLE "${tableName}" ALTER COLUMN "${colName}" TYPE ${type}${using}`);
 
             // Change nullability
             if(col.nullable === false){
+                const filled = !isRequired && !col.computedSql && !col.primary && fillEmpty({ ...col, tableName }, 'postgres');
+                if(filled) statements.push(filled);
                 statements.push(`ALTER TABLE "${tableName}" ALTER COLUMN "${colName}" SET NOT NULL`);
             } else if(col.nullable === true){
                 statements.push(`ALTER TABLE "${tableName}" ALTER COLUMN "${colName}" DROP NOT NULL`);
             }
 
-            // Change default
-            if(col.default !== undefined && col.default !== null){
-                let def = col.default;
-                if(col.type === 'boolean'){
-                    def = (def === true || def === 'true') ? 'TRUE' : 'FALSE';
-                    statements.push(`ALTER TABLE "${tableName}" ALTER COLUMN "${colName}" SET DEFAULT ${def}`);
-                } else if(col.type === 'integer' || col.type === 'float'){
-                    statements.push(`ALTER TABLE "${tableName}" ALTER COLUMN "${colName}" SET DEFAULT ${def}`);
-                } else {
-                    const esc = String(def).replace(/'/g, "''");
-                    statements.push(`ALTER TABLE "${tableName}" ALTER COLUMN "${colName}" SET DEFAULT '${esc}'`);
-                }
-            }
-
-            // Default EXPRESSION (EF HasDefaultValueSql)
-            if ((col.default === undefined || col.default === null) && col.defaultSql) {
-                statements.push(`ALTER TABLE "${tableName}" ALTER COLUMN "${colName}" SET${defaultSqlClause(col, 'postgres')}`);
-            }
+            if(defaultClause(col, 'postgres')) statements.push(`ALTER TABLE "${tableName}" ALTER COLUMN "${colName}" SET${defaultClause(col, 'postgres')}`);
 
             // Return array of statements or join them with semicolons
             return statements.join('; ');

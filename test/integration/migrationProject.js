@@ -19,6 +19,12 @@ export function run(args, cwd, { fails = false } = {}) {
     });
 }
 
+/** The statements of a script. PostgreSQL takes it whole: a function in it has statements of its own. */
+export const statementsOf = (eng, file) => {
+    const text = fs.readFileSync(file, 'utf8').split('\n').filter(l => l.trim() && !l.startsWith('--')).join('\n');
+    return eng.name === 'postgres' ? [text] : text.split(/;\s*\n/).map(s => s.trim().replace(/;$/, '')).filter(Boolean);
+};
+
 /**
  * @param {object} t - The test: the project and its tables go when it ends
  * @param {object} eng - One of engines()

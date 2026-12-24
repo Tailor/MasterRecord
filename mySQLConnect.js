@@ -13,7 +13,9 @@ class MySQLAsyncClient {
             connectionLimit: config.connectionLimit || 10,
             maxIdle: config.maxIdle ?? 2,
             idleTimeout: config.idleTimeout ?? 30000,
-            queueLimit: 0
+            queueLimit: 0,
+            // A BIGINT above 2^53 comes as text: as a number it would be another one.
+            supportBigNumbers: true
         };
 
         // Pass through SSL config for managed databases (DigitalOcean, AWS RDS, PlanetScale, etc.)

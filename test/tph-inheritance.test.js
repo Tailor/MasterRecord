@@ -120,3 +120,13 @@ test('insert/query/update/delete through derived sets; base set materializes der
     assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM Animal`).get().n, 3);
     assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM Animal WHERE discriminator = 'Dog'`).get().n, 0);
 });
+
+test('entries() of a derived type gives its rows, of the base type all of them', async () => {
+    const { ctx } = makeCtx();
+    await ctx.database.ensureCreated();
+    await ctx.Cat.insert([{ name: 'tom' }, { name: 'kit' }]);
+    await ctx.Dog.insert({ name: 'rex' });
+    await ctx.Animal.toList();
+    assert.deepEqual(['Cat', 'Dog', 'Animal', 'Bird'].map((name) => ctx.entries(name).length), [2, 1, 3, 0]);
+    await ctx.close();
+});

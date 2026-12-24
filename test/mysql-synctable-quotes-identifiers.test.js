@@ -45,7 +45,7 @@ test('MySQL syncTable MODIFY COLUMN backtick-quotes a reserved-word column', asy
         key: { name: 'key', type: 'string', nullable: false },
     };
 
-    await schema.prototype.syncTable.call({ context: mockContext }, table);
+    await Object.assign(Object.create(schema.prototype), { _ready: true, context: mockContext }).syncTable(table);
 
     const modify = executed.find(s => /MODIFY COLUMN/i.test(s));
     assert.ok(modify, `expected a MODIFY COLUMN statement; got: ${JSON.stringify(executed)}`);

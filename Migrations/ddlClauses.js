@@ -12,10 +12,14 @@
 import { types } from 'node:util';
 import { isoText } from '../Entity/dates.js';
 
-/** A seed value as the inside of a quoted SQL text; a Date in the form a save stores it. */
-export function seedText(value) {
-    return String(types.isDate(value) ? isoText(value, 'a seed') : value).replace(/'/g, "''");
-}
+/** A seed or a default as text: a Date in the form a save stores it, an object or a list as JSON. */
+export const plainText = (value) => String(types.isDate(value) ? isoText(value, 'a seed') : typeof value === 'object' && !ArrayBuffer.isView(value) ? JSON.stringify(value) : value);
+
+/** The same as the inside of a quoted SQL text. */
+export const seedText = (value) => plainText(value).replace(/'/g, "''");
+
+/** MySQL reads a backslash in a text as the beginning of a character such as \\n: one that is meant is written twice. */
+export const mysqlText = (value) => seedText(value).replace(/\\/g, '\\\\');
 
 // Defaults that may appear bare; any other expression is parenthesized
 // (SQLite and MySQL require it, Postgres accepts it). MySQL additionally
@@ -66,9 +70,47 @@ export function assertDdlOptions(col) {
     if (col.auto) throw new Error(`masterrecord: computed column '${col.name}' cannot be auto-increment.`);
 }
 
+/** The length of a db.string(n) column: a whole number from 1 to 65535, else 255. */
+export function stringLength(size) {
+    const n = Number(size);
+    return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 255;
+}
+
+/** The size of a db.decimal(12, 2) column, as it stands in the SQL: 12,2. */
+export function decimalSize(size) {
+    if (!/^\d+(,\s*\d+)?$/.test(size)) throw new Error(`masterrecord: '${size}' is no size for a decimal: '12,2' is one, twelve digits of which two are decimals.`);
+    return size;
+}
+
+/** The DEFAULT of a column, a value (default()) or an expression (defaultSql()). */
+export function defaultClause(col, engine) {
+    if ((col.default ?? null) === null) return defaultSqlClause(col, engine);
+    if (/^bool/.test(col.type)) {
+        const isTrue = [true, 1, '1', 'true'].includes(col.default);
+        return ` DEFAULT ${engine === 'postgres' ? String(isTrue).toUpperCase() : Number(isTrue)}`;
+    }
+    if (['integer', 'float', 'decimal'].includes(col.type)) return ` DEFAULT ${col.default}`;
+    const text = `'${engine === 'mysql' ? mysqlText(col.default) : seedText(col.default)}'`;
+    // MySQL takes a value for TEXT, JSON and BLOB only as an expression.
+    return ` DEFAULT ${engine === 'mysql' && !/^(string|uuid|bigint|int)$/.test(col.type) ? `(${text})` : text}`;
+}
+
+/** The rows that have no value get the default: a column that is required from now on. Null when it has none. */
+export function fillEmpty(col, engine) {
+    const value = defaultClause(col, engine).replace(/^ DEFAULT /, '');
+    const q = (name) => (engine === 'mysql' ? `\`${name}\`` : `"${name}"`);
+    return value ? `UPDATE ${q(col.tableName)} SET ${q(columnOf(col))} = ${value} WHERE ${q(columnOf(col))} IS NULL` : null;
+}
+
 /** The column a field has in the table: a belongsTo() has its value in the one of its key. */
 export function columnOf(col) {
     return (col.relationshipType === 'belongsTo' && col.foreignKey) ? col.foreignKey : col.name;
+}
+
+/** What a class says of a column, by the name that it has in the table. */
+export function fieldOf(entity, column) {
+    return Object.entries(entity || {}).find(([key, field]) => !key.startsWith('__') && field && typeof field === 'object' && !Array.isArray(field)
+        && !['hasOne', 'hasMany', 'hasManyThrough'].includes(field.type) && !hasOwnColumn(entity, key) && String(columnOf(field)).toLowerCase() === column.toLowerCase())?.[1] || {};
 }
 
 /**

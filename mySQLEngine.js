@@ -2,13 +2,15 @@
 import { setClause } from './QueryLanguage/setterOps.js';
 import { isLikeFunc, likeSql } from './QueryLanguage/likeSql.js';
 import { arithSql } from './QueryLanguage/arithSql.js';
+import { aliasSql } from './QueryLanguage/aliasSql.js';
 import { groupSql } from './QueryLanguage/conditionTree.js';
-import { booleanSql } from './QueryLanguage/literalSql.js';
+import { booleanSql, listSql, textSql } from './QueryLanguage/literalSql.js';
 import { hasTake } from './QueryLanguage/queryScript.js';
 import { aggregateSql } from './QueryLanguage/aggregateSql.js';
 import tools from './Tools.js';
 import crypto from 'node:crypto';
 import FieldTransformer from './Entity/fieldTransformer.js';
+import { columnForm } from './Entity/storedValue.js';
 import { logCommand } from './logging.js';
 import { checkFault } from './faults.js';
 import { isInside } from './transactionFlow.js';
@@ -143,17 +145,18 @@ class MySQLEngine {
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
         const qi = (n) => this._qi(n);
         const col = (c) => `${alias}.${qi(c)}`;
+        const of = (a) => (c) => this._averaged(col(c), a.fn, entity[c]);
         const selParams = [];
         const selPlace = (v) => { selParams.push(v); return '?'; };
         const sel = [
             ...groups.map(g => `${alias}.${qi(g.column)} AS ${qi(g.column)}`),
-            ...aggs.map(a => `${aggregateSql(a, col, selPlace)} AS ${qi(a.alias)}`),
+            ...aggs.map(a => `${aggregateSql(a, col, selPlace, of(a))} AS ${qi(a.alias)}`),
         ].join(', ');
         const params = [...selParams, ...(q.parameters ? q.parameters.getParams() : [])];
         const place = (v) => { params.push(v); return '?'; };
         let sql = `SELECT ${sel} ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)} GROUP BY ${groups.map(g => `${alias}.${qi(g.column)}`).join(', ')}`;
         if (having && having.length) {
-            sql += ' HAVING ' + having.map(h => { const e = aggregateSql(h.agg, col, place); return `${e} ${h.op} ${place(h.value)}`; }).join(' AND ');
+            sql += ' HAVING ' + having.map(h => { const e = aggregateSql(h.agg, col, place, of(h.agg)); return `${e} ${h.op} ${place(h.value)}`; }).join(' AND ');
         }
         sql += (orderBy && orderBy.length) ? ` ORDER BY ${orderBy.map(o => `${qi(o.name)}${o.desc ? ' DESC' : ' ASC'}`).join(', ')}` : ` ORDER BY ${groups.map(g => qi(g.column)).join(', ')}`;
         const lim = typeof this.buildLimit === 'function' ? this.buildLimit(q) : (typeof this.buildTake === 'function' ? this.buildTake(q) : '');
@@ -163,11 +166,16 @@ class MySQLEngine {
         return Array.isArray(rows) ? rows : [];
     }
 
+    /** What an average is taken of. MySQL gives that of whole numbers and decimals only four more digits, unless they are doubles. */
+    _averaged(column, fn, def){
+        return fn === 'AVG' && def && ['integer', 'int', 'bigint', 'decimal', 'boolean'].includes(def.type) ? `(${column} + 0e0)` : column;
+    }
+
     async getAggregate(queryObject, entity, fn, column){
         const q = queryObject.script;
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
         const params = ownParams(q);
-        const sql = `SELECT ${fn === 'COUNT_DISTINCT' ? 'COUNT(DISTINCT ' : fn === 'SUM_LENGTH' ? 'SUM(CHAR_LENGTH(' : fn + '('}${alias}.\`${column}\`)${fn === 'SUM_LENGTH' ? ')' : ''} AS value ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)}`;
+        const sql = `SELECT ${fn === 'COUNT_DISTINCT' ? 'COUNT(DISTINCT ' : fn === 'SUM_LENGTH' ? 'SUM(CHAR_LENGTH(' : fn + '('}${this._averaged(`${alias}.\`${column}\``, fn, entity[column])})${fn === 'SUM_LENGTH' ? ')' : ''} AS value ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)}`;
         const rows = await this._runWithParams(sql, params);
         return rows && rows[0] ? rows[0].value : null;
     }
@@ -248,10 +256,14 @@ class MySQLEngine {
             const result = await this._runWithParams(query, allParams);
 
             // MySQL returns the FIRST auto-increment id of the statement;
-            // ids are contiguous within a single multi-value INSERT.
+            // ids are contiguous within a single multi-value INSERT. For rows
+            // that came with their keys it returns the last of those.
             const firstId = result.insertId;
             for (let i = 0; i < group.length; i++) {
-                results[group[i].index] = { id: firstId + i };
+                const row = entities[group[i].index];
+                const given = tools.dataValue(row, tools.getPrimaryKeyObject(row.__entity));
+                const hasKey = given !== undefined && given !== null && given !== '' && typeof given !== 'function' && Number(given) !== 0;     // 0 asks for one
+                results[group[i].index] = { id: hasKey ? (Number.isSafeInteger(Number(given)) ? Number(given) : given) : firstId + i };
             }
         }
 
@@ -421,7 +433,10 @@ class MySQLEngine {
      */
     async getTableInfo(tableName) {
         try {
-            const sql = `SELECT COLUMN_NAME as name, COLUMN_DEFAULT as dflt_value, IS_NULLABLE as is_nullable, DATA_TYPE as data_type FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?`;
+            // `hidden` as PRAGMA table_xinfo says it: 2 for a computed column, 3 for one that is stored.
+            const sql = `SELECT COLUMN_NAME as name, COLUMN_DEFAULT as dflt_value, IS_NULLABLE as is_nullable, DATA_TYPE as data_type, COLUMN_KEY = 'PRI' as pk,
+                CASE WHEN EXTRA LIKE '%VIRTUAL GENERATED%' THEN 2 WHEN EXTRA LIKE '%STORED GENERATED%' THEN 3 ELSE 0 END as hidden
+                FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION`;
             const res = await this._runWithParams(sql, [tableName]);
             return res || [];
         } catch (err) {
@@ -429,10 +444,12 @@ class MySQLEngine {
         }
     }
 
-    /** Introspection: the foreign keys of a table that have one column, { name, column }. */
+    /** Introspection: the foreign keys of a table that have one column, { name, column, refTable, onDelete }. */
     async getForeignKeys(tableName) {
-        const sql = `SELECT CONSTRAINT_NAME as name, MIN(COLUMN_NAME) as col FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL GROUP BY CONSTRAINT_NAME HAVING COUNT(*) = 1`;
-        return (await this._runWithParams(sql, [tableName])).map(r => ({ name: r.name, column: r.col }));
+        const sql = `SELECT k.CONSTRAINT_NAME as name, MIN(k.COLUMN_NAME) as col, MIN(k.REFERENCED_TABLE_NAME) as refTable, MIN(r.DELETE_RULE) as onDelete
+            FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE k JOIN INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS r ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.TABLE_NAME = k.TABLE_NAME AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME
+            WHERE k.TABLE_SCHEMA = DATABASE() AND k.TABLE_NAME = ? AND k.REFERENCED_TABLE_NAME IS NOT NULL GROUP BY k.CONSTRAINT_NAME HAVING COUNT(*) = 1`;
+        return (await this._runWithParams(sql, [tableName])).map(r => ({ name: r.name, column: r.col, refTable: r.refTable, onDelete: r.onDelete }));
     }
 
     /**
@@ -506,10 +523,7 @@ class MySQLEngine {
         // thenBy / thenByDescending (EF ThenBy)
         const thenBy = Array.isArray(query.thenBy) ? query.thenBy : [];
         if (thenBy.length) {
-            const extra = thenBy.map(t => {
-                if (entity && !entity[t.field]) throw new Error(`Invalid ORDER BY field: ${t.field} not found in ${entity.__name || 'entity'}`);
-                return `${entityAlias}.\`${t.field}\` ${t.dir === 'DESC' ? 'DESC' : 'ASC'}`;
-            });
+            const extra = thenBy.map(t => `${entityAlias}.\`${t.field}\` ${t.dir === 'DESC' ? 'DESC' : 'ASC'}`);
             out = out ? `${out}, ${extra.join(', ')}` : `ORDER BY ${extra.join(', ')}`;
         }
         return out;
@@ -689,7 +703,7 @@ class MySQLEngine {
                 return likeSql(`${ent}.${$that._qi(field)}`, func, arg, 'mysql', expr.quoted);
             }
             if (func === "IN" || func === "NOT IN") {
-                return `${ent}.${$that._qi(field)} ${func} ${$that._withSubqueries(arg, query)}`;
+                return `${ent}.${$that._qi(field)} ${func} ${$that._withSubqueries(expr.values ? listSql(expr.values, mainQuery[field], 'mysql') : arg, query)}`;
             }
             tools.assertSafeOperator(func);
             const isPlaceholder = (arg === '?' && !expr.quoted);
@@ -699,10 +713,7 @@ class MySQLEngine {
             if (typeof arg === 'boolean') {
                 return `${ent}.${$that._qi(field)} ${func} ${booleanSql(arg, mainQuery[field], 'mysql')}`;
             }
-            const safeArg = (typeof arg === 'string' || arg instanceof String)
-                ? $that._santizeSingleQuotes(arg, { entityName: ent, fieldName: field })
-                : String(arg);
-            return `${ent}.${$that._qi(field)} ${func} '${safeArg}'`;
+            return `${ent}.${$that._qi(field)} ${func} ${textSql(arg, 'mysql')}`;
         }
 
         return groupSql(exprs, exprToSql);
@@ -723,7 +734,7 @@ class MySQLEngine {
             const map = maps[item];
             // A table may start with a small letter: a tablePrefix, or dbset(Row, 'rows').
             if (tools.capitalizeFirstLetter(name) === tools.capitalizeFirstLetter(map.name)) {
-                return map.entity;
+                return aliasSql(map.entity);
             }
         }
         return "";
@@ -904,7 +915,7 @@ class MySQLEngine {
                         throw new Error(`UPDATE failed: ${transformError.message}`);
                     }
                     sqlParts.push(`\`${dirtyFields[column]}\` = ?`);
-                    params.push(rawValue);
+                    params.push(columnForm(rawValue, model.__entity[dirtyFields[column]]));
                 }
             }
         }
@@ -1002,7 +1013,7 @@ class MySQLEngine {
         const primaryKey = currentModel.__Key === undefined ? tools.getPrimaryKeyObject(currentModel.__entity) : currentModel.__Key;
         const value = currentModel.__value === undefined ? currentModel[primaryKey] : currentModel.__value;
         const tableName = currentModel.__tableName === undefined ? currentModel.__entity.__name : currentModel.__tableName;
-        return { tableName: tableName, primaryKey: primaryKey, value: value };
+        return { tableName: tableName, primaryKey: primaryKey, value: columnForm(value, currentModel.__entity[primaryKey]) };
     }
 
     /**
@@ -1082,7 +1093,7 @@ class MySQLEngine {
 
             case "time":
                 if (actualType === 'string' || actualType === 'number') {
-                    return value;
+                    return columnForm(value, entityDef);
                 }
                 throw new Error(`Type mismatch for ${entityName}.${fieldName}: Expected time (string/number), got ${actualType} with value ${tools.preview(value)}`);
 
@@ -1090,7 +1101,7 @@ class MySQLEngine {
                 if (actualType === 'object') {
                     console.warn(`⚠️  Field ${entityName}.${fieldName}: Setting object value for type "${expectedType}". This may cause issues.`);
                 }
-                return value;
+                return columnForm(value, entityDef);
         }
     }
 

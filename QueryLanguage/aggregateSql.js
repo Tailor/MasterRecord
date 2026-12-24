@@ -5,16 +5,33 @@
 /**
  * @param {{fn:string, column:string|null, distinct?:boolean, when?:Array<{column:string, value:any}>}} a
  * @param {(c: string) => string} col     a column, qualified and quoted
- * @param {(v: any) => string} place      adds a parameter, returns its placeholder
+ * @param {(v: any, c: string) => string} place  adds a parameter that column c is compared with, returns its placeholder
+ * @param {(c: string) => string} [of]    the column that is aggregated, when it needs a cast
  */
-export function aggregateSql(a, col, place){
+export function aggregateSql(a, col, place, of = col){
     const distinct = a.distinct ? 'DISTINCT ' : '';
-    const target = a.column ? col(a.column) : null;
+    const target = a.column ? (a.fn === 'COUNT' ? col : of)(a.column) : null;
     if(!a.when || !a.when.length) return `${a.fn}(${distinct}${target || '*'})`;
     const cond = a.when.map(w => {
         if(w.value === null) return `${col(w.column)} IS NULL`;
-        if(Array.isArray(w.value)) return `${col(w.column)} IN (${w.value.map(place).join(', ')})`;
-        return `${col(w.column)} = ${place(w.value)}`;
+        if(Array.isArray(w.value)) return `${col(w.column)} IN (${w.value.map(v => place(v, w.column)).join(', ')})`;
+        return `${col(w.column)} = ${place(w.value, w.column)}`;
     }).join(' AND ');
     return `${a.fn}(${distinct}CASE WHEN ${cond} THEN ${target || '1'} END)`;
+}
+
+const TEXT_TYPES = new Set(['string', 'text', 'mediumtext', 'longtext', 'time', 'date', 'datetime', 'timestamp', 'uuid']);
+
+/**
+ * An aggregate as the driver gave it -> a number, or text when it is none. The
+ * smallest and the largest value of a column of text stay what is stored: '007'
+ * is no 7. A text that is exactly a number, as milliseconds are, is given as one.
+ */
+export function aggregateValue(v, fn, def){
+    if(v === null || v === undefined) return null;
+    if(typeof v === 'number') return v;
+    const n = Number(v);
+    if(Number.isNaN(n)) return v;
+    const exact = (fn === 'MIN' || fn === 'MAX') && def && (TEXT_TYPES.has(def.type) || def.type === 'bigint' || def.type === 'integer');
+    return exact && String(n) !== String(v) ? v : n;
 }

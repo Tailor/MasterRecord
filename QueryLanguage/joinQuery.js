@@ -23,6 +23,8 @@ import QueryChain from './queryChain.js';
 import { writeSubqueries } from './pendingSubqueries.js';
 import { readColumn, readPicks, checkPart, pickSql, pickValue } from './pickColumns.js';
 import { filterSql, ownParams } from './filterSql.js';
+import { outsideTexts } from './literalSql.js';
+import { aliasSql } from './aliasSql.js';
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -77,6 +79,7 @@ export default class JoinQuery extends QueryChain {
             this.__skip = main.__skip;
             return;
         }
+        main.__notWithRaw('join');
         const s = main.__queryObject.script;
         if(main.__picks || s.orderBy || s.orderByDesc || s.take || s.skip || s.select || s.distinct){
             throw new Error('masterrecord: in a join, orderBy(), take(), skip(), pick(), select() and distinct() go after join(); before it they would be ignored.');
@@ -132,6 +135,7 @@ export default class JoinQuery extends QueryChain {
         if(!isQuery(other)){
             throw new Error(`masterrecord: ${method}() takes a dbset or query, e.g. .${method}(ctx.Board, 'c => c.board_id', 'b => b.id').`);
         }
+        other.__notWithRaw(method);
         const leftAlias = aliasOf(leftKey, method);
         const rightAlias = aliasOf(rightKey, method);
         // The main table takes its name from the first join when it has no where() yet.
@@ -191,7 +195,7 @@ export default class JoinQuery extends QueryChain {
         return this.__with(j => {
             j.__picks = readPicks(specs).map(p => {
                 const column = j.__resolve(p, 'pick');
-                checkPart(p.part, column.part.query.__entity[p.field], p.field);
+                checkPart(p.part, column.part.query.__fieldOf(p.field), p.field);
                 return { name: p.name, ...column, text: p.part };
             });
         });
@@ -246,7 +250,7 @@ export default class JoinQuery extends QueryChain {
         }
         const offset = collected.length;
         collected.push(...fragment.params);
-        return fragment.sql.replace(/\$(\d+)\b/g, (m, n) => `$${Number(n) + offset}`);
+        return outsideTexts(fragment.sql, (part) => part.replace(/\$(\d+)\b/g, (m, n) => `$${Number(n) + offset}`));
     }
 
     __columnsOf(part){
@@ -279,13 +283,13 @@ export default class JoinQuery extends QueryChain {
         const params = [];
         const pieces = [];
         const main = this.__parts[0];
-        pieces.push(`FROM ${this.__q(main.query.__entity.__name)} AS ${main.alias}`);
+        pieces.push(`FROM ${this.__q(main.query.__entity.__name)} AS ${aliasSql(main.alias)}`);
         for(const part of this.__parts.slice(1)){
             const { left, right } = part.on;
-            let on = `${right.alias}.${this.__q(right.column)} = ${left.alias}.${this.__q(left.column)}`;
+            let on = `${aliasSql(right.alias)}.${this.__q(right.column)} = ${aliasSql(left.alias)}.${this.__q(left.column)}`;
             const own = this.__place(this.__conditionsOf(part.query), params);
             if(own) on += ` AND ${own}`;
-            pieces.push(`${part.kind} ${this.__q(part.query.__entity.__name)} AS ${part.alias} ON ${on}`);
+            pieces.push(`${part.kind} ${this.__q(part.query.__entity.__name)} AS ${aliasSql(part.alias)} ON ${on}`);
         }
         const where = [];
         const mainOwn = this.__place(this.__conditionsOf(main.query), params);
@@ -301,7 +305,7 @@ export default class JoinQuery extends QueryChain {
 
     __finish(sql){
         if(this.__order.length){
-            sql += ` ORDER BY ${this.__order.map(o => `${o.alias}.${this.__q(o.column)} ${o.desc ? 'DESC' : 'ASC'}`).join(', ')}`;
+            sql += ` ORDER BY ${this.__order.map(o => `${aliasSql(o.alias)}.${this.__q(o.column)} ${o.desc ? 'DESC' : 'ASC'}`).join(', ')}`;
         }
         const db = this.__dbType();
         if(this.__take !== null) sql += ` LIMIT ${this.__take}`;
@@ -313,9 +317,9 @@ export default class JoinQuery extends QueryChain {
         return sql;
     }
 
-    __rows(sql, params){
+    __rows(sql, params, bigints){
         const engine = this.__context._SQLEngine;
-        return this.__context._execWithRetry(() => engine.selectRows(sql, params));
+        return this.__context._execWithRetry(() => engine.selectRows(sql, params, bigints));
     }
 
     /** The rows, as plain objects. */
@@ -326,14 +330,14 @@ export default class JoinQuery extends QueryChain {
     async __toList(){
         await this.__context._ensureReady();   // the conditions are written by the engine
         const picks = this.__picks || this.__columnsOf(this.__parts[0]);
-        const select = picks.map(p => `${pickSql(`${p.alias}.${this.__q(p.column)}`, p.text, this.__dbType())} AS ${this.__q(p.name)}`).join(', ');
+        const select = picks.map(p => `${pickSql(`${aliasSql(p.alias)}.${this.__q(p.column)}`, p.text, this.__dbType())} AS ${this.__q(p.name)}`).join(', ');
         const { sql, params } = this.__build(select);
-        const rows = await this.__rows(this.__finish(sql), params);
+        const rows = await this.__rows(this.__finish(sql), params, picks.filter(p => p.part.query.__fieldOf(p.field).type === 'bigint').map(p => p.name));
         return rows.map(r => {
             const o = {};
             for(const p of picks){
-                const entity = p.part.query.__entity;
-                o[p.name] = pickValue(r[p.name], p.text, entity[p.field], entity.__name, p.field);
+                const { query } = p.part;
+                o[p.name] = pickValue(r[p.name], p.text, query.__fieldOf(p.field), query.__entity.__name, p.field);
             }
             return o;
         });

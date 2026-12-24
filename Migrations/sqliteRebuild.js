@@ -92,11 +92,11 @@ function uses({ type, sql }, columns) {
  *
  * @param {string} tableName
  * @param {{ sql: string, objects: object[] }} table - As sqliteTable() has it
- * @param {{ create: string, copy: { column: string, value: string }[], gone?: string[] }} to - The new
- *   table, the columns that get a value from the old one, and those the new one does not have
+ * @param {{ create: string, copy: { column: string, value: string }[], gone?: string[], key?: object }} to - The new
+ *   table, the columns that get a value from the old one, those the new one does not have, and a foreign key that is new
  * @returns {{ statements: string[], lost: object[] }} lost: the indexes and triggers over a column that is gone
  */
-export function rebuildStatements(tableName, { sql, objects }, { create, copy, gone = [] }) {
+export function rebuildStatements(tableName, { sql, objects }, { create, copy, gone = [], key }) {
     const columns = new Set(gone.map(name => name.toLowerCase()));
     const lost = objects.filter(object => uses(object, columns));
     const again = (type) => objects.filter(object => object.type === type && !lost.includes(object)).map(object => object.sql);
@@ -112,6 +112,10 @@ export function rebuildStatements(tableName, { sql, objects }, { create, copy, g
             'PRAGMA legacy_alter_table = OFF',
             create,
             ...(copy.length ? [`INSERT INTO "${tableName}" (${copy.map(c => `[${c.column}]`).join(',')}) SELECT ${copy.map(c => c.value).join(',')} FROM "${TEMP}"`] : []),
+            // SQLite says nothing of a row that breaks a new foreign key.
+            ...(key ? ['CREATE TEMP TABLE _temp_keys (missing INTEGER CONSTRAINT "every row has its parent" CHECK (missing = 0))',
+                `INSERT INTO _temp_keys SELECT COUNT(*) FROM "${tableName}" c WHERE c."${key.column}" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "${key.refTable}" p WHERE p."${key.refColumn}" = c."${key.column}")`,
+                'DROP TABLE _temp_keys'] : []),
             ...again('index'),
             // The number of a deleted row is not given out again.
             ...(counts ? [`DELETE FROM sqlite_sequence WHERE name = ${literal(tableName)}`, `UPDATE sqlite_sequence SET name = ${literal(tableName)} WHERE name = ${literal(TEMP)}`] : []),

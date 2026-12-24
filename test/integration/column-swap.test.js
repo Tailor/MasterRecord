@@ -12,7 +12,7 @@ import { context, engines } from './tables.js';
 import { runner, runScript } from './migrationRunner.js';
 import { columnChanges, otherWords } from '../../Migrations/columnChanges.js';
 
-const TABLES = ['CsItem', '_masterrecord_migrations'];
+const TABLES = ['CsItem', '_masterrecord_migrations', '_masterrecord_migrations_run'];
 const table = (columns) => ({
     __name: 'CsItem', id: { name: 'id', type: 'integer', primary: true, auto: true, nullable: false }, title: { name: 'title', type: 'string', nullable: true },
     ...Object.fromEntries(Object.entries(columns).map(([name, type]) => [name, { name, nullable: true, ...(typeof type === 'string' ? { type } : type) }])),
@@ -151,11 +151,32 @@ const cases = (q) => {
                 },
             ],
         },
-        // MySQL renames no column that a rule names.
-        ...(q('') === '``' ? {} : { 'a rule goes along to the new name': { old: { amount: 'integer' }, today: { label: { type: 'integer', check: 'label < 100' } }, row: { label: 5 }, steps: [
+        'a rule goes along to the new name': { old: { amount: 'integer' }, today: { label: { type: 'integer', check: 'label < 100' } }, row: { label: 5 }, steps: [
             async function up() { await this.addCheck({ tableName: 'CsItem', name: 'amount', check: 'amount < 100' }); },
             async function up() { await this.renameColumn({ tableName: 'CsItem', name: 'amount', newName: 'label' }); },
-        ] } }),
+        ] },
+        'rules, an index and a computed column go along to the new name': {
+            old: { amount: 'integer' }, today: { label: { type: 'integer', check: 'label < 100', checkName: 'ck_cs', indexes: ['idx_cs'] }, more: { type: 'integer', computedSql: 'label + 1' } }, row: { label: 5, more: 6 }, indexes: ['idx_cs(label)', 'idx_more(more)'], steps: [
+                async function up() {
+                    await this.addCheck({ tableName: 'CsItem', name: 'amount', check: 'amount < 100', checkName: 'ck_cs' });
+                    await this.addColumn({ tableName: 'CsItem', name: 'more', type: 'integer', nullable: true, computedSql: 'amount + 1' });
+                    await this.createIndex({ tableName: 'CsItem', columnName: 'amount', indexName: 'idx_cs' });
+                    await this.createIndex({ tableName: 'CsItem', columnName: 'more', indexName: 'idx_more' });
+                },
+                async function up() { await this.renameColumn({ tableName: 'CsItem', name: 'amount', newName: 'label' }); },
+            ],
+        },
+        'two columns that were there from the start: one goes, and the other takes its name': { old: { amount: 'integer', amount_new: 'string' }, today: { amount: 'string' }, row: { amount: null }, steps: [
+            async function up() { await this.dropColumn({ tableName: 'CsItem', name: 'amount' }); },
+            async function up() { await this.renameColumn({ tableName: 'CsItem', name: 'amount_new', newName: 'amount' }); },
+        ] },
+        'the same in one migration, and the name comes again': { old: { amount: 'integer', amount_new: 'string' }, today: { amount: 'string', amount_new: 'integer' }, row: { amount: null, amount_new: null }, steps: [
+            async function up() {
+                await this.dropColumn({ tableName: 'CsItem', name: 'amount' });
+                await this.renameColumn({ tableName: 'CsItem', name: 'amount_new', newName: 'amount' });
+            },
+            async function up() { await this.addColumn({ tableName: 'CsItem', name: 'amount_new', type: 'integer', nullable: true }); },
+        ] },
         'the name goes first and comes again': { old: { amount: 'integer' }, today: { amount: 'string' }, row: { amount: null }, steps: [
             async function up() { await this.dropColumn({ tableName: 'CsItem', name: 'amount' }); },
             async function up() { await this.addColumn({ tableName: 'CsItem', name: 'amount_new', type: 'string', nullable: true }); },
@@ -182,7 +203,7 @@ for (const eng of engines('column-swap')) {
             assert.deepEqual((await db.database.listIndexes('CsItem')).filter(i => /^idx_/.test(i.name)).map(i => `${i.name}(${i.columns})`), indexes, `${when}: the indexes`);
             return (await db.query(`SELECT * FROM ${q('CsItem')} ORDER BY id`)).map(({ id: _id, title, ...rest }) => { assert.equal(title, 'a'); return rest; });
         };
-        const filled = async () => { await drop(); await migrator(old).migrate('Step1'); await db.execute(`INSERT INTO ${q('CsItem')} (title, amount) VALUES ('a', 5)`); };
+        const filled = async () => { await drop(); await runner(db, [async function up() { await this.createTable(table(old)); }]).migrate(); await db.execute(`INSERT INTO ${q('CsItem')} (title, amount) VALUES ('a', 5)`); };
 
         const fresh = added ? [added === true ? row : added] : [];
         await filled();
@@ -200,6 +221,18 @@ for (const eng of engines('column-swap')) {
         await drop();
         await runScript(db, (await migrator(today).generateScript()).sql);
         assert.deepEqual(await look('the script for a new database'), fresh);
+
+        // As when a migration fails, and the rest comes after it is mended.
+        await drop();
+        for (let step = 1; step <= steps.length + 1; step++) await migrator(today).migrate(`Step${step}`);
+        assert.deepEqual(await look('a new database, one migration at a time'), fresh);
+        assert.equal(await db._SQLEngine.tableExists(`${TABLES[1]}_run`), false);
+
+        await drop();
+        await migrator(today).migrate('Step1');
+        await runScript(db, (await migrator(today).generateScript(null, null, { appliedMigrations: await db.database.getAppliedMigrations() })).sql);
+        assert.deepEqual(await look('a new database, the first migration and a script for the rest'), fresh);
+        assert.equal(await db._SQLEngine.tableExists(`${TABLES[1]}_run`), false);
     });
 }
 

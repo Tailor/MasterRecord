@@ -134,8 +134,18 @@ class EntityModel {
         return this;
     }
 
-    decimal(){
+    /**
+     * A number with decimals: `db.decimal(12, 2)` is DECIMAL(12, 2) on PostgreSQL and MySQL, twelve digits of which two
+     * are decimals. Without a size PostgreSQL keeps every one, and MySQL ten. SQLite has REAL for both.
+     */
+    decimal(precision, scale = 0){
         this.obj.type = "decimal";
+        if(precision === undefined) return this;
+        const fits = (n, least, most) => Number.isInteger(n) && n >= least && n <= most;
+        if(!fits(precision, 1, 65) || !fits(scale, 0, Math.min(precision, 30))){
+            throw new Error(`decimal(precision, scale): a precision of 1 to 65 and a scale of 0 to 30 that is not above it, got decimal(${precision}, ${scale})`);
+        }
+        this.obj.typeSize = `${precision},${scale}`;
         return this;
     }
 
@@ -340,7 +350,8 @@ class EntityModel {
 
     /**
      * The column must have a value. A blank string ('' or only spaces) counts
-     * as missing, so a save refuses it; `notNullable({ allowEmpty: true })`
+     * as missing for insert(), add() and a change of a saved row (a row made
+     * with new() may have one); `notNullable({ allowEmpty: true })`
      * (1.44.0, EF Core's `[Required(AllowEmptyStrings = true)]`) accepts it in
      * a string or text column and still refuses null and undefined. The column
      * is NOT NULL either way: the option changes no table and needs no migration.
@@ -376,7 +387,7 @@ class EntityModel {
         return this;
     }
 
-    // allows you to add a virtual object that will skipped from being used as sql objects
+    // Marks the field as virtual. It is stored in a column all the same: migrations, saves and queries do not look at this.
     virtual(){
         this.obj.virtual = true;
         return this;

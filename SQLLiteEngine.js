@@ -2,15 +2,36 @@
 import { setClause } from './QueryLanguage/setterOps.js';
 import { isLikeFunc, likeSql } from './QueryLanguage/likeSql.js';
 import { arithSql } from './QueryLanguage/arithSql.js';
+import { aliasSql } from './QueryLanguage/aliasSql.js';
 import { groupSql } from './QueryLanguage/conditionTree.js';
-import { booleanSql } from './QueryLanguage/literalSql.js';
+import { booleanSql, listSql, textSql } from './QueryLanguage/literalSql.js';
 import { hasTake } from './QueryLanguage/queryScript.js';
 import { aggregateSql } from './QueryLanguage/aggregateSql.js';
 import tools from './Tools.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
+import { columnForm } from './Entity/storedValue.js';
 import { logCommand } from './logging.js';
 import { checkFault } from './faults.js';
 import { filterSql, ownParams, isRanked } from './QueryLanguage/filterSql.js';
+
+const bigintNames = new WeakMap();   // entity definition -> the names of its bigint() columns
+function bigintsOf(entity){
+    let names = bigintNames.get(entity);
+    if(!names){
+        names = Object.values(entity).filter((f) => f && f.type === 'bigint').map((f) => f.name);
+        bigintNames.set(entity, names);
+    }
+    return names;
+}
+
+/** Whole numbers read as BigInt -> numbers, and as text above 2^53, where a number would be another one. */
+function exactRow(row){
+    for(const name in row){
+        const value = row[name];
+        if(typeof value === 'bigint') row[name] = Number.isSafeInteger(Number(value)) ? Number(value) : String(value);
+    }
+    return row;
+}
 
 class SQLLiteEngine {
 
@@ -100,8 +121,28 @@ class SQLLiteEngine {
     }
 
     /** Run a SELECT and return its rows as plain objects (joins, see QueryLanguage/joinQuery.js). */
-    async selectRows(sql, params = []){
-        return this._observed(sql, params, () => this.db.prepare(sql).all(...this._bind(params)));
+    async selectRows(sql, params = [], bigints = []){
+        return this._observed(sql, params, () => this._readAll(sql, params, bigints));
+    }
+
+    /**
+     * The rows of a statement. SQLite's driver rounds a whole number above 2^53
+     * unless it is told not to, and then every whole number comes as a BigInt.
+     * So it is told only when one of `bigints`, the columns that can hold such a
+     * number, does.
+     */
+    _readAll(sql, params, bigints = []){
+        const statement = this.db.prepare(sql);
+        const rows = statement.all(...this._bind(params));
+        const rounded = bigints.length > 0 && statement.readonly && rows.some((row) => bigints.some((name) => Math.abs(row[name]) > Number.MAX_SAFE_INTEGER));
+        return rounded ? statement.safeIntegers(true).all(...this._bind(params)).map(exactRow) : rows;
+    }
+
+    _readOne(sql, params, bigints = []){
+        const statement = this.db.prepare(sql);
+        const row = statement.get(...this._bind(params));
+        const rounded = row && statement.readonly && bigints.some((name) => Math.abs(row[name]) > Number.MAX_SAFE_INTEGER);
+        return rounded ? exactRow(statement.safeIntegers(true).get(...this._bind(params))) : row;
     }
 
     /**
@@ -127,7 +168,8 @@ class SQLLiteEngine {
         }
         sql += (orderBy && orderBy.length) ? ` ORDER BY ${orderBy.map(o => `[${o.name}]${o.desc ? ' DESC' : ' ASC'}`).join(', ')}` : ` ORDER BY ${groups.map(g => `[${g.column}]`).join(', ')}`;
         sql += ` ${this.buildTake(q)} ${this.buildSkip(q)}`;
-        return this._observed(sql, params, () => this.db.prepare(sql).all(...this._bind(params)));
+        const bigints = [...groups, ...aggs].filter((c) => c.fn !== 'COUNT' && entity[c.column]?.type === 'bigint').map((c) => c.alias || c.column);
+        return this._observed(sql, params, () => this._readAll(sql, params, bigints));
     }
 
     /** Scalar aggregate over the query's rows (EF Sum/Average/Min/Max): fn in SUM|AVG|MIN|MAX. */
@@ -136,7 +178,7 @@ class SQLLiteEngine {
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
         const params = ownParams(q);
         const sql = `SELECT ${fn === 'COUNT_DISTINCT' ? 'COUNT(DISTINCT ' : fn === 'SUM_LENGTH' ? 'SUM(LENGTH(' : fn + '('}${alias}.[${column}])${fn === 'SUM_LENGTH' ? ')' : ''} AS value ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)}`;
-        const row = this._observed(sql, params, () => this.db.prepare(sql).get(...this._bind(params)));
+        const row = this._observed(sql, params, () => this._readOne(sql, params, entity[column]?.type === 'bigint' ? ['value'] : []));
         return row ? row.value : null;
     }
 
@@ -251,7 +293,7 @@ class SQLLiteEngine {
             }
             if(queryString.query){
                 const params = queryString.params || ownParams(query);
-                const queryReturn = this._observed(queryString.query, params, () => this.db.prepare(queryString.query).get(...this._bind(params)));
+                const queryReturn = this._observed(queryString.query, params, () => this._readOne(queryString.query, params, bigintsOf(entity)));
                 return Promise.resolve(queryReturn);
             }
             return Promise.resolve(null);
@@ -353,7 +395,7 @@ class SQLLiteEngine {
             }
             if(selectQuery.query){
                 const params = selectQuery.params || ownParams(query);
-                const queryReturn = this._observed(selectQuery.query, params, () => this.db.prepare(selectQuery.query).all(...this._bind(params)));
+                const queryReturn = this._observed(selectQuery.query, params, () => this._readAll(selectQuery.query, params, bigintsOf(entity)));
                 return Promise.resolve(queryReturn);
             }
             return Promise.resolve(null);
@@ -495,10 +537,7 @@ class SQLLiteEngine {
         const thenBy = Array.isArray(query.thenBy) ? query.thenBy : [];
         if (thenBy.length) {
             const entityAlias = this.getEntity(query.parentName, query.entityMap);
-            const extra = thenBy.map(t => {
-                if (entity && !entity[t.field]) throw new Error(`Invalid ORDER BY field: ${t.field} not found in ${entity.__name || 'entity'}`);
-                return `${entityAlias}.${this._q(t.field)} ${t.dir === 'DESC' ? 'DESC' : 'ASC'}`;
-            });
+            const extra = thenBy.map(t => `${entityAlias}.${this._q(t.field)} ${t.dir === 'DESC' ? 'DESC' : 'ASC'}`);
             strQuery = strQuery ? `${strQuery}, ${extra.join(', ')}` : `ORDER BY ${extra.join(', ')}`;
         }
         return strQuery;
@@ -626,7 +665,9 @@ class SQLLiteEngine {
             }
             if(expr.func === 'arith' && expr.arith){
                 // b.used + b.held + $$ <= b.limit: arithmetic over this row's columns.
-                const sql = arithSql(expr.arith, (c) => `${ent}.${$that._q(c)}`);
+                // A sum has no column type: beside it SQLite compares the text '2' as a text, which is larger than any number.
+                const reckoned = expr.arith.left.length > 1 || expr.arith.right.length > 1;
+                const sql = arithSql(expr.arith, (c) => `${ent}.${$that._q(c)}`, reckoned ? (p) => `CAST(${p} AS NUMERIC)` : undefined);
                 return expr.arith.negate ? `NOT (${sql})` : sql;
             }
             if(expr.argColumn){
@@ -639,7 +680,7 @@ class SQLLiteEngine {
                 return likeSql(col, func, arg, 'sqlite', expr.quoted);
             }
             if(func === "IN" || func === "NOT IN"){
-                return `${col} ${func} ${$that._withSubqueries(arg, query)}`;
+                return `${col} ${func} ${$that._withSubqueries(expr.values ? listSql(expr.values, mainQuery[field], 'sqlite') : arg, query)}`;
             }
             tools.assertSafeOperator(func);
             // Check if arg is a parameterized placeholder (? for MySQL/SQLite, $1/$2/etc for Postgres)
@@ -653,7 +694,7 @@ class SQLLiteEngine {
             }
             // Literal (inline lambda constant). Escape the single quote so a
             // value containing `'` can't break out of the string literal.
-            return `${col} ${func} '${tools.escapeSqlLiteral(arg)}'`;
+            return `${col} ${func} ${textSql(arg, 'sqlite')}`;
         }
 
         return groupSql(exprs, exprToSql);
@@ -705,7 +746,7 @@ class SQLLiteEngine {
         for (const item in maps) {
             const map = maps[item];
             if(tools.capitalizeFirstLetter(name) === tools.capitalizeFirstLetter(map.name)){
-                return map.entity
+                return aliasSql(map.entity);
             }
         }
         // Fallthrough: return the input name so buildFrom/buildSelect still
@@ -826,7 +867,7 @@ class SQLLiteEngine {
 						persistedValue = (model.__entity[fieldName] && model.__entity[fieldName].relationshipType === "belongsTo") ? tools.foreignKeyValue(model, fieldName) : model[fieldName];
 				}
 				if(tools.isMissingValue(entityDef, persistedValue)){
-					throw `Entity ${model.__entity.__name} column ${fieldName} is a required Field`;
+					throw new Error(`Entity ${model.__entity.__name} column ${fieldName} is a required Field`);
 				}
 			}
 
@@ -941,7 +982,7 @@ class SQLLiteEngine {
                     persistedValue = (model.__entity[fieldName] && model.__entity[fieldName].relationshipType === "belongsTo") ? tools.foreignKeyValue(model, fieldName) : model[fieldName];
                 }
                 if(tools.isMissingValue(entityDef, persistedValue)){
-                    throw `Entity ${model.__entity.__name} column ${fieldName} is a required Field`;
+                    throw new Error(`Entity ${model.__entity.__name} column ${fieldName} is a required Field`);
                 }
             }
 
@@ -1068,7 +1109,7 @@ class SQLLiteEngine {
                         throw new Error(`UPDATE failed: ${transformError.message}`);
                     }
                     sqlParts.push(`[${dirtyFields[column]}] = ?`);
-                    params.push(rawValue);
+                    params.push(columnForm(rawValue, model.__entity[dirtyFields[column]]));
                 }
             }
         }
@@ -1089,7 +1130,7 @@ class SQLLiteEngine {
         const primaryKey = currentModel.__Key === undefined ? tools.getPrimaryKeyObject(currentModel.__entity) : currentModel.__Key;
         const value = currentModel.__value === undefined ? currentModel[primaryKey] : currentModel.__value;
         const tableName = currentModel.__tableName === undefined ? currentModel.__entity.__name : currentModel.__tableName;
-        return {tableName: tableName, primaryKey : primaryKey, value : value};
+        return {tableName: tableName, primaryKey : primaryKey, value: columnForm(value, currentModel.__entity[primaryKey])};
     }
 
     /**
@@ -1163,7 +1204,7 @@ class SQLLiteEngine {
             case "time":
                 // Time fields should be strings or timestamps
                 if(actualType === 'string' || actualType === 'number'){
-                    return value;
+                    return columnForm(value, entityDef);
                 }
                 throw new Error(`Type mismatch for ${entityName}.${fieldName}: Expected time (string/number), got ${actualType} with value ${tools.preview(value)}`);
 
@@ -1172,7 +1213,7 @@ class SQLLiteEngine {
                 if(actualType === 'object'){
                     console.warn(`⚠️  Field ${entityName}.${fieldName}: Setting object value for type "${expectedType}". This may cause issues.`);
                 }
-                return value;
+                return columnForm(value, entityDef);
         }
     }
 

@@ -124,9 +124,15 @@ class PostgresSyncConnect {
         // not-yet-existing schema harmlessly; this makes it real.)
         if (primarySchema && primarySchema !== 'public') {
             try {
-                await this.pool.query(`CREATE SCHEMA IF NOT EXISTS "${primarySchema}"`);
+                // Asked first: CREATE SCHEMA IF NOT EXISTS needs the right to make schemas, also for one that is there.
+                const { rowCount } = await this.pool.query('SELECT 1 FROM pg_namespace WHERE nspname = $1', [primarySchema]);
+                if (rowCount === 0) await this.pool.query(`CREATE SCHEMA IF NOT EXISTS "${primarySchema}"`);
             } catch (err) {
                 console.error(`PostgreSQL: failed to ensure schema "${primarySchema}" exists:`, err.message);
+                // Nobody closes the pool of a connection that failed: its connections would stay open.
+                const pool = this.pool;
+                this.pool = null;
+                await pool.end().catch(() => {});
                 throw err;
             }
         }

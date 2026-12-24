@@ -238,6 +238,11 @@ class Tools{
         return undefined;
     }
 
+    /** The value of a part of the key, also when that part is a belongsTo() that holds the parent itself. */
+    static keyValue(model, key) {
+        return model.__entity[key].relationshipType === 'belongsTo' ? Tools.foreignKeyValue(model, key) : Tools.dataValue(model, key);
+    }
+
     /**
      * The foreign-key VALUE to persist for a belongsTo field — the single place
      * the engines read it for INSERT/UPDATE, so a loaded navigation entity (or

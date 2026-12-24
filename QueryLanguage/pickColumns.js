@@ -103,7 +103,8 @@ export function pickValue(value, part, def, entityName, field){
     if(NUMERIC_TYPES.has(def.type)){
         if(typeof value === 'number') return value;
         const n = Number(value);
-        return Number.isNaN(n) ? value : n;
+        // A bigint above 2^53 stays text: as a number it would be another one.
+        return Number.isNaN(n) || (def.type === 'bigint' && !Number.isSafeInteger(n)) ? value : n;
     }
     if(def.type === 'boolean') return value === true || value === 1 || value === '1' || value === 't' || value === 'true';
     return value;

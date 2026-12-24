@@ -44,7 +44,15 @@ class EntityModelBuilder {
                 MDB.obj.virtual = true;
             }
             MDB.obj.name = methodName;
+            const key = this.#ownKeyOf(MDB.obj);
+            if(key && !methodNamesArray.includes(key)) obj[key] = this.#keyColumn(model, key, MDB.obj);
             obj[methodName] = MDB.obj;
+        }
+        for (const relation of Object.values(obj)) {
+            const key = this.#ownKeyOf(relation);
+            if(!key) continue;
+            Object.assign(obj[key], { primary: true, unique: true, nullable: false });
+            delete relation.primary;
         }
 
         // Extract composite indexes from static property (Option A)
@@ -57,6 +65,21 @@ class EntityModelBuilder {
             obj.__compositeIndexes = [];  // Initialize empty array
         }
 
+        return obj;
+    }
+
+    // belongsTo().primary(): the key is the column of the relation, also when only the relation is declared. A row is
+    // found, changed and removed by that column, and the relation leads to the parent as any other.
+    static #ownKeyOf(field) {
+        return field.relationshipType === 'belongsTo' && field.primary === true && field.foreignKey !== field.name ? field.foreignKey : null;
+    }
+
+    static #keyColumn(model, name, relation) {
+        const { obj } = new modelDB(model.name).integer().primary();
+        this.cleanNull(obj);
+        obj.name = name;
+        // Its type is that of the parent's key, which the context knows.
+        Object.defineProperty(relation, '__keyColumn', { value: obj, enumerable: false });
         return obj;
     }
 

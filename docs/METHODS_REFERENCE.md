@@ -161,7 +161,7 @@ The version in brackets is the one a method came in, from 1.33 on.
 | `db.rowVersion()` / `db.concurrencyToken()` (model builder) | `IsRowVersion` / `IsConcurrencyToken` | Optimistic concurrency (throws `ConcurrencyError`) |
 | `db.belongsTo(...).onDelete('cascade'\|'restrict'\|'setNull'\|'noAction')` / `.excludeForeignKeyFromMigrations()` | `OnDelete` / EF 11 | FK constraint behavior |
 | `db.defaultSql('CURRENT_TIMESTAMP')` | `HasDefaultValueSql` | Database-side default expression (read back after insert) |
-| `db.computed('expr', { stored: true })` | `HasComputedColumnSql` | `GENERATED ALWAYS AS (expr) STORED\|VIRTUAL`; never written, read back after insert |
+| `db.computed('expr', { stored: true })` | `HasComputedColumnSql` | `GENERATED ALWAYS AS (expr) STORED\|VIRTUAL`; never written, read back after a save |
 | `db.check('qty >= 0', 'CK_name')` | `HasCheckConstraint` | Column CHECK constraint |
 | `db.owned(Address)` / `db.owned()` | `OwnsOne().ToJson()` / `ComplexProperty` | JSON column, hydrated class on read, nested mutations detected at save |
 | `db.manyToMany('Tag', { through?, foreignKey?, otherKey? })` | `HasMany().WithMany()` (skip navigation) | Implicit join entity (`PostTag`) synthesized by the context. Deleting a post deletes its links, never the tags (1.59.0; before, the tags went too when they were loaded) |
@@ -246,11 +246,11 @@ The rest of `ctx.database` (reading the schema, locks, plans) is in the table ab
 
 | Kind | Methods |
 |------|---------|
-| Types | `string([n])`, `text()`, `mediumtext()`, `longtext()`, `integer()`, `bigint()`, `float()`, `decimal()`, `boolean()`, `date()`, `time()`, `datetime()`, `timestamp()`, `json()`, `owned([Class])`, `uuid()`, `binary()`, `type(name, [size])` for others, such as `type('jsonb')`. What they are on each engine: [Field types](../readme.md#field-types) |
+| Types | `string([n])`, `text()`, `mediumtext()`, `longtext()`, `integer()`, `bigint()`, `float()`, `decimal([precision, scale])`, `boolean()`, `date()`, `time()`, `datetime()`, `timestamp()`, `json()`, `owned([Class])`, `uuid()`, `binary()`, `type(name, [size])` for others, such as `type('jsonb')`. What they are on each engine: [Field types](../readme.md#field-types) |
 | Keys | `primary()`, `auto()`; two or more `primary()` columns make a composite key |
 | NULL | `nullable()` (the default), `notNullable()`; `notNullable({ allowEmpty: true })` also accepts `''` in a text (1.44.0) |
 | Values | `default(value)`, `defaultSql(sql)`, `computed(sql, { stored })`, `check(sql, [name])`, `rowVersion()`, `concurrencyToken()` |
-| Reading and writing | `get(fn)`, `set(fn)`, `transform({ toDatabase, fromDatabase })`, `virtual()` (not a column) |
+| Reading and writing | `get(fn)`, `set(fn)`, `transform({ toDatabase, fromDatabase })`, `virtual()` (without effect: the field is a column like any other. A property the class does not declare is not stored) |
 | Indexes | `unique()`, `index([name])`, and `static compositeIndexes = [...]` on the class |
 | Checks | `required()`, `email()`, `minLength(n)`, `maxLength(n)`, `pattern(regex)`, `min(n)`, `max(n)`, `custom(fn)`, each with a message of your own |
 | Relations | `belongsTo(entity, [foreignKey])`, `hasOne(entity, [foreignKey])`, `hasMany(entity, [foreignKey])`, `hasManyThrough(joinEntity, [foreignKey])`, `manyToMany(entity, options)`, then `lazyLoadingOff()`. On the `belongsTo()`, which makes the foreign key: `onDelete('cascade' \| 'restrict' \| 'setNull' \| 'noAction')`, `stopCascadeOnDelete()`, `excludeForeignKeyFromMigrations()`. `stopCascadeOnDelete()` can also stand on the `hasMany()` or `hasOne()` (1.58.0) |

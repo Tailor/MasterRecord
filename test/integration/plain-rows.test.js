@@ -189,24 +189,26 @@ test('sqlite: 20,000 ids through select() read at the speed of the groupBy path'
     const ins = db.prepare(`INSERT INTO "PrItem" (name, flag) VALUES (?, ?)`);
     db.transaction(() => { for (let i = 0; i < 20000; i++) ins.run(`n${i}`, i % 2); })();
 
-    const median = async (fn) => {
-        const times = [];
-        for (let i = 0; i < 9; i++) {
+    // Other programs can only make a round slower: the quickest of nine, taken in turns, says how fast each path is.
+    const paths = [
+        () => ctx.PrItem.groupBy('r => r.id').aggregate({ n: 'count' }),
+        () => ctx.PrItem.asNoTracking().select('r => r.id').toList(),
+        () => ctx.PrItem.asNoTracking().select('r => [r.id, r.flag]').toList(),
+        () => ctx.PrItem.select('r => r.id').toObjectList(),
+        () => ctx.PrItem.select('r => r.id').toList(),              // tracked: still builds entities
+    ];
+    const best = paths.map(() => Infinity);
+    for (let round = 0; round < 9; round++) {
+        for (const [i, path] of paths.entries()) {
             const t0 = performance.now();
-            const r = await fn();
-            times.push(performance.now() - t0);
-            assert.equal(r.length, 20000);
+            const rows = await path();
+            best[i] = Math.min(best[i], performance.now() - t0);
+            assert.equal(rows.length, 20000);
         }
-        times.sort((a, b) => a - b);
-        return times[4];
-    };
-    const groupBy = await median(() => ctx.PrItem.groupBy('r => r.id').aggregate({ n: 'count' }));
-    const select = await median(() => ctx.PrItem.asNoTracking().select('r => r.id').toList());
-    const selectBool = await median(() => ctx.PrItem.asNoTracking().select('r => [r.id, r.flag]').toList());
-    const objectList = await median(() => ctx.PrItem.select('r => r.id').toObjectList());
-    const entities = await median(() => ctx.PrItem.select('r => r.id').toList());   // tracked: still builds entities
+    }
+    const [groupBy, select, selectBool, objectList, entities] = best;
     ctx.clearChangeTracker?.();
-    t.diagnostic(`20,000 rows (median ms): groupBy ${groupBy.toFixed(1)}, asNoTracking select(id) ${select.toFixed(1)}, `
+    t.diagnostic(`20,000 rows (ms): groupBy ${groupBy.toFixed(1)}, asNoTracking select(id) ${select.toFixed(1)}, `
         + `select(id, flag) ${selectBool.toFixed(1)}, select(id).toObjectList ${objectList.toFixed(1)}, tracked select(id) entities ${entities.toFixed(1)}`);
     // select(id) is within ~2x of groupBy (measured ~0.5-1x), with slack for
     // a machine loaded by the parallel suite. toObjectList() fills all 15

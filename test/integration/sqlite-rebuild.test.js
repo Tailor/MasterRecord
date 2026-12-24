@@ -114,7 +114,7 @@ test('inside a transaction SQLite holds on to the foreign keys: a table that oth
     works(raw);
 });
 
-test('alterColumn() leaves a column that the class does not have; when syncTable() takes it, its indexes and triggers go along', async () => {
+test('alterColumn() and syncTable() leave a column that the class does not have; when it is dropped, its indexes and triggers go along', async () => {
     const { db, migration, raw, belongs } = await shelves(', old TEXT');
     const before = belongs();
     raw.exec(`CREATE INDEX ix_old ON RbShelf(code, old); CREATE INDEX ix_where ON RbShelf(code) WHERE old IS NOT NULL;
@@ -124,6 +124,9 @@ test('alterColumn() leaves a column that the class does not have; when syncTable
     assert.deepEqual([belongs(), raw.prepare('SELECT old FROM RbShelf').pluck().all()], [all, ['kept', 'kept']]);
     await migration.alterColumn({ tableName: 'RbShelf', name: 'n', type: 'integer', nullable: true });
     await migration.syncTable(db.__entities.find(e => e.__name === 'RbShelf'));
+    assert.deepEqual([belongs(), raw.prepare('SELECT old FROM RbShelf').pluck().all()], [all, ['kept', 'kept']]);
+    raw.exec('DROP TRIGGER t_old; DROP TRIGGER t_new');
+    await migration.dropColumn({ tableName: 'RbShelf', name: 'old' });
     assert.deepEqual(belongs(), before);
     works(raw);
 });

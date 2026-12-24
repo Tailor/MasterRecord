@@ -85,13 +85,17 @@ test('property reads on tracked entities are cheap (guard against the per-row-pr
     await ctx._ensureReady();
     const list = await ctx.Tenant.toList();
     assert.ok(list.length >= 50);
-    // warm up, then measure 2M reads; the old layout measured ~300 ns/read, the new one ~20 ns.
+    // warm up, then measure 2M reads in ten rounds and take the quickest: a busy computer slows some of them.
+    // The old layout measured ~300 ns/read, the new one ~20 ns.
     let s = 0;
     for (let k = 0; k < 200; k++) for (const e of list) s += e.name.length;
-    const t0 = process.hrtime.bigint();
-    const R = Math.ceil(2_000_000 / list.length);
-    for (let k = 0; k < R; k++) for (const e of list) s += e.name.length;
-    const nsPerRead = Number(process.hrtime.bigint() - t0) / (R * list.length);
+    const R = Math.ceil(200_000 / list.length);
+    let nsPerRead = Infinity;
+    for (let round = 0; round < 10; round++) {
+        const t0 = process.hrtime.bigint();
+        for (let k = 0; k < R; k++) for (const e of list) s += e.name.length;
+        nsPerRead = Math.min(nsPerRead, Number(process.hrtime.bigint() - t0) / (R * list.length));
+    }
     assert.ok(s > 0);
     assert.ok(nsPerRead < 150, `entity property read costs ${nsPerRead.toFixed(1)} ns (expected well under 150 ns)`);
 });

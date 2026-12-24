@@ -4,7 +4,7 @@
 import MigrationsAssembly from './MigrationsAssembly.js';
 import { createHistoryRepository } from './HistoryRepository.js';
 import HistoryRow from './HistoryRow.js';
-import { PlannedSchema, planOn, statementText } from './plannedSchema.js';
+import { inBlock, PlannedSchema, planOn, statementText } from './plannedSchema.js';
 import { columnChanges, otherWords } from './columnChanges.js';
 
 /**
@@ -28,7 +28,9 @@ class Migrator {
             || new MigrationsAssembly({ migrationsPath: dependencies.migrationsPath, files: dependencies.files });
         this._read = new Map();                // id -> what its up() says of columns
         this._made = new Map();                // the tables that createTable() made in this run
+        this._until = new WeakMap();           // those of an earlier run: the newest migration there was then
         this._unsearched = new Set();          // those whose full-text index did not come
+        this._kept = null;                     // what the database has of these: _runScript()
     }
 
     get migrationsAssembly() { return this._assembly; }
@@ -152,6 +154,12 @@ class Migrator {
      * its class is today, and so as all migrations leave it. See _columnsNow() in schema.js.
      */
     _lookAhead(id) {
+        // One that was made in an earlier run knows nothing of a migration that came after that: from here on it is a table as any other.
+        for (const [table, made] of this._made) if (this._until.has(made) && MigrationsAssembly.compareIds(id, this._until.get(made)) > 0) this._made.delete(table);
+        const knows = ({ tableName }, other) => {
+            const until = this._until.get(this._made.get(String(tableName).toLowerCase()));
+            return !until || MigrationsAssembly.compareIds(other, until) <= 0;
+        };
         const later = () => Promise.all(this.getMigrations().filter(other => MigrationsAssembly.compareIds(other, id) > 0).map(other => this._readUp(other)));
         return {
             /** The tables that createTable() made in this run: name -> the columns that are as it made them, each with what the class says of it. In small letters. */
@@ -163,13 +171,57 @@ class Migrator {
             /** What this migration does to columns and rules: columnChanges(), each with its `migration`. */
             here: async () => (await this._readUp(id)).changes,
             /** The same for those after it, in their order. */
-            changes: async () => (await later()).flatMap(read => read.changes),
+            changes: async () => (await later()).flatMap(read => read.changes.filter(change => knows(change, read.id))),
             /** Does this migration, or one up to `last`, name one of these in SQL of its own? Also when that is not certain. */
             names: async (names, last) => {
                 const all = await later();
                 return [await this._readUp(id), ...all.slice(0, all.findIndex(read => read.id === last) + 1)].some(({ words }) => !words || names.some(name => words.has(name.toLowerCase())));
             },
         };
+    }
+
+    /**
+     * A new database can have its migrations in more than one run: one stops at an error, or at a target.
+     * Then the next run has to know which tables createTable() made in the first, and so as their classes
+     * were then: as every migration up to the newest one of that day (`until`) leaves them. It is written
+     * down while there are migrations to come: this gives the SQL for what is new.
+     */
+    _runScript(history, id, { failed = false } = {}) {
+        if (!failed && !this._isBeforeOthers(id)) return [];
+        const now = new Map([...new Set([...this._made.keys(), ...this._unsearched])].map(table => [table, JSON.stringify({
+            columns: this._made.has(table) ? [...this._made.get(table)] : null, unsearched: this._unsearched.has(table),
+            until: this._made.has(table) ? this._until.get(this._made.get(table)) ?? this.getMigrations().at(-1) : null,
+        })]));
+        const kept = this._kept || new Map();
+        const changes = new Map([...now].filter(([table, state]) => kept.get(table) !== state));
+        for (const table of kept.keys()) if (!now.has(table)) changes.set(table, null);
+        if (!changes.size) return [];
+        this._kept = now;
+        return history.getSaveRunScript(changes);
+    }
+
+    _isBeforeOthers(id) { return this.getMigrations().some(other => MigrationsAssembly.compareIds(other, id) > 0); }
+
+    async _resumeRun() {
+        this._made.clear();
+        this._unsearched.clear();
+        this._kept = await this.historyRepository.loadRun();
+        if (!this._kept) return;
+        const tables = new Map((await this.context.database.listTables()).map(name => [name.toLowerCase(), name]));
+        for (const [table, text] of this._kept) {
+            const { columns, unsearched, until } = JSON.parse(text);
+            if (unsearched) this._unsearched.add(table);
+            if (!columns || !tables.has(table)) continue;
+            const has = new Set((await this.context._SQLEngine.getTableInfo(tables.get(table))).map(c => c.name.toLowerCase()));
+            const made = new Map(columns.filter(([column]) => has.has(column)));
+            this._made.set(table, made);
+            this._until.set(made, until);
+        }
+    }
+
+    /** Nothing is left to come: the next run starts from here. */
+    async _endRun() {
+        if (this._kept && !(await this.getPendingMigrations()).length) await this.context._execute(this.historyRepository.dropRunScript);
     }
 
     /**
@@ -193,6 +245,7 @@ class Migrator {
         const MigrationCtor = await this._loadMigration(file);
         const instance = new MigrationCtor(this.dependencies.contextCtor);
         if (typeof instance[direction] !== 'function') throw new Error(`masterrecord: migration '${id}' has no ${direction}().`);
+        instance._inRun = true;
         if (direction === 'up') instance._ahead = this._lookAhead(id);
         const ctx = (instance && instance.context) ? instance.context : this.context;
         const tableObj = await this._tableObject();
@@ -211,13 +264,20 @@ class Migrator {
             if (direction === 'down') await instance.down(tableObj);
             else await instance.up(tableObj);
             if (typeof instance.finalize === 'function') await instance.finalize();
-            if (direction === 'down') await history.recordReverted(id);
-            else await history.recordApplied(id);
+            if (direction === 'down') return history.recordReverted(id);
+            await history.recordApplied(id);
+            for (const sql of this._runScript(history, id)) await ctx._execute(sql);
         };
 
         let mode = 'autocommit';
         if (ctx.isMySQL || typeof ctx.transaction !== 'function') {
-            await run();
+            // MySQL keeps what a migration did before it failed.
+            try {
+                await run();
+            } catch (error) {
+                if (direction === 'up') try { for (const sql of this._runScript(history, id, { failed: true })) await ctx._execute(sql); } catch (_) { /* the first error counts */ }
+                throw error;
+            }
         } else {
             // SQLite: a table rebuild inside the migration drops and recreates
             // tables, which foreign keys would veto mid-flight.
@@ -258,6 +318,7 @@ class Migrator {
         if (!file) throw new Error(`masterrecord: migration '${id}' has no file on disk.`);
         const MigrationCtor = await this._loadMigration(file);
         const instance = new MigrationCtor(this.dependencies.contextCtor);
+        instance._inRun = true;
         if (direction === 'up') instance._ahead = this._lookAhead(id);
         const mctx = (instance && instance.context) ? instance.context : this.context;
         const tableObj = await this._tableObject();
@@ -295,9 +356,13 @@ class Migrator {
      * `options.idempotent` wraps each migration in a "only if not already applied"
      * guard; providers that cannot express that (SQLite, MySQL) refuse, as EF's
      * SQLite provider does.
+     *
+     * On PostgreSQL and SQLite each migration is one transaction, and none comes after one that failed:
+     * psql and the sqlite3 shell go on after an error. MySQL has no transaction for its DDL, and its
+     * client stops. `options.noTransactions` leaves them out, for a script that is run inside one.
      */
     async generateScript(fromMigration = null, toMigration = null, options = {}) {
-        const { idempotent = false, appliedMigrations = null } = options;
+        const { idempotent = false, appliedMigrations = null, noTransactions = false } = options;
         const all = this.getMigrations();
 
         let applied;
@@ -315,8 +380,11 @@ class Migrator {
         const fromEmpty = !appliedMigrations && (!fromMigration || String(fromMigration) === Migrator.InitialDatabase);
         await this.context._ensureReady();
         const planned = new PlannedSchema(this.context, { empty: fromEmpty });
-        this._made.clear();
-        this._unsearched.clear();
+        if (fromEmpty) {
+            this._made.clear();
+            this._unsearched.clear();
+            this._kept = null;
+        } else await this._resumeRun();
 
         // EF emits the history-table bootstrap when scripting from an empty database.
         if (fromEmpty || (appliedMigrations && !(await this.historyRepository.exists()))) {
@@ -326,24 +394,29 @@ class Migrator {
 
         const endIf = idempotent ? this.historyRepository.getEndIfScript() : null;
 
-        for (const id of plan.migrationsToRevert) {
-            lines.push(`-- Migration: ${id} (down)`);
-            if (idempotent) lines.push(this.historyRepository.getBeginIfExistsScript(id));
-            lines.push(...await this._captureSql(id, 'down', planned));
-            lines.push(this.historyRepository.getDeleteScript(id).replace(/;?$/, ';'));
-            if (idempotent) lines.push(endIf);
-            lines.push('');
-        }
-        for (const id of plan.migrationsToApply) {
-            lines.push(`-- Migration: ${id}`);
-            if (idempotent) lines.push(this.historyRepository.getBeginIfNotExistsScript(id));
-            lines.push(...await this._captureSql(id, 'up', planned));
+        let before = null;                     // the migration before this one in the script, and whether it is applied or reverted
+        for (const [id, direction] of [...plan.migrationsToRevert.map(one => [one, 'down']), ...plan.migrationsToApply.map(one => [one, 'up'])]) {
+            const isUp = direction === 'up';
+            lines.push(`-- Migration: ${id}${isUp ? '' : ' (down)'}`);
+            const conditions = planned.dialect === 'sqlite' && !noTransactions ? planned.since() : null;
+            const captured = await this._captureSql(id, direction, planned);
+            if (isUp && id === plan.migrationsToApply.at(-1)) {
+                const run = this._isBeforeOthers(id) ? this._runScript(this.historyRepository, id) : this._kept ? [this.historyRepository.dropRunScript] : [];
+                captured.push(...run.map(sql => `${sql};`));
+            }
             // A literal INSERT, not a parameterized one: a script has to be runnable
             // as-is by a DBA, and '?' placeholders are not.
-            lines.push(this.historyRepository.getInsertScript(
-                new HistoryRow(id, this.historyRepository.productVersion, new Date().toISOString())).replace(/;?$/, ';'));
-            if (idempotent) lines.push(endIf);
+            const record = (isUp ? this.historyRepository.getInsertScript(new HistoryRow(id, this.historyRepository.productVersion, new Date().toISOString()))
+                : this.historyRepository.getDeleteScript(id)).replace(/;?$/, ';');
+            const statements = [
+                ...(idempotent ? [isUp ? this.historyRepository.getBeginIfNotExistsScript(id) : this.historyRepository.getBeginIfExistsScript(id)] : []),
+                ...(idempotent ? captured.map(inBlock) : captured), record, ...(idempotent ? [endIf] : []),
+            ];
+            if (noTransactions || planned.dialect === 'mysql') lines.push(...statements);
+            else if (planned.dialect === 'postgres') lines.push('BEGIN;', ...(before ? [this.historyRepository.getRequireScript(before.id, before.isUp)] : []), ...statements, 'COMMIT;');
+            else lines.push(...this.historyRepository.getStepScript(captured, record, [...(before ? [this.historyRepository.getAppliedCondition(before.id, before.isUp)] : []), ...await conditions()]));
             lines.push('');
+            before = { id, isUp };
         }
 
         return { sql: lines.join('\n'), migrationsToApply: plan.migrationsToApply, migrationsToRevert: plan.migrationsToRevert };
@@ -370,7 +443,10 @@ class Migrator {
      */
     async applyMigration(id) {
         await this.historyRepository.createIfNotExists();
-        return this._executeMigration(id, 'up');
+        await this._resumeRun();
+        const mode = await this._executeMigration(id, 'up');
+        await this._endRun();
+        return mode;
     }
 
     /** Revert one migration and remove its history row. */
@@ -395,8 +471,7 @@ class Migrator {
             await this.databaseCreator.create();
         }
         await this.historyRepository.createIfNotExists();
-        this._made.clear();
-        this._unsearched.clear();
+        await this._resumeRun();
 
         const plan = await this.plan(targetMigration);
         const reverted = [];
@@ -410,6 +485,7 @@ class Migrator {
             await this._executeMigration(id, 'up');
             applied.push(id);
         }
+        await this._endRun();
         if (!applied.length && !reverted.length) this._log('migrationsNotApplied');
 
         return { applied, reverted, targetMigration: plan.targetMigration };
