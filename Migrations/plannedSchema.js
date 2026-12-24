@@ -297,17 +297,23 @@ export class PlannedSchema {
         for (const definition of definitions) this._addClauses(table, r.sql, definition);
     }
 
-    /** What a definition makes beside a column: its rules, and on MySQL the index of a UNIQUE. SQLite is asked for its text. */
+    /** What a definition makes beside a column: its rules, and the index of a UNIQUE. SQLite is asked for its text. */
     _addClauses(table, sql, definition) {
         if (this.dialect === 'sqlite') return;
         for (const rule of checksOf(sql, definition)) this._addCheck(table, rule.name, rule.sql);
         const column = this._column(table, definition[0].value)?.name;
-        if (this.dialect !== 'mysql' || !column || !clausesOf(definition).some(clause => clause.kind === 'UNIQUE')) return;
-        let name = column;
-        for (let n = 2; table.indexes.some(i => this._key(i.name) === this._key(name)); n++) name = `${column}_${n}`;
+        if (column && clausesOf(definition).some(clause => clause.kind === 'UNIQUE')) this._addUnique(table, column);
+    }
+
+    /** The index of a UNIQUE on one column, with the name that the database gives it. */
+    _addUnique(table, column) {
+        const postgres = this.dialect === 'postgres';
+        let name = postgres ? nameOfCheck('postgres', table.name, [column], [...table.constraints, ...table.indexes].map(one => one.name), 'key') : column;
+        if (postgres) table.constraints.push({ name, type: 'u', sql: `UNIQUE ("${column}")`, columns: [column.toLowerCase()] });
+        for (let n = 2; !postgres && table.indexes.some(i => this._key(i.name) === this._key(name)); n++) name = `${column}_${n}`;
         table.indexes.push({
             name, table: table.name, unique: true, columns: [column], keys: [{ column, order: 'asc', collation: null, prefixLength: null }],
-            partial: false, predicate: null, valid: true, ready: true, origin: 'index',
+            partial: false, predicate: null, valid: true, ready: true, origin: postgres ? 'constraint' : 'index',
         });
     }
 
@@ -404,7 +410,12 @@ export class PlannedSchema {
             const unique = r.take('UNIQUE');
             r.skip('FULLTEXT', 'SPATIAL');
             if (r.take('INDEX') || r.take('KEY')) { const name = r.name(); return this._addIndex(table, name, unique, r); }
-            if (unique || (!r.take('COLUMN') && isWord(r.next, ...NO_COLUMN))) return;
+            if (unique) {
+                const columns = split(r.group() || [], ',').map(part => this._column(table, r.on(part).name())?.name);
+                if (this.dialect === 'postgres' && columns.length === 1 && columns[0]) this._addUnique(table, columns[0]);
+                return;
+            }
+            if (!r.take('COLUMN') && isWord(r.next, ...NO_COLUMN)) return;
             r.take('IF', 'NOT', 'EXISTS');
             const definition = r.rest();
             const column = columnFrom(r);
@@ -415,6 +426,7 @@ export class PlannedSchema {
                 const name = r.name();
                 table.foreignKeys = table.foreignKeys.filter(k => k.name !== name);
                 table.constraints = table.constraints.filter(c => c.name === null || this._key(c.name) !== this._key(name));
+                table.indexes = table.indexes.filter(i => i.origin !== 'constraint' || i.name !== name);
                 return;
             }
             if (r.take('INDEX') || r.take('KEY')) { const name = r.name(); table.indexes = table.indexes.filter(i => i.name !== name); return; }
@@ -424,7 +436,12 @@ export class PlannedSchema {
             if (!column) return;
             table.columns = table.columns.filter(c => c !== column);
             const uses = (columns) => !!columns && columns.includes(column.name.toLowerCase());
-            table.indexes = table.indexes.filter(i => !i.columns.includes(column.name) && !uses(i.uses));
+            // MySQL keeps an index over the columns that stay.
+            if (this.dialect === 'mysql') for (const index of table.indexes) {
+                index.columns = index.columns.filter(c => c !== column.name);
+                index.keys = index.keys.filter(k => k.column !== column.name);
+            }
+            table.indexes = table.indexes.filter(i => i.keys.length > 0 && !i.columns.includes(column.name) && !uses(i.uses));
             table.constraints = table.constraints.filter(c => !uses(c.columns));
         } else if (r.take('MODIFY') || isWord(r.next, 'CHANGE')) {
             const renamed = r.take('CHANGE');

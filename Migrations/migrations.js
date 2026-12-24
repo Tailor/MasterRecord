@@ -15,6 +15,9 @@ import { wordsOf } from './dropNotNull.js';
 // https://blog.tekspace.io/code-first-multiple-db-context-migration/
 
 // node masterrecord add-migration josh C:\Users\rbatista\Downloads\kollege\freshmen\app\models\context
+/** Does a class say this of a column? As the snapshot has it, which is JSON: without what is a function. */
+const isSaid = (value) => value !== null && JSON.stringify(value) !== undefined;
+
 class Migrations{
 
     #organizeSchemaByTables(oldSchema, newSchema){
@@ -240,10 +243,11 @@ class Migrations{
         tables.forEach((item) => {
            
             const UD = diff.updatedDiff(item.old, item.new);
-            // It does not tell of a computed() that comes to a column, or goes from it.
+            // It does not tell of a computed() or a default() that comes to a column, or goes from it.
             for (const key of Object.keys(item.old)) {
                 const was = item.old[key], is = item.new[key];
-                if (was?.name && is?.name && Boolean(was.computedSql) !== Boolean(is.computedSql)) UD[key] = { ...UD[key], computedSql: is.computedSql };
+                if (!was?.name || !is?.name) continue;
+                for (const said of ['computedSql', 'default', 'defaultSql']) if (isSaid(was[said]) !== isSaid(is[said])) UD[key] = { ...UD[key], [said]: is[said] };
             }
             const isEmpty = Object.keys(UD).length === 0;
             if(!isEmpty){
@@ -689,10 +693,13 @@ class Migrations{
         return spec;
     }
 
-    /** The same for alterColumn(), which says all of a column again except its check(): that is dropCheck() and addCheck(). */
-    #changedLiteral(def, tableName){
-        const { check: _check, checkName: _checkName, ...spec } = this.#columnLiteral(def, tableName);
-        return spec;
+    /**
+     * The same for alterColumn(), which says all of a column again. Not its check(): that is dropCheck() and
+     * addCheck(). And unique() only when it comes or goes: said, it makes an index or drops one.
+     */
+    #changedLiteral(def, tableName, other){
+        const { check: _check, checkName: _checkName, unique, ...spec } = this.#columnLiteral(def, tableName);
+        return Boolean(unique) === Boolean(other.unique) ? spec : { ...spec, unique: Boolean(unique) };
     }
 
     template(name, oldSchema, newSchema, newSeedData = {}, seedConfig = {}, currentEnv = null, oldSeedData = {}){
@@ -777,8 +784,8 @@ class Migrations{
                 // up applies the NEW definition, down restores the OLD one (EF's Down
                 // reverts the change rather than re-applying it).
                 if(before.has(name)){
-                    MT.alterColumn("up", self.#changedLiteral(after.get(name), item.name));
-                    MT.alterColumn("down", self.#changedLiteral(before.get(name), item.name));
+                    MT.alterColumn("up", self.#changedLiteral(after.get(name), item.name, before.get(name)));
+                    MT.alterColumn("down", self.#changedLiteral(before.get(name), item.name, after.get(name)));
                 }
             });
 

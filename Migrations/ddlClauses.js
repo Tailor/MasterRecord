@@ -25,8 +25,9 @@ export function seedText(value) {
 const LITERAL_DEFAULT = /^(NULL|TRUE|FALSE|-?\d+(\.\d+)?|'(?:[^']|'')*')$/i;
 const BARE_DEFAULT = /^(CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME)$/i;
 
-/** SQLite adds no column to a table with rows whose default is an expression, or whose computed value is stored. */
+/** SQLite adds no column that is unique; and to a table with rows none whose default is an expression, or whose computed value is stored. */
 export function sqliteCannotAdd(col) {
+    if (col.unique) return true;
     if (col.computedSql) return col.computedStored !== false;
     if ((col.default !== undefined && col.default !== null) || !col.defaultSql) return false;
     return !LITERAL_DEFAULT.test(String(col.defaultSql).trim().replace(/^\((.*)\)$/s, '$1').trim());

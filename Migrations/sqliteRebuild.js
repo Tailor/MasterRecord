@@ -36,6 +36,26 @@ export function withColumn(sql, definition) {
     return `${sql.slice(0, last)}, ${definition}${sql.slice(last)}`;
 }
 
+const isColumn = (def, column) => !isTableClause(def) && def[0].value.toLowerCase() === column.toLowerCase();
+/** Is this a UNIQUE of the table over the column? */
+const isUniqueOver = (def, column) => isTableClause(def) && clausesOf([null, ...def]).some(clause => clause.kind === 'UNIQUE')
+    && def.slice(def.findIndex(t => isWord(t, 'UNIQUE'))).some(t => isName(t) && t.value.toLowerCase() === column.toLowerCase());
+
+/** Is a column UNIQUE in the text of its table, alone or with others? Not what a CREATE UNIQUE INDEX says. */
+export function isUniqueIn(sql, column) {
+    return tableDefinitions(sql).some(def => isUniqueOver(def, column) || (isColumn(def, column) && clausesOf(def).some(clause => clause.kind === 'UNIQUE')));
+}
+
+/** The text of a table without a column, and without the UNIQUE clauses of the table that name it. */
+export function withoutColumn(sql, column) {
+    const definitions = tableDefinitions(sql);
+    const at = definitions.findIndex(def => isColumn(def, column) || isUniqueOver(def, column));
+    if (at < 0) return sql;
+    // With the comma after it, or before it when it is the last one.
+    const [from, to] = at + 1 < definitions.length ? [definitions[at][0].start, definitions[at + 1][0].start] : [definitions[at - 1]?.at(-1).end ?? definitions[at][0].start, definitions[at].at(-1).end];
+    return withoutColumn(sql.slice(0, from) + sql.slice(to), column);
+}
+
 /** What alterColumn() never says of a column. */
 const STAY = ['CHECK', 'REFERENCES', 'COLLATE'];
 
@@ -99,6 +119,20 @@ export function rebuildStatements(tableName, { sql, objects }, { create, copy, g
             ...again('trigger'),
         ],
     };
+}
+
+/**
+ * The same for a script. The sqlite3 shell goes on after an error, up to the statement that drops the old
+ * table. So a row that the new table refuses takes all of it back, and so does one that is missing in it.
+ */
+export function scriptStatements(tableName, statements) {
+    const all = statements.map(statement => statement.replace(/^INSERT INTO /, 'INSERT OR ROLLBACK INTO '));
+    const drop = all.indexOf(`DROP TABLE "${TEMP}"`);
+    all.splice(drop, 0,
+        'CREATE TEMP TABLE _temp_rows (missing INTEGER CONSTRAINT "every row is copied" CHECK (missing = 0))',
+        `INSERT OR ROLLBACK INTO _temp_rows SELECT (SELECT COUNT(*) FROM "${TEMP}") - (SELECT COUNT(*) FROM "${tableName}")`,
+        'DROP TABLE _temp_rows');
+    return [`SAVEPOINT ${TEMP}`, ...all, `RELEASE ${TEMP}`];
 }
 
 /**

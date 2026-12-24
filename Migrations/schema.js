@@ -10,11 +10,11 @@ import { CONFIG_OF, triggerName } from '../QueryLanguage/postgresSearch.js';
 import { _poolKey } from '../context.js';
 import { wordsOf, normalizeDropNotNullSpec, sqliteDropNotNull, mysqlDropNotNull, postgresDropNotNull } from './dropNotNull.js';
 import { checkClause, columnOf, hasOwnColumn, sqliteCannotAdd } from './ddlClauses.js';
-import { TEMP, sqliteTable, withColumn, withChangedColumn, rebuildStatements, runRebuild } from './sqliteRebuild.js';
+import { TEMP, sqliteTable, withColumn, withChangedColumn, rebuildStatements, runRebuild, scriptStatements, isUniqueIn, withoutColumn } from './sqliteRebuild.js';
 import { checksIn, findChecks, hasCheck, isAuto, mysqlChecks, postgresObjects, withCheck, withNames, withoutChecks } from './checks.js';
 import { sqliteForeignKeys, sqliteDropForeignKeys } from './sqliteForeignKeys.js';
 import { linkToOwner } from '../parentLinks.js';
-import { normalizeGuardSpec, createGuardStatements, dropGuardStatements, normalizeIndexPredicate, predicateSql } from './guards.js';
+import { normalizeGuardSpec, createGuardStatements, dropGuardStatements, normalizeIndexPredicate, predicateSql, withColumns } from './guards.js';
 
 const { Pool } = pg;
 
@@ -343,10 +343,11 @@ class schema{
         // relationship is excluded from migrations). SQLite: inline REFERENCES
         // on ADD COLUMN (SQLite requires the new column to default to NULL when
         // foreign keys are enforced, so an inline FK is only emitted for a
-        // nullable/defaulted column). MySQL/Postgres: ADD CONSTRAINT after the
-        // column, now or deferred to finalize().
+        // nullable/defaulted column, or when the table is made again).
+        // MySQL/Postgres: ADD CONSTRAINT after the column, now or deferred to
+        // finalize().
         const fkRef = this._fkRefFor(table, table.tableName);
-        if (fkRef && this.context.isSQLite && (table.nullable === true || (table.default !== undefined && table.default !== null))) {
+        if (fkRef && this.context.isSQLite && (table.nullable === true || (table.default !== undefined && table.default !== null) || sqliteCannotAdd(table))) {
             Object.defineProperty(table, '__fkRef', { value: fkRef, enumerable: false, writable: true, configurable: true });
         }
 
@@ -428,9 +429,18 @@ class schema{
                     }
                 }
             }
-            var queryBuilder = new sqliteQuery();
-            var query = queryBuilder.dropColumn(table);
-            await this.context._execute(query);
+            // Nor does it drop one that is UNIQUE in the text of the table. Without that text SQLite says so itself.
+            const { sql: text } = await this._sqliteTable(table.tableName).catch(() => ({}));
+            if(text && isUniqueIn(text, table.name)){
+                await this._sqliteLeftOver(table.tableName);
+                const stays = (c) => c.name.toLowerCase() !== table.name.toLowerCase();
+                await this._sqliteRebuild(table.tableName, (sql, live) => ({
+                    create: withoutColumn(sql, table.name), dropped: table.name,
+                    copy: live.filter(c => stays(c) && !c.hidden).map(c => ({ column: c.name, value: `[${c.name}]` })),
+                }));
+            } else {
+                await this.context._execute(new sqliteQuery().dropColumn(table));
+            }
         }
 
         if(this.context.isMySQL){
@@ -545,7 +555,7 @@ class schema{
                 // Create composite indexes
                 for(const index of compositeIndexes) await this.createCompositeIndex(index);
 
-                if(this._ahead) this._ahead.made.set(tableName.toLowerCase(), new Set((await this.context._SQLEngine.getTableInfo(tableName)).map(c => c.name.toLowerCase())));
+                if(this._ahead) this._ahead.made.set(tableName.toLowerCase(), new Map((await this.context._SQLEngine.getTableInfo(tableName)).map(c => [c.name.toLowerCase(), this._fieldOf(table, c.name)])));
             }
         }else{
             console.log("Table that you're trying to create is undefined. Please check if there are any changes that need to be made");
@@ -818,7 +828,10 @@ class schema{
         const table = await this._sqliteTable(tableName);
         const wanted = to(table.sql, await engine.getTableInfo(tableName));
         if(!wanted) return;
-        const { statements, lost } = rebuildStatements(tableName, table, wanted);
+        const { statements, lost } = rebuildStatements(tableName, table, { ...wanted, gone: wanted.dropped ? [wanted.dropped] : wanted.gone });
+        // As SQLite says of any other column: the trigger would refuse every row from now on.
+        const trigger = wanted.dropped && lost.find(({ type }) => type === 'trigger');
+        if(trigger) throw new Error(`masterrecord: dropColumn — the trigger '${trigger.name}' uses ${tableName}.${wanted.dropped}. Drop it first: dropGuard() and dropFullTextIndex() do that for theirs.`);
         for(const { type, name } of lost){
             if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] ${type} ${name} goes: ${tableName} no longer has a column that it uses`);
         }
@@ -826,7 +839,9 @@ class schema{
         // A script: the statements only (plannedSchema.js).
         const [keys] = await engine.query('PRAGMA foreign_keys');
         const keysOn = Boolean(keys && keys.foreign_keys);
-        for(const statement of [...(keysOn ? ['PRAGMA foreign_keys = OFF'] : []), ...statements, ...(keysOn ? ['PRAGMA foreign_keys = ON'] : [])]) await this.context._execute(statement);
+        for(const statement of [...(keysOn ? ['PRAGMA foreign_keys = OFF'] : []), ...scriptStatements(tableName, statements), ...(keysOn ? ['PRAGMA foreign_keys = ON'] : [])]) await this.context._execute(statement);
+        // Does SQLite take the new table? Better an error here than in the script.
+        await engine.planned.sqliteTable(tableName);
     }
 
 
@@ -890,9 +905,51 @@ class schema{
         }
         column = { ...column, name: now.name(name), ...(column.foreignKey ? { foreignKey: now.name(name) } : {}), ...(column.computedSql ? { computedSql: now.text(column.computedSql) } : {}) };
 
+        // In a new database the column is as the class says today. No migration says that a default() came before 1.60.3,
+        // and all of them say `unique: false`. So the last one that changes the column takes neither away.
+        const made = this._madeHere(tableName)?.get(column.name.toLowerCase());
+        const hasDefault = (one) => ((one.default ?? null) !== null) || !!one.defaultSql;
+        const keepsDefault = made && hasDefault(made) && made.type === column.type && !hasDefault(column) && !column.computedSql;
+        const keepsUnique = made && made.unique && column.unique === false;
+        if((keepsDefault || keepsUnique) && !(await this._later(tableName, other => other.call === 'alterColumn' && [name, column.name].some(one => one.toLowerCase() === other.name.toLowerCase())))){
+            column = { ...column, ...(keepsDefault ? { default: made.default, defaultSql: made.defaultSql } : {}), ...(keepsUnique ? { unique: true } : {}) };
+        }
+
+        // One that is primary is unique as it is.
+        if(column.primary) delete column.unique;
+        const before = column.unique === undefined ? [] : await this._uniquesOver(tableName, column.name);
+        if(column.unique && !before.length && !column.computedSql) await this._refuseTwice(tableName, column.name);
+
         if(this.context.isSQLite) await this._sqliteAlterColumn(tableName, column);
-        if(this.context.isMySQL) await this._mysqlAlterColumn(tableName, column);
+        if(this.context.isMySQL) await this._mysqlAlterColumn(tableName, column, before);
         if(this.context.isPostgres) await this._postgresAlterColumn(tableName, column);
+
+        if(column.unique !== false || !before.length || process.env.MR_SILENT_MIGRATIONS === 'true') return;
+        const [left] = await this._uniquesOver(tableName, column.name);
+        if(left) console.log(`[masterrecord:migration] alterColumn — ${tableName}.${column.name} is unique still: the index ${left.name} was not made by unique()`);
+    }
+
+    /** What a class says of a column, by the name that it has in the table. */
+    _fieldOf(entity, column){
+        return Object.entries(entity).find(([key, field]) => !key.startsWith('__') && field && typeof field === 'object' && !Array.isArray(field)
+            && !['hasOne', 'hasMany', 'hasManyThrough'].includes(field.type) && !hasOwnColumn(entity, key) && String(columnOf(field)).toLowerCase() === column.toLowerCase())?.[1] || {};
+    }
+
+    /** The unique indexes of a column alone, over all of its values. */
+    async _uniquesOver(tableName, column){
+        if(typeof this.context.database?.listIndexes !== 'function') return [];
+        const small = (word) => String(word).toLowerCase();
+        const indexes = this.context.isMySQL ? await this._mysqlIndexes(tableName) : await this.context.database.listIndexes(tableName);
+        return indexes.filter(index => index.unique && !index.predicate && index.keys.length === 1 && index.keys[0].prefixLength === null && small(index.keys[0].column) === small(column));
+    }
+
+    /** An error when a value is in more than one row: then the column cannot be unique. The database says so too, but not where. */
+    async _refuseTwice(tableName, column){
+        if(this.context._SQLEngine.planned) return;     // a script: the database that it runs on refuses
+        const q = this.context.isPostgres ? (name) => `"${name}"` : (name) => `\`${name}\``;
+        const [found] = await this.context.query(`SELECT COUNT(*) AS n FROM (SELECT ${q(column)} FROM ${q(tableName)} WHERE ${q(column)} IS NOT NULL GROUP BY ${q(column)} HAVING COUNT(*) > 1) twice`, []);
+        const n = Number(found?.n);
+        if(n) throw new Error(`masterrecord: alterColumn — ${tableName}.${column} cannot be unique: ${n} value${n === 1 ? '' : 's'} of it ${n === 1 ? 'is' : 'are'} in more than one row. No row was changed. Change those rows first, and run the migration again.`);
     }
 
     /**
@@ -932,28 +989,50 @@ class schema{
         });
     }
 
-    /** MySQL: each MODIFY COLUMN … UNIQUE makes one more unique index, so it is said only when there is none. */
-    async _mysqlAlterColumn(tableName, column){
-        const isIt = (index) => index.unique && index.keys.length === 1 && index.keys[0].prefixLength === null && String(index.keys[0].column).toLowerCase() === column.name.toLowerCase();
-        const unique = column.unique && !(await this._mysqlIndexes(tableName)).some(isIt);
-        await this.context._execute(new sqlquery().alterColumn({ ...column, unique }));
+    /**
+     * MySQL: each MODIFY COLUMN … UNIQUE makes one more unique index, so it is said only when there is none.
+     * And none takes it away. unique() gave the index the name of its column, which it keeps when the column
+     * gets another one; an index with a name of its own is not from there, and stays.
+     */
+    async _mysqlAlterColumn(tableName, column, uniques){
+        if(column.unique === false && uniques.length){
+            const small = (word) => word.toLowerCase();
+            const names = [small(column.name)];
+            for(const change of this._ahead ? (await this._ahead.before()).reverse() : []){
+                if(change.call === 'renameColumn' && small(change.tableName) === small(tableName) && small(change.newName) === names.at(-1)) names.push(small(change.name));
+            }
+            // First: a type such as TEXT cannot have the index.
+            for(const { name } of uniques) if(names.includes(small(name).replace(/_\d+$/, '')) || names.includes(small(name))) await this.dropIndex({ tableName, indexName: name });
+        }
+        await this.context._execute(new sqlquery().alterColumn({ ...column, unique: column.unique && !uniques.length }));
     }
 
     /**
+     * PostgreSQL has a statement for each thing that changes. The old default goes first: PostgreSQL does not
+     * make another type of it. It stays when only the name and the type are given, and so does the one that
+     * numbers a key.
      * PostgreSQL 16 cannot give a computed column another expression, so the column goes and comes
      * back, as the last one of its table, with the indexes, rules and foreign keys that it takes along.
      */
     async _postgresAlterColumn(tableName, column){
         const engine = this.context._SQLEngine;
         const builder = new postgresQuery();
+        const alter = `ALTER TABLE "${tableName}"`;
         const live = (await engine.getTableInfo(tableName)).find(c => c.name === column.name);
-        if(!live || !column.computedSql){
-            if(live && live.hidden) await this.context._execute(`ALTER TABLE "${tableName}" ALTER COLUMN "${column.name}" DROP EXPRESSION`);
-            return this.context._execute(builder.alterColumn(column));
-        }
         const { constraints, indexes } = engine.planned ? await engine.planned.postgresObjects(tableName) : await postgresObjects((sql, params) => engine.query(sql, params), tableName);
         const over = (object) => object.columns.some(c => c.toLowerCase() === column.name.toLowerCase());
-        const { check: _check, ...definition } = column;
+        const uniques = constraints.filter(c => c.type === 'u' && c.columns.length === 1 && over(c));
+        if(!live || !column.computedSql){
+            // The name that PostgreSQL gave it; one with a name of its own is not from unique().
+            if(column.unique === false) for(const { name } of uniques) if(/_key\d*$/.test(name)) await this.context._execute(`${alter} DROP CONSTRAINT "${name}"`);
+            if(live && live.hidden) await this.context._execute(`${alter} ALTER COLUMN "${column.name}" DROP EXPRESSION`);
+            const isDefault = live && !live.hidden && live.dflt_value !== null && live.dflt_value !== undefined && !/^nextval\(/i.test(live.dflt_value);
+            if(isDefault && (column.nullable !== undefined || (column.default ?? null) !== null || column.defaultSql)) await this.context._execute(`${alter} ALTER COLUMN "${column.name}" DROP DEFAULT`);
+            await this.context._execute(builder.alterColumn(column));
+            if(column.unique && !uniques.length) await this.context._execute(`${alter} ADD UNIQUE ("${column.name}")`);
+            return;
+        }
+        const { check: _check, ...definition } = { ...column, unique: column.unique ?? uniques.length > 0 };
         await this.context._execute(builder.dropColumn(column));
         await this.context._execute(builder.addColum(definition));
         for(const { name, type, sql, columns } of constraints.filter(over)){
@@ -1592,10 +1671,36 @@ class schema{
         else if(this.context.isPostgres){ builder = new postgresQuery(); }
         else { throw new Error('createFullTextIndex: unsupported database engine'); }
 
+        info = await this._searchNow(info, 'createFullTextIndex');
+        if(!info) return;
         const statements = builder.createFullTextIndex(info);
         for(const stmt of statements){
             await this.context._execute(stmt);
         }
+    }
+
+    /**
+     * A full-text index with the names that its columns have now, and without those that a later migration
+     * drops (see _columnsNow()): MySQL takes such a column out of the index too. null when none is left.
+     */
+    async _searchNow(info, op){
+        const table = info.tableName.toLowerCase();
+        const skipped = (why) => { if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] ${op} skipped — ${why}`); return null; };
+        if(!this._ahead) return info;
+        // Only the full-text index that createFullTextIndex() did not make in this run.
+        if(!Array.isArray(info.columns)) return this._ahead.unsearched.has(table) ? skipped(`${info.tableName} has no full-text index: a later migration drops its columns`) : info;
+        const columns = [], gone = [];
+        for(const name of info.columns){
+            const now = await this._columnsNow(info.tableName, [name]);
+            if(now.gone) gone.push({ name, migration: now.gone.migration }); else columns.push(now.name(name));
+        }
+        this._ahead.unsearched.delete(table);
+        if(!columns.length){
+            this._ahead.unsearched.add(table);
+            return skipped(`${info.tableName} has no column ${gone.map(one => one.name).join(', ')}: ${gone[0].migration} drops it later`);
+        }
+        if(gone.length && process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] ${op} — ${info.tableName} without ${gone.map(one => `${one.name} (${one.migration} drops it later)`).join(', ')}`);
+        return { ...info, columns };
     }
 
     /**
@@ -1612,6 +1717,8 @@ class schema{
         else if(this.context.isPostgres){ builder = new postgresQuery(); }
         else { throw new Error('dropFullTextIndex: unsupported database engine'); }
 
+        // MySQL has no IF EXISTS here: the index is gone with its last column, or never came.
+        if(this.context.isMySQL && !(await this._mysqlIndexCanGo({ tableName: info.tableName, indexName: builder._ftsIndexName(info.tableName, info.indexName) }))) return;
         const statements = builder.dropFullTextIndex(info);
         for(const stmt of statements){
             await this.context._execute(stmt);
@@ -1641,6 +1748,8 @@ class schema{
         if(!info || !info.tableName){
             throw new Error('rebuildFullTextIndex requires { tableName }');
         }
+        info = await this._searchNow(info, 'rebuildFullTextIndex');
+        if(!info) return;
         let builder;
         if(this.context.isSQLite){ builder = new sqliteQuery(); }
         else if(this.context.isMySQL){ builder = new sqlquery(); }
@@ -1685,9 +1794,17 @@ class schema{
         if(!(await this.context._SQLEngine.tableExists(guard.tableName))){
             throw new Error(`masterrecord: createGuard — table '${guard.tableName}' does not exist.`);
         }
-        for(const stmt of [...dropGuardStatements(guard, dialect), ...createGuardStatements(guard, dialect)]){
-            await this._executeGuardStatement(stmt);
-        }
+        // In a new database a column of the condition may have its later name already, or never come (see _columnsNow()).
+        const named = new Map([[null, new Set()]]);
+        withColumns(guard.refuseWhen, (table, name) => { if(!named.has(table)) named.set(table, new Set()); named.get(table).add(name); return name; });
+        const now = new Map();
+        for(const [table, names] of named) now.set(table, await this._columnsNow(table ?? guard.tableName, [...names]));
+        guard.refuseWhen = withColumns(guard.refuseWhen, (table, name) => now.get(table).name(name));
+        const without = [...now.values()].find(one => one.gone);
+        // The one that it replaces goes all the same.
+        for(const stmt of dropGuardStatements(guard, dialect)) await this._executeGuardStatement(stmt);
+        if(without) return without.skip(`createGuard ${guard.name}`);
+        for(const stmt of createGuardStatements(guard, dialect)) await this._executeGuardStatement(stmt);
     }
 
     /**

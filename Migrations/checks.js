@@ -201,8 +201,8 @@ export async function postgresObjects(query, tableName) {
 /** Did the database make up this name? */
 export const isAuto = (name, dialect) => (name ? (dialect === 'mysql' ? /_chk_\d+$/i : /_check\d*$/).test(name) : true);
 
-/** The name that a rule without one gets. `columns`: those in the rule; `taken`: the names there are. */
-export function nameOfCheck(dialect, tableName, columns, taken) {
+/** The name that a rule without one gets. `columns`: those in the rule; `taken`: the names there are; `kind`: 'key' for a UNIQUE on PostgreSQL. */
+export function nameOfCheck(dialect, tableName, columns, taken, kind = 'check') {
     if (dialect === 'mysql') {
         const own = `${tableName}_chk_`;
         const numbers = taken.filter(name => name && small(name).startsWith(small(own))).map(name => name.slice(own.length)).filter(rest => /^\d+$/.test(rest));
@@ -210,7 +210,7 @@ export function nameOfCheck(dialect, tableName, columns, taken) {
     }
     // As PostgreSQL's makeObjectName(): the longer of the two is cut until all fits in 63 bytes.
     for (let n = 0; ; n++) {
-        const label = `check${n || ''}`;
+        const label = `${kind}${n || ''}`;
         let [table, column] = [tableName, columns.length === 1 ? columns[0] : null].map(part => (part === null ? null : Buffer.from(part)));
         const over = () => table.length + 1 + (column ? column.length + 1 : 0) + label.length > 63;
         while (over()) { if (!column || table.length > column.length) table = table.subarray(0, -1); else column = column.subarray(0, -1); }
