@@ -122,6 +122,11 @@ export function tokenize(sql, { backslashEscapes = false, brackets = true, dolla
     return tokens;
 }
 
+/** The names and words in a piece of SQL, in small letters; none when it cannot be read. */
+export function wordsOf(sql) {
+    try { return new Set(tokenize(String(sql)).filter(t => t.kind !== 'string').map(t => t.value.toLowerCase())); } catch { return new Set(); }
+}
+
 const isWord = (t, w) => t && t.kind === 'word' && t.value.toUpperCase() === w;
 
 /**
@@ -175,7 +180,7 @@ export function tableDefinitions(sql) {
     throw new Error('unbalanced column list');
 }
 
-const TABLE_CONSTRAINT_WORDS = new Set(['CONSTRAINT', 'PRIMARY', 'UNIQUE', 'CHECK', 'FOREIGN']);
+export const TABLE_CONSTRAINT_WORDS = new Set(['CONSTRAINT', 'PRIMARY', 'UNIQUE', 'CHECK', 'FOREIGN']);
 
 /**
  * Remove the NOT NULL clause(s) of `names` from a SQLite CREATE TABLE text.

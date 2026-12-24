@@ -9,6 +9,7 @@
 import tools from '../Tools.js';
 import { tokenize, notNullRanges, mysqlDefinitionWithNull, mysqlColumnLine } from './dropNotNull.js';
 import { foreignKeysOf, sqliteForeignKeys } from './sqliteForeignKeys.js';
+import { sqliteTable } from './sqliteRebuild.js';
 
 const syntax = (dialect) => ({ backslashEscapes: dialect === 'mysql', brackets: dialect === 'sqlite', dollarQuotes: dialect === 'postgres' });
 
@@ -154,10 +155,12 @@ function columnFrom(r) {
     const at = body.findIndex(t => isWord(t, 'DEFAULT'));
     const reader = r.on(body);
     reader.at = at + 1;
+    const computed = body.some((t, i) => isWord(t, 'AS') && isPunct(body[i + 1], '('));
     return {
         name, type, data_type: type.toLowerCase(),
         notnull: required ? 1 : 0, is_nullable: required || key ? 'NO' : 'YES',
-        dflt_value: at < 0 ? null : defaultText(reader), pk: key ? 1 : 0, hidden: 0,
+        dflt_value: at < 0 ? null : defaultText(reader), pk: key ? 1 : 0,
+        hidden: !computed ? 0 : body.some(t => isWord(t, 'STORED')) ? 3 : 2,     // as PRAGMA table_xinfo says it
         definition: r.text(body),
     };
 }
@@ -181,6 +184,7 @@ export class PlannedSchema {
         this._facade = context.database;
         this._tables = new Map();              // key of a name -> the table; null once it is dropped
         this._followed = Promise.resolve();    // statements are read one after the other
+        this._texts = [];                      // SQLite: those that change what there is, as they were given
     }
 
     _key(name) { return this.dialect === 'postgres' ? String(name) : String(name).toLowerCase(); }
@@ -212,6 +216,7 @@ export class PlannedSchema {
     follow(sql) {
         const text = String(sql);
         const tokens = tokensOf(text, this.dialect);
+        if (this.dialect === 'sqlite' && (isWord(tokens[0], 'CREATE', 'ALTER', 'DROP') || (isWord(tokens[0], 'PRAGMA') && isWord(tokens[1], 'LEGACY_ALTER_TABLE')))) this._texts.push(text);
         this._followed = this._followed.then(async () => {
             for (const statement of split(tokens, ';')) await this._statement(new Reader(text, statement, this.dialect));
         });
@@ -417,6 +422,31 @@ export class PlannedSchema {
     async getForeignKeys(name) {
         await this._followed;
         return ((await this._table(name))?.foreignKeys || []).map(key => ({ ...key }));
+    }
+
+    /**
+     * SQLite: the text of a table, its indexes and its triggers, as sqliteTable() has them. SQLite
+     * itself says what the statements so far make of them: they run on a database in memory that
+     * has the tables of this one, without their rows.
+     */
+    async sqliteTable(name) {
+        await this._followed;
+        const live = this._engine.db;
+        const db = new live.constructor(':memory:');
+        const failed = [];
+        const run = (sql) => { try { db.exec(sql); } catch (error) { failed.push({ sql, error }); } };
+        try {
+            db.pragma('foreign_keys = OFF');
+            // A virtual table makes its own tables.
+            if (!this.empty) for (const { sql } of live.prepare(`SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
+                AND name NOT IN (SELECT name FROM pragma_table_list WHERE type = 'shadow')
+                ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END, rowid`).all()) run(sql);
+            for (const sql of this._texts) run(sql);
+            // One that only runs on the real database, such as an index with a function of the app: it matters when it is about this table.
+            const about = failed.find(({ sql }) => tokensOf(sql, 'sqlite').some(t => t.kind !== 'string' && this._key(t.value) === this._key(name)));
+            if (about) throw new Error(`the table '${name}' has to be made again, and this statement about it could not be followed: ${statementText(about.sql, [], 'sqlite')} (${about.error.message}). Run the migration with update-database.`);
+            return sqliteTable(db, name);
+        } finally { db.close(); }
     }
 
     async listTables() {

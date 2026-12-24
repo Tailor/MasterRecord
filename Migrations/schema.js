@@ -8,8 +8,9 @@ import sqlquery from './migrationMySQLQuery.js';
 import postgresQuery from './migrationPostgresQuery.js';
 import { CONFIG_OF, triggerName } from '../QueryLanguage/postgresSearch.js';
 import { _poolKey } from '../context.js';
-import { normalizeDropNotNullSpec, sqliteDropNotNull, mysqlDropNotNull, postgresDropNotNull } from './dropNotNull.js';
-import { columnOf, hasOwnColumn } from './ddlClauses.js';
+import { wordsOf, normalizeDropNotNullSpec, sqliteDropNotNull, mysqlDropNotNull, postgresDropNotNull } from './dropNotNull.js';
+import { columnOf, hasOwnColumn, sqliteCannotAdd } from './ddlClauses.js';
+import { TEMP, sqliteTable, withColumn, rebuildStatements, runRebuild } from './sqliteRebuild.js';
 import { sqliteForeignKeys, sqliteDropForeignKeys } from './sqliteForeignKeys.js';
 import { linkToOwner } from '../parentLinks.js';
 import { normalizeGuardSpec, createGuardStatements, dropGuardStatements, normalizeIndexPredicate, predicateSql } from './guards.js';
@@ -337,8 +338,15 @@ class schema{
 
         if(this.context.isSQLite){
                                 var queryBuilder = new sqliteQuery();
-                var query = queryBuilder.addColum(table);
-                await this.context._execute(query);
+                if(sqliteCannotAdd(table)){
+                    // The rows that are there get the value too, as on MySQL and PostgreSQL.
+                    await this._sqliteRebuild(table.tableName, (sql, columns) => ({
+                        create: withColumn(sql, queryBuilder.columnDefinition(table)),
+                        copy: columns.filter(c => !c.hidden).map(c => ({ column: c.name, value: `[${c.name}]` })),
+                    }));
+                } else {
+                    await this.context._execute(queryBuilder.addColum(table));
+                }
             }
 
             if(this.context.isMySQL){
@@ -731,73 +739,61 @@ class schema{
 
         if(needRebuildSQLite()){
             var queryBuilder = new sqliteQuery();
-            const TEMP = "_temp_alter_column_update";
 
-            // A rebuild is rename -> create -> copy -> drop. Every step after the
-            // rename is a step where the table's contents live only in TEMP, so a
-            // failure there used to leave the original renamed away and the new
-            // table empty. Anything that goes wrong now puts the original back.
             const leftovers = await engine.getTableInfo(TEMP);
             if(leftovers && leftovers.length){
-                // A previous run died mid-rebuild. Its data is the real data.
+                // A run of 1.60.1 or older died mid-rebuild. Its data is the real data.
                 await this.context._execute(queryBuilder.dropTable(tableName));
                 await this.context._execute(queryBuilder.renameTable({ tableName: TEMP, newName: tableName }));
             }
 
-            // Foreign keys must be off for the duration. The rebuild drops the
-            // renamed original, and a child table with ON DELETE CASCADE takes
-            // that as its parent disappearing — rebuilding Post silently emptied
-            // Kudos, Poll, PollOption, PollVote, PostComment and PostLike.
-            // SQLite's own "making other kinds of table schema changes" recipe
-            // prescribes exactly this.
-            let fkWasOn = false;
-            try {
-                const fk = await engine.query('PRAGMA foreign_keys');
-                fkWasOn = !!(fk && fk[0] && (fk[0].foreign_keys === 1 || fk[0].foreign_keys === true));
-            } catch { /* pragma unavailable — treat as off */ }
-            if(fkWasOn) await this.context._execute('PRAGMA foreign_keys = OFF');
-
-            await this.context._execute(queryBuilder.renameTable({ tableName, newName: TEMP }));
-            try {
-                // The rebuilt table must keep its FOREIGN KEY constraints.
-                Object.defineProperty(table, '__foreignKeys', { value: this._foreignKeysFor(table), enumerable: false, writable: true, configurable: true });
-                await this.context._execute(queryBuilder.createTable(table));
-
-                const oldInfo = await engine.getTableInfo(TEMP);
-                const oldNames = new Set((oldInfo || existing).map(r => r.name));
-                const common = desiredCols.filter(d => oldNames.has(d.name));
-                if(common.length > 0){
-                    // A column that is NOT NULL now may hold NULLs in rows written
-                    // before it was required. Copying those verbatim fails the
-                    // constraint and costs the whole table, so they take the
-                    // column's default — or a typed zero value when it has none.
+            // The rebuilt table must keep its FOREIGN KEY constraints.
+            Object.defineProperty(table, '__foreignKeys', { value: this._foreignKeysFor(table), enumerable: false, writable: true, configurable: true });
+            await this._sqliteRebuild(tableName, (_sql, columns) => {
+                const oldNames = new Set(columns.map(r => r.name));
+                const newNames = new Set(desiredCols.map(d => d.name));
+                return {
+                    create: queryBuilder.createTable(table),
+                    gone: [...oldNames].filter(name => !newNames.has(name)),
                     // Computed (generated) columns cannot be inserted into — the
                     // rebuilt table derives them again.
-                    const copyable = common.filter(d => !(d.col && d.col.computedSql));
-                    const cols = copyable.map(d => `[${d.name}]`).join(',');
-                    const selects = copyable.map(d => {
-                        if(d.col.nullable !== false) return `[${d.name}]`;
+                    copy: desiredCols.filter(d => oldNames.has(d.name) && !d.col.computedSql).map(d => {
+                        // A column that is NOT NULL now may hold NULLs in rows written
+                        // before it was required. Copying those verbatim fails the
+                        // constraint and costs the whole table, so they take the
+                        // column's default — or a typed zero value when it has none.
+                        if(d.col.nullable !== false) return { column: d.name, value: `[${d.name}]` };
                         let fallback = d.col.default;
                         if(fallback == null){
                             const t = String(d.col.type || '').toLowerCase();
-                            fallback = (t === 'integer' || t === 'float' || t === 'decimal' || t === 'boolean') ? 0 : "''";
+                            fallback = d.col.defaultSql ? `(${d.col.defaultSql})`
+                                : (t === 'integer' || t === 'float' || t === 'decimal' || t === 'boolean') ? 0 : "''";
                         } else if(typeof fallback === 'string'){
                             fallback = `'${fallback.replace(/'/g, "''")}'`;
                         }
-                        return `COALESCE([${d.name}], ${fallback})`;
-                    }).join(',');
-                    await this.context._execute(`INSERT INTO [${tableName}] (${cols}) SELECT ${selects} FROM ${TEMP}`);
-                }
-                await this.context._execute(queryBuilder.dropTable(TEMP));
-            } catch(err) {
-                // Put the table back exactly as it was, then report.
-                try { await this.context._execute(queryBuilder.dropTable(tableName)); } catch { /* never created */ }
-                await this.context._execute(queryBuilder.renameTable({ tableName: TEMP, newName: tableName }));
-                throw err;
-            } finally {
-                if(fkWasOn) await this.context._execute('PRAGMA foreign_keys = ON');
-            }
+                        return { column: d.name, value: `COALESCE([${d.name}], ${fallback})` };
+                    }),
+                };
+            });
         }
+    }
+
+    /**
+     * SQLite: make a table again, with its indexes and triggers (sqliteRebuild.js).
+     * `to(sql, columns)` gets the table as it is and says how the new one is.
+     */
+    async _sqliteRebuild(tableName, to){
+        const engine = this.context._SQLEngine;
+        const table = engine.planned ? await engine.planned.sqliteTable(tableName) : sqliteTable(engine.db, tableName);
+        const { statements, lost } = rebuildStatements(tableName, table, to(table.sql, await engine.getTableInfo(tableName)));
+        for(const { type, name } of lost){
+            if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] ${type} ${name} goes: ${tableName} no longer has a column that it uses`);
+        }
+        if(!engine.planned) return runRebuild(engine.db, tableName, statements, (sql) => engine._execute(sql));
+        // A script: the statements only (plannedSchema.js).
+        const [keys] = await engine.query('PRAGMA foreign_keys');
+        const keysOn = Boolean(keys && keys.foreign_keys);
+        for(const statement of [...(keysOn ? ['PRAGMA foreign_keys = OFF'] : []), ...statements, ...(keysOn ? ['PRAGMA foreign_keys = ON'] : [])]) await this.context._execute(statement);
     }
 
 
@@ -1106,6 +1102,7 @@ class schema{
             throw new Error(`masterrecord: createIndex requires { tableName, ... }, got ${JSON.stringify(indexInfo)}`);
         }
         indexInfo = this._indexWithPredicate(indexInfo);
+        if(await this._indexGoesLater(indexInfo, 'createIndex')) return;
         {
             if(this.context.isSQLite){
                                 var queryBuilder = new sqliteQuery();
@@ -1125,6 +1122,26 @@ class schema{
                 await this.context._execute(query);
             }
         }
+    }
+
+    /**
+     * Is this an index over a column that the table does not have because a later migration drops
+     * it? In a new database createTable() makes the table as the class is today, so the column
+     * never comes, and the index would go with it anyway. Any other column that is missing is a
+     * wrong name: then the database says so. Only the migration runner knows what comes later.
+     */
+    async _indexGoesLater({ tableName, columnName, columns, where }, op){
+        if(!this._droppedLater) return false;
+        const small = (name) => String(name).toLowerCase();
+        const has = new Set((await this.context._SQLEngine.getTableInfo(tableName)).map(c => small(c.name || c.COLUMN_NAME)));
+        if(!has.size) return false;
+        const missing = (columns || [columnName]).filter(name => !has.has(small(name)));
+        if(!missing.length && !where) return false;
+        const dropped = new Map((await this._droppedLater()).filter(c => small(c.tableName) === small(tableName) && !has.has(small(c.name))).map(c => [small(c.name), c]));
+        const gone = missing.length ? missing.map(name => dropped.get(small(name))) : [...wordsOf(where)].filter(word => dropped.has(word)).map(word => dropped.get(word));
+        if(!gone.length || gone.includes(undefined)) return false;
+        if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] ${op} skipped — ${tableName} has no column ${gone[0].name}: ${gone[0].migration} drops it later`);
+        return true;
     }
 
     async dropIndex(indexInfo){
@@ -1209,6 +1226,7 @@ class schema{
             throw new Error(`masterrecord: createCompositeIndex requires { tableName, ... }, got ${JSON.stringify(indexInfo)}`);
         }
         indexInfo = this._indexWithPredicate(indexInfo);
+        if(await this._indexGoesLater(indexInfo, 'createCompositeIndex')) return;
         {
             if(this.context.isSQLite){
                                 var queryBuilder = new sqliteQuery();

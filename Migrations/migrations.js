@@ -10,6 +10,7 @@ import { globSync } from 'glob';
 import MigrationTemplate from './migrationTemplate.js';
 import { resolveMigrationsDirectory, toPosixPath } from './pathUtils.js';
 import { columnOf, hasOwnColumn } from './ddlClauses.js';
+import { wordsOf } from './dropNotNull.js';
 
 // https://blog.tekspace.io/code-first-multiple-db-context-migration/
 
@@ -155,10 +156,33 @@ class Migrations{
         for (const item of tables) {
             const before = this.#columnsOf(item.old), after = this.#columnsOf(item.new);
             const isNew = item.newTables.length > 0;
-            item.addedColumns = isNew ? [] : [...after.keys()].filter(name => !before.has(name));
-            item.droppedColumns = [...before.keys()].filter(name => !after.has(name));
+            item.addedColumns = isNew ? [] : this.#inOrder([...after.keys()].filter(name => !before.has(name)), after);
+            item.droppedColumns = this.#inOrder([...before.keys()].filter(name => !after.has(name)), before);
         }
         return tables;
+    }
+
+    /**
+     * New columns as they can be added: one whose computed() or check() names another comes
+     * after it.
+     */
+    #inOrder(names, columns){
+        const ordered = new Set(), seen = new Set();
+        const add = (name) => {
+            if (seen.has(name)) return;
+            seen.add(name);
+            const { computedSql, check } = columns.get(name);
+            const words = wordsOf(`${computedSql || ''} ${check || ''}`);
+            for (const other of names) if (other !== name && words.has(other.toLowerCase())) add(other);
+            ordered.add(name);
+        };
+        names.forEach(add);
+        return [...ordered];
+    }
+
+    /** The same columns as they can be dropped: the last one first when one may need another. */
+    #outOfOrder(names, columns){
+        return names.some(name => columns.get(name).computedSql || columns.get(name).check) ? [...names].reverse() : names;
     }
 
     // Flag POSSIBLE column renames. Like EF Core, the differ does NOT silently
@@ -640,9 +664,18 @@ class Migrations{
     // needed for DDL and aren't serializable.
     #columnLiteral(def, tableName){
         const spec = { tableName, name: def.name, type: def.type };
-        for (const k of ['nullable', 'default', 'unique', 'auto', 'primary', 'typeSize', 'relationshipType', 'foreignKey', 'foreignTable', 'onDelete', 'fkConstraint']) {
+        for (const k of ['nullable', 'default', 'defaultSql', 'computedSql', 'computedStored', 'check', 'checkName', 'unique', 'auto', 'primary', 'typeSize', 'relationshipType', 'foreignKey', 'foreignTable', 'onDelete', 'fkConstraint']) {
             if (def[k] !== undefined && def[k] !== null) spec[k] = def[k];
         }
+        return spec;
+    }
+
+    /**
+     * The same for alterColumn(), which says all of a column again except its check(): that
+     * stays on the table, and MySQL's MODIFY COLUMN would add it a second time.
+     */
+    #changedLiteral(def, tableName){
+        const { check: _check, checkName: _checkName, ...spec } = this.#columnLiteral(def, tableName);
         return spec;
     }
 
@@ -707,16 +740,12 @@ class Migrations{
             // silently no-op'd on any database whose diff was empty (snapshot
             // already advanced by the first DB migrated).
             item.addedColumns.forEach(function (column, _index) {
-                const spec = self.#columnLiteral(after.get(column), item.name);
-                MT.addColumn("up", spec);
-                MT.dropColumn("down", spec);
+                MT.addColumn("up", self.#columnLiteral(after.get(column), item.name));
             });
+            self.#outOfOrder(item.addedColumns, after).forEach((column) => MT.dropColumn("down", self.#columnLiteral(after.get(column), item.name)));
 
-            item.droppedColumns.forEach(function (column, _index) {
-                const spec = self.#columnLiteral(before.get(column), item.name);
-                MT.dropColumn("up", spec);
-                MT.addColumn("down", spec);
-            });
+            self.#outOfOrder(item.droppedColumns, before).forEach((column) => MT.dropColumn("up", self.#columnLiteral(before.get(column), item.name)));
+            item.droppedColumns.forEach((column) => MT.addColumn("down", self.#columnLiteral(before.get(column), item.name)));
 
             item.updatedColumns.forEach(function (column, _index) {
                 const field = column.table && column.table.name;
@@ -726,8 +755,8 @@ class Migrations{
                 // up applies the NEW definition, down restores the OLD one (EF's Down
                 // reverts the change rather than re-applying it).
                 if(before.has(name)){
-                    MT.alterColumn("up", self.#columnLiteral(after.get(name), item.name));
-                    MT.alterColumn("down", self.#columnLiteral(before.get(name), item.name));
+                    MT.alterColumn("up", self.#changedLiteral(after.get(name), item.name));
+                    MT.alterColumn("down", self.#changedLiteral(before.get(name), item.name));
                 }
             });
 

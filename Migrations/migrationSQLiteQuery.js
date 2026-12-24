@@ -153,13 +153,8 @@ class migrationSQLiteQuery {
         // Fixed: Support direct column definitions (when table itself IS the column spec)
         // This matches MySQL/PostgreSQL behavior for explicit column definitions
         if(table.type && table.tableName && table.name){
-            let def = this.#columnMapping(table);
-            // A new belongsTo column carries its FOREIGN KEY inline (SQLite
-            // allows REFERENCES on ADD COLUMN; the column must default to NULL
-            // when foreign keys are enforced, which schema.js ensures).
-            if (table.__fkRef) def += this.columnReferencesClause(table.__fkRef);
             return `ALTER TABLE ${q(table.tableName)}
-        ADD COLUMN ${def}`;
+        ADD COLUMN ${this.columnDefinition(table)}`;
         }
         // Only a name: a column without a type. Or a whole definition ('note TEXT NOT NULL'), which stays as it is.
         return `ALTER TABLE ${q(table.tableName)}
@@ -173,6 +168,14 @@ class migrationSQLiteQuery {
             INTEGER,
             real
         */
+    }
+
+    /** A new column as it stands in the text of its table. */
+    columnDefinition(table){
+        // A new belongsTo column carries its FOREIGN KEY inline (SQLite
+        // allows REFERENCES on ADD COLUMN; the column must default to NULL
+        // when foreign keys are enforced, which schema.js ensures).
+        return this.#columnMapping(table) + (table.__fkRef ? this.columnReferencesClause(table.__fkRef) : '');
     }
 
     dropColumn(table){
