@@ -2065,7 +2065,7 @@ class User {
 
 ### Available Constraint Methods
 
-- `.notNullable()` - Column cannot be NULL; a save also refuses a blank string
+- `.notNullable()` - Column cannot be NULL; `insert()`, `add()` and a change of a saved row also refuse a blank string (a row made with `new()`, `upsert()`, `executeUpdate()` and the bulk methods do not)
 - `.notNullable({ allowEmpty: true })` - Column cannot be NULL, but a string or text column may hold `''` (1.44.0)
 - `.nullable()` - Column can be NULL (default)
 - `.unique()` - Unique constraint (enforces uniqueness at DB level)
