@@ -155,7 +155,7 @@ export function notNullRanges(tokens) {
  * Split a CREATE TABLE statement into its top-level definitions.
  * Returns [{ start, end, tokens }] with offsets into `sql`.
  */
-function tableDefinitions(sql) {
+export function tableDefinitions(sql) {
     const tokens = tokenize(sql);
     const open = tokens.findIndex(t => t.kind === 'punct' && t.value === '(');
     if (open < 0) throw new Error('no column list');
@@ -220,10 +220,50 @@ export function sqliteCreateWithoutNotNull(sql, names) {
 // ---------------------------------------------------------------------------
 const columnShape = (c) => JSON.stringify([c.name, c.type, c.dflt_value, c.pk, c.hidden]);
 
-function sqliteSupportsAlterNotNull(db) {
-    // ALTER TABLE … ALTER COLUMN … DROP NOT NULL arrived in SQLite 3.53.0.
+/** ALTER TABLE … ALTER COLUMN … DROP NOT NULL and … DROP CONSTRAINT arrived in SQLite 3.53.0. */
+export function sqliteDropsConstraints(db) {
     const v = String(db.prepare('SELECT sqlite_version() AS v').get().v).split('.').map(Number);
     return v[0] > 3 || (v[0] === 3 && (v[1] > 53 || (v[1] === 53 && v[2] >= 0)));
+}
+
+/** The CREATE text of a table. */
+export function sqliteCreateText(db, tableName, op) {
+    const row = db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?").get(tableName);
+    if (!row || !row.sql) throw new Error(`masterrecord: ${op} — cannot read the CREATE text of '${tableName}'; nothing was changed.`);
+    return row.sql;
+}
+
+/**
+ * Put `edited` in the place of a table's CREATE text (see the head of this file).
+ * `verify` looks at the result and throws when it is not as meant; then nothing changes.
+ */
+export function sqliteEditTable(db, tableName, original, edited, verify, op) {
+    const writable = db.pragma('writable_schema', { simple: true });
+    // better-sqlite3 runs SQLite in defensive mode, which forbids writing
+    // sqlite_schema; lift it for this one synchronous edit only.
+    db.unsafeMode(true);
+    try {
+        db.transaction(() => {
+            const version = db.pragma('schema_version', { simple: true });
+            db.pragma('writable_schema = ON');
+            const upd = db.prepare("UPDATE sqlite_schema SET sql = ? WHERE type = 'table' AND name = ? AND sql = ?").run(edited, tableName, original);
+            if (upd.changes !== 1) throw new Error(`masterrecord: ${op} — '${tableName}' changed while it was being edited; nothing was changed.`);
+            db.pragma(`schema_version = ${version + 1}`);
+            db.pragma('writable_schema = RESET');
+            try {
+                verify();
+            } catch (e) {
+                throw new Error(`masterrecord: ${op} — the edited schema of '${tableName}' did not check out (${e.message}); nothing was changed.`, { cause: e });
+            }
+            const check = db.prepare(`PRAGMA integrity_check("${tableName}")`).all().map(r => Object.values(r)[0]);
+            if (check.length !== 1 || check[0] !== 'ok') {
+                throw new Error(`masterrecord: ${op} — SQLite integrity_check of '${tableName}' failed (${check.slice(0, 3).join('; ')}); nothing was changed.`);
+            }
+        })();
+    } finally {
+        try { db.pragma(`writable_schema = ${writable ? 'ON' : 'OFF'}`); }
+        finally { db.unsafeMode(false); }
+    }
 }
 
 export function sqliteDropNotNull(db, tableName, names, { method = 'auto' } = {}) {
@@ -255,7 +295,7 @@ export function sqliteDropNotNull(db, tableName, names, { method = 'auto' } = {}
         }
     };
 
-    const useAlter = method === 'alter' || (method === 'auto' && sqliteSupportsAlterNotNull(db));
+    const useAlter = method === 'alter' || (method === 'auto' && sqliteDropsConstraints(db));
     if (useAlter) {
         db.transaction(() => {
             for (const name of todo) db.prepare(`ALTER TABLE "${tableName}" ALTER COLUMN "${name}" DROP NOT NULL`).run();
@@ -269,9 +309,7 @@ export function sqliteDropNotNull(db, tableName, names, { method = 'auto' } = {}
         throw new Error(`masterrecord: dropNotNull — unknown sqliteMethod '${method}' (use 'auto', 'alter' or 'schema-edit').`);
     }
 
-    const row = db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?").get(tableName);
-    if (!row || !row.sql) throw new Error(`masterrecord: dropNotNull — cannot read the CREATE text of '${tableName}'; nothing was changed.`);
-    const original = row.sql;
+    const original = sqliteCreateText(db, tableName, 'dropNotNull');
     let edited;
     try {
         edited = sqliteCreateWithoutNotNull(original, todo);
@@ -280,32 +318,7 @@ export function sqliteDropNotNull(db, tableName, names, { method = 'auto' } = {}
         throw new Error(`masterrecord: dropNotNull — the CREATE text of '${tableName}' was not recognised (${e.message}); nothing was changed.`, { cause: e });
     }
 
-    const writable = db.pragma('writable_schema', { simple: true });
-    // better-sqlite3 runs SQLite in defensive mode, which forbids writing
-    // sqlite_schema; lift it for this one synchronous edit only.
-    db.unsafeMode(true);
-    try {
-        db.transaction(() => {
-            const version = db.pragma('schema_version', { simple: true });
-            db.pragma('writable_schema = ON');
-            const upd = db.prepare("UPDATE sqlite_schema SET sql = ? WHERE type = 'table' AND name = ? AND sql = ?").run(edited, tableName, original);
-            if (upd.changes !== 1) throw new Error(`masterrecord: dropNotNull — '${tableName}' changed while it was being edited; nothing was changed.`);
-            db.pragma(`schema_version = ${version + 1}`);
-            db.pragma('writable_schema = RESET');
-            try {
-                verify();
-            } catch (e) {
-                throw new Error(`masterrecord: dropNotNull — the edited schema of '${tableName}' did not check out (${e.message}); nothing was changed.`, { cause: e });
-            }
-            const check = db.prepare(`PRAGMA integrity_check("${tableName}")`).all().map(r => Object.values(r)[0]);
-            if (check.length !== 1 || check[0] !== 'ok') {
-                throw new Error(`masterrecord: dropNotNull — SQLite integrity_check of '${tableName}' failed (${check.slice(0, 3).join('; ')}); nothing was changed.`);
-            }
-        })();
-    } finally {
-        try { db.pragma(`writable_schema = ${writable ? 'ON' : 'OFF'}`); }
-        finally { db.unsafeMode(false); }
-    }
+    sqliteEditTable(db, tableName, original, edited, verify, 'dropNotNull');
     result.method = 'schema-edit';
     result.changed.push(...todo);
     return result;

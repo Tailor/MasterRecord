@@ -9,7 +9,8 @@ import postgresQuery from './migrationPostgresQuery.js';
 import { CONFIG_OF, triggerName } from '../QueryLanguage/postgresSearch.js';
 import { _poolKey } from '../context.js';
 import { normalizeDropNotNullSpec, sqliteDropNotNull, mysqlDropNotNull, postgresDropNotNull } from './dropNotNull.js';
-import { hasOwnColumn } from './ddlClauses.js';
+import { columnOf, hasOwnColumn } from './ddlClauses.js';
+import { sqliteForeignKeys, sqliteDropForeignKeys } from './sqliteForeignKeys.js';
 import { linkToOwner } from '../parentLinks.js';
 import { normalizeGuardSpec, createGuardStatements, dropGuardStatements, normalizeIndexPredicate, predicateSql } from './guards.js';
 
@@ -390,6 +391,8 @@ class schema{
         }
 
         if(this.context.isSQLite){
+            // The foreign key of a belongsTo() stands in the table's text and names the column.
+            await this._sqliteForeignKeysGo(table.tableName, table.name);
             // SQLite refuses to drop a column an index still covers
             // ("error in index … after drop column"). Drop those indexes
             // first, as PostgreSQL does on its own.
@@ -408,6 +411,10 @@ class schema{
         }
 
         if(this.context.isMySQL){
+            // MySQL refuses to drop a column that a foreign key needs; PostgreSQL takes the key along.
+            for (const key of typeof this.context._SQLEngine.getForeignKeys === 'function' ? await this.context._SQLEngine.getForeignKeys(table.tableName) : []) {
+                if (key.column.toLowerCase() === table.name.toLowerCase()) await this.dropForeignKey({ tableName: table.tableName, name: key.name });
+            }
             // MySQL keeps a unique index over the columns that stay, and refuses the drop
             // when their values repeat. PostgreSQL and SQLite take such an index along.
             if (this.context.database && typeof this.context.database.listIndexes === 'function') {
@@ -500,7 +507,7 @@ class schema{
                 // Create indexes for columns that have .index() defined
                 for(const key of Object.keys(table)){
                     if(typeof table[key] === "object" && table[key].indexes && !key.startsWith('__')){
-                        const columnName = table[key].name;
+                        const columnName = columnOf(table[key]);
                         for(const indexName of table[key].indexes){
                             const indexInfo = {
                                 tableName: tableName,
@@ -987,6 +994,18 @@ class schema{
         await this.context._execute(builder.dropForeignKey(fk));
     }
 
+    /** SQLite: take the foreign keys of a column out of its table, before the column goes. */
+    async _sqliteForeignKeysGo(tableName, column){
+        const engine = this.context._SQLEngine;
+        const all = engine.planned ? await engine.planned.getForeignKeys(tableName) : sqliteForeignKeys(engine.db, tableName);
+        const keys = all.filter(key => key.columns.some(c => c.toLowerCase() === column.toLowerCase()));
+        if(keys.length === 0) return;
+        if(!engine.planned) return sqliteDropForeignKeys(engine.db, tableName, keys);
+        // A script: SQLite 3.53 and newer drop a key by its name.
+        if(keys.some(key => !key.name)) throw new Error(`masterrecord: dropColumn — the foreign key of '${tableName}.${column}' has no name, and a script cannot drop it. Run the migration with update-database.`);
+        for(const key of keys) await this.context._execute(`ALTER TABLE "${tableName}" DROP CONSTRAINT "${key.name}"`);
+    }
+
     /** Add the FK now if the referenced table exists, else defer to finalize(). */
     async _addForeignKeyNowOrDefer(fk){
         const eng = this.context._SQLEngine;
@@ -1094,7 +1113,7 @@ class schema{
                 await this.context._execute(query);
             }
 
-            if(this.context.isMySQL){
+            if(this.context.isMySQL && await this._mysqlIndexIsNew(indexInfo)){
                                 var queryBuilder = new sqlquery();
                 var query = queryBuilder.createIndex(indexInfo);
                 await this.context._execute(query);
@@ -1144,6 +1163,20 @@ class schema{
     }
 
     /**
+     * MySQL has no CREATE INDEX IF NOT EXISTS: false when the table has an index of this
+     * name, as the others skip it too. A new database has it already when a later migration
+     * adds it: createTable() makes the table as the class is today.
+     */
+    async _mysqlIndexIsNew(indexInfo){
+        if(indexInfo.where || !this.context.database || typeof this.context.database.listIndexes !== 'function') return true;   // the builder refuses a `where`
+        const { tableName, columnName } = indexInfo;
+        const name = indexInfo.indexName === true ? `idx_${tableName}_${columnName}` : indexInfo.indexName;
+        const index = (await this._mysqlIndexes(tableName)).find(i => i.name.toLowerCase() === String(name).toLowerCase());
+        if(index && process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] createIndex skipped — ${tableName} already has an index ${name} (${index.columns.join(', ')})`);
+        return !index;
+    }
+
+    /**
      * MySQL has no DROP INDEX IF EXISTS: false when the index is gone, as after
      * a dropColumn() of its only column. And it refuses to drop the last index that a
      * foreign key can use, so that key first gets one of its own, named as MySQL would.
@@ -1183,7 +1216,7 @@ class schema{
                 await this.context._execute(query);
             }
 
-            if(this.context.isMySQL){
+            if(this.context.isMySQL && await this._mysqlIndexIsNew(indexInfo)){
                                 var queryBuilder = new sqlquery();
                 var query = queryBuilder.createCompositeIndex(indexInfo);
                 await this.context._execute(query);

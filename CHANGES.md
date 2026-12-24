@@ -1,5 +1,29 @@
 # MasterRecord Changelog
 
+## v1.60.1 — generated migrations that change a relation or an index
+
+Tested on SQLite, PostgreSQL 16 and MySQL 8.4: up, down, the script and a new database.
+
+**Fixed**
+
+| | Before | Now |
+|---|---|---|
+| A new database on MySQL, when a later migration adds an index to a table of an earlier one | `update-database` failed: `Duplicate key name` | works. `createIndex()` and `createCompositeIndex()` skip an index whose name the table has already, and log that. SQLite and PostgreSQL always did |
+| A `belongsTo()` that you remove from the class | its column stayed in the table, without a word. The same in `down()` of a migration that adds one | the column goes, with its foreign key and its indexes |
+| The same with the key declared as a column too: `author_id` and `belongsTo('Author', 'author_id')` | failed on SQLite and MySQL: the foreign key still needed the column | works, also with a migration that an older version generated |
+| Both added to a table that exists | the column came without its foreign key, when it was declared first | has it |
+| `belongsTo('Author', 'author_id')` that becomes `belongsTo('Author', 'writer_id')` | failed on MySQL and PostgreSQL | `author_id` goes and `writer_id` comes. If you mean the same column, use `renameColumn()`: the migration says how |
+| `onDelete()`, `stopCascadeOnDelete()` and `excludeForeignKeyFromMigrations()` of a relation added to a table that exists | ignored: the key was made with `ON DELETE CASCADE` | followed |
+| An indexed `string()` that becomes a `text()` without an index, on MySQL | failed: `BLOB/TEXT column … used in key specification without a key length` | the index goes first |
+| `belongsTo('Author').index()` | failed on every database: there is no column `Author` | the index is on `author_id` |
+
+**Look at these before you update**
+- **Removing a relation now deletes its values.** Read the generated migration before you run it, as with every `dropColumn()`. A column that the class still declares stays, with its values.
+- When only the relation goes and its column stays, so does the foreign key, as before. The migration says so. On MySQL and PostgreSQL drop it with `dropForeignKey()`.
+- Migrations that are there already do not change. A column that one of them left behind is still in the table: `await this.dropColumn({ tableName: 'Book', name: 'author_id' })` removes it.
+- `masterrecord script` for SQLite: dropping the column of a relation needs SQLite 3.53, which comes with `better-sqlite3` 13. `update-database` works with every version.
+- A migration that failed because of `string()` to `text()` or `belongsTo().index()` has to be generated again: `remove-migration`, then `add-migration`.
+
 ## v1.60.0 — the newest packages
 
 Nothing to change in an app. The whole suite passes on SQLite, PostgreSQL 16 and MySQL 8.4.

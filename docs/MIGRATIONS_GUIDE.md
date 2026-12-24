@@ -453,7 +453,12 @@ export default AddIndexes;
 
 **Dropping a column that has an index.** `dropColumn()` takes the column's indexes along, and so does a unique index over that column and others (1.59.0 on MySQL).
 `add-migration` writes the `dropIndex()` before the `dropColumn()`; in a migration of an older version it comes after it, which works too. `dropIndex()` and
-`dropCompositeIndex()` skip an index that is gone.
+`dropCompositeIndex()` skip an index that is gone. `createIndex()` and `createCompositeIndex()` skip one whose name the table has already (1.60.1 on MySQL).
+
+**Removing a relation.** When a `belongsTo()` goes from the class, `add-migration` drops its column, for example `author_id`, with the foreign key and the indexes over it (1.60.1; before, the
+column stayed). Its values go too, so read the migration before you run it. When the class still declares `author_id` as a column, that column stays with its values, and so does the foreign
+key: drop it with `dropForeignKey()` on MySQL and PostgreSQL. The other way round, a relation over a column that is there already gets no foreign key until you call `addForeignKey()`.
+A [script](#migration-commands) for SQLite that drops such a column needs SQLite 3.53 (`better-sqlite3` 13); `update-database` does not.
 
 MySQL needs an index for every foreign key. When you drop the last one that a foreign key can use, it first gets an index with the name of the foreign key (1.59.0).
 Before, MySQL refused: `Cannot drop index … needed in a foreign key constraint`.
