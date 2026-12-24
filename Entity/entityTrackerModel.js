@@ -3,6 +3,7 @@
 import tools from '../Tools.js';
 import FieldTransformer from './fieldTransformer.js';
 import { toObject } from './plainObject.js';
+import { reload } from './reloadRow.js';
 import { isKey, isObject, parentRelations, refuseNonParent, relationOfColumn } from '../parentLinks.js';
 
 /** An edit of a tracked row: the next save writes `field`. */
@@ -87,7 +88,9 @@ class EntityTrackerModel {
         const originals = {};
         for (const [modelField, modelFieldValue] of modelFields) {
             if (!$that._isRelationship(currentEntity[modelField])) {
-                originals[modelField] = modelFieldValue;
+                // An owned value is compared as text: a change inside it must not reach what it is compared with.
+                originals[modelField] = modelFieldValue !== null && typeof modelFieldValue === 'object' && currentEntity[modelField]?.owned
+                    ? JSON.stringify(modelFieldValue) : modelFieldValue;
             }
         }
         Object.defineProperty(modelClass, '__originalValues', {
@@ -140,56 +143,7 @@ class EntityTrackerModel {
         };
 
         // Reload entity from database
-        modelClass.reload = async function() {
-            if (!this.__context) {
-                throw new Error('Cannot reload: entity is not attached to a context');
-            }
-
-            // Get primary key (all columns of a composite key — EF HasKey(a, b))
-            const keys = tools.primaryKeys(this.__entity);
-            const keyValues = keys.map(k => this[k]);
-
-            if (!keys.length || keyValues.some(v => v === undefined || v === null || v === '')) {
-                throw new Error('Cannot reload: entity has no primary key value');
-            }
-
-            // Fetch fresh from database
-            const EntityClass = this.__context[this.__name];
-            // No tracking: reading the values for THIS instance must not release it
-            // or track a second copy.
-            const fresh = await EntityClass.asNoTracking().findById(...keyValues);
-            if (!fresh) {
-                throw new Error(
-                    `Cannot reload: ${this.__name} with ${keys.map((k, i) => `${k}=${keyValues[i]}`).join(', ')} not found`
-                );
-            }
-
-            // Copy all field values from fresh entity to this entity
-            for (const fieldName in this.__entity) {
-                if (fieldName.startsWith('__')) continue;
-
-                const fieldDef = this.__entity[fieldName];
-                const isRelationship = fieldDef?.type === 'hasMany' ||
-                                       fieldDef?.type === 'hasOne' ||
-                                       fieldDef?.relationshipType === 'belongsTo';
-
-                // Only reload scalar fields
-                if (!isRelationship) {
-                    tools.setSlot(this, "_" + fieldName, tools.getSlot(fresh, "_" + fieldName));
-                }
-            }
-
-            // Reset dirty fields and state
-            this.__dirtyFields = [];
-            this.__state = 'track';
-            // Reload resets ORIGINAL values to the database state (EF's
-            // Reload()), so a later concurrency check compares against what
-            // is now in the row — this is what makes "reload and retry" work.
-            if (typeof this.__context._refreshOriginalValues === 'function') {
-                this.__context._refreshOriginalValues(this);
-            }
-            return this;
-        };
+        modelClass.reload = reload;
 
         // Clone entity for duplication
         modelClass.clone = function() {

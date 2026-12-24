@@ -2,22 +2,27 @@
 import { setClause } from './QueryLanguage/setterOps.js';
 import { isLikeFunc, likeSql } from './QueryLanguage/likeSql.js';
 import { arithSql } from './QueryLanguage/arithSql.js';
+import { aliasSql } from './QueryLanguage/aliasSql.js';
 import { groupSql } from './QueryLanguage/conditionTree.js';
-import { booleanSql } from './QueryLanguage/literalSql.js';
+import { booleanSql, listSql, textSql } from './QueryLanguage/literalSql.js';
 import { hasTake } from './QueryLanguage/queryScript.js';
 import { aggregateSql } from './QueryLanguage/aggregateSql.js';
 import tools from './Tools.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
+import { columnForm } from './Entity/storedValue.js';
 import { isDateColumn, postgresDateText } from './Entity/dates.js';
 import { logCommand } from './logging.js';
 import { checkFault } from './faults.js';
 import { isInside } from './transactionFlow.js';
+import { relationOfColumn } from './parentLinks.js';
 import pg from 'pg';
 import { filterSql, ownParams, isRanked } from './QueryLanguage/filterSql.js';
 import { searchSql } from './QueryLanguage/postgresSearch.js';
 import { advanceSequence } from './QueryLanguage/postgresSequence.js';
 
 const { Pool } = pg;
+
+const WHOLE_TYPES = new Set(['integer', 'int', 'bigint']);
 
 class postgresEngine {
 
@@ -178,15 +183,17 @@ class postgresEngine {
         const params = q.parameters ? [...q.parameters.getParams()] : [];
         const place = (v) => { params.push(v); return `$${params.length}`; };
         const col = (c) => `${alias}.${qi(c)}`;
+        const of = (c) => this._numeric(col(c), entity[c]);
+        const whole = (a) => a.fn === 'COUNT' || WHOLE_TYPES.has(entity[a.column]?.type) || entity[a.column]?.type === 'boolean';
         const sel = [
             ...groups.map(g => `${alias}.${qi(g.column)} AS ${qi(g.column)}`),
             // COUNT is bigint on Postgres; cast it to int so the driver returns a number
             // (EF/Npgsql does the same). SUM/AVG must NOT be cast — they can be fractional.
-            ...aggs.map(a => `${aggregateSql(a, col, place)}${a.fn === 'COUNT' ? '::int' : ''} AS ${qi(a.alias)}`),
+            ...aggs.map(a => `${aggregateSql(a, col, place, of)}${a.fn === 'COUNT' ? '::int' : ''} AS ${qi(a.alias)}`),
         ].join(', ');
         let sql = `SELECT ${sel} ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)} GROUP BY ${groups.map(g => `${alias}.${qi(g.column)}`).join(', ')}`;
         if (having && having.length) {
-            sql += ' HAVING ' + having.map(h => { const e = aggregateSql(h.agg, col, place); return `${e} ${h.op} ${place(h.value)}`; }).join(' AND ');
+            sql += ' HAVING ' + having.map(h => { const e = aggregateSql(h.agg, col, place, of); return `${e} ${h.op} ${whole(h.agg) ? this._wideEnough(h.value, place(h.value)) : place(h.value)}`; }).join(' AND ');
         }
         sql += (orderBy && orderBy.length) ? ` ORDER BY ${orderBy.map(o => `${qi(o.name)}${o.desc ? ' DESC' : ' ASC'}`).join(', ')}` : ` ORDER BY ${groups.map(g => qi(g.column)).join(', ')}`;
         sql += ` ${this.buildLimit(q)} ${this.buildSkip(q)}`;
@@ -194,11 +201,16 @@ class postgresEngine {
         return result && result.rows ? result.rows : [];
     }
 
+    /** A boolean column as 1 and 0, as the other databases hold it: PostgreSQL has no sum, average, min or max of booleans. */
+    _numeric(column, def){
+        return def && def.type === 'boolean' ? `${column}::int` : column;
+    }
+
     async getAggregate(queryObject, entity, fn, column){
         const q = queryObject.script;
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
         const params = ownParams(q);
-        const sql = `SELECT ${fn === 'COUNT_DISTINCT' ? 'COUNT(DISTINCT ' : fn === 'SUM_LENGTH' ? 'SUM(CHAR_LENGTH(' : fn + '('}${alias}.${this._q(column)})${fn === 'SUM_LENGTH' ? ')' : ''} AS value ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)}`;
+        const sql = `SELECT ${fn === 'COUNT_DISTINCT' ? 'COUNT(DISTINCT ' : fn === 'SUM_LENGTH' ? 'SUM(CHAR_LENGTH(' : fn + '('}${this._numeric(`${alias}.${this._q(column)}`, entity[column])})${fn === 'SUM_LENGTH' ? ')' : ''} AS value ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)}`;
         const result = await this._runWithParams(sql, params);
         const row = result && result.rows ? result.rows[0] : null;
         return row ? row.value : null;
@@ -689,6 +701,13 @@ class postgresEngine {
         const entity = this.getEntity(query.parentName, query.entityMap);
         const exprs = (item && item.expressions) || [];
 
+        const whole = (name) => {
+            const def = mainQuery[name] || mainQuery[relationOfColumn(mainQuery, name)?.field];
+            return Boolean(def) && WHOLE_TYPES.has(def.type);
+        };
+        const valueOf = (p) => (query.parameters ? query.parameters.getParams()[Number(p.slice(1)) - 1] : undefined);
+        const placeholder = (name) => (p) => (whole(name) ? $that._wideEnough(valueOf(p), p) : p);
+
         const exprToSql = (expr) => {
             // Use the field name verbatim for SQL emission so it matches the
             // actual column case. The capitalized form is only used for the
@@ -716,7 +735,10 @@ class postgresEngine {
             }
             if(expr.func === 'arith' && expr.arith){
                 // b.used + b.held + $$ <= b.limit: arithmetic over this row's columns.
-                const sql = arithSql(expr.arith, (c) => `${entityRef}.${$that._q(c)}`);
+                const columns = [...expr.arith.left, ...expr.arith.right].filter((t) => t.column).map((t) => t.column);
+                // Two integers can come to more than an integer holds, and PostgreSQL then refuses the query.
+                const column = (c, reckoned) => `${entityRef}.${$that._q(c)}${reckoned && whole(c) ? '::bigint' : ''}`;
+                const sql = arithSql(expr.arith, column, columns.length && columns.every(whole) ? placeholder(columns[0]) : undefined);
                 return expr.arith.negate ? `NOT (${sql})` : sql;
             }
             if(expr.argColumn){
@@ -729,21 +751,34 @@ class postgresEngine {
                 return likeSql(`${entityRef}.${$that._q(field)}`, func, arg, 'postgres', expr.quoted);
             }
             if (func === "IN" || func === "NOT IN") {
-                return `${entityRef}.${$that._q(field)} ${func} ${$that._withSubqueries(arg, query)}`;
+                return `${entityRef}.${$that._q(field)} ${func} ${$that._withSubqueries(expr.values ? listSql(expr.values, mainQuery[field], 'postgres', placeholder(field)) : arg, query)}`;
             }
             tools.assertSafeOperator(func);
             // A parameterized placeholder ($1, $2, …) stays bare.
             if (!expr.quoted && (arg === '?' || /^\$\d+$/.test(arg))) {
-                return `${entityRef}.${$that._q(field)} ${func} ${arg}`;
+                return `${entityRef}.${$that._q(field)} ${func} ${placeholder(field)(arg)}`;
             }
             if (typeof arg === 'boolean') {
                 return `${entityRef}.${$that._q(field)} ${func} ${booleanSql(arg, mainQuery && mainQuery[field], 'postgres')}`;
             }
             // Escape the single quote so a literal can't break out.
-            return `${entityRef}.${$that._q(field)} ${func} '${tools.escapeSqlLiteral(arg)}'`;
+            return `${entityRef}.${$that._q(field)} ${func} ${textSql(arg, 'postgres')}`;
         };
 
         return groupSql(exprs, exprToSql);
+    }
+
+    /**
+     * A placeholder beside a column of whole numbers, with a cast when its value is none that the column could hold:
+     * 2.5, or an id above 2147483647. PostgreSQL takes a bare one for an INTEGER and refuses it; compared, it just is
+     * larger, smaller or not equal, as on SQLite and MySQL.
+     */
+    _wideEnough(value, placeholder) {
+        if (typeof value === 'number' && !Number.isInteger(value)) return Number.isFinite(value) ? `${placeholder}::float8` : placeholder;
+        // As text too: an id from an address is one.
+        const whole = typeof value === 'number' || typeof value === 'bigint' || (typeof value === 'string' && /^\s*-?\d+\s*$/.test(value));
+        if (!whole || (value >= -2147483648 && value <= 2147483647)) return placeholder;
+        return BigInt.asIntN(64, BigInt(value)) === BigInt(value) ? `${placeholder}::bigint` : `${placeholder}::numeric`;
     }
 
     /** FOR UPDATE [SKIP LOCKED | NOWAIT] for forUpdate(); only the main table's rows are locked. */
@@ -828,7 +863,7 @@ class postgresEngine {
     getEntity(name, list) {
         for (let i = 0; i < list.length; i++) {
             if (list[i].name === name) {
-                return list[i].entity;
+                return aliasSql(list[i].entity);
             }
         }
         return name;
@@ -985,6 +1020,7 @@ class postgresEngine {
                     }
                     // As in the insert; text that is no date is stored as given.
                     if (isDateColumn(model.__entity[dirtyFields[column]])) rawValue = postgresDateText(rawValue) ?? rawValue;
+                    rawValue = columnForm(rawValue, model.__entity[dirtyFields[column]]);
                     sqlParts.push(`${$that._q(dirtyFields[column])} = $${paramIndex++}`);
                     params.push(rawValue);
                 }
@@ -1092,7 +1128,7 @@ class postgresEngine {
         return {
             tableName: queryObject.__entity.__name,
             primaryKey: primaryKey,
-            value: queryObject[primaryKey]
+            value: columnForm(queryObject[primaryKey], queryObject.__entity[primaryKey])
         };
     }
 
@@ -1116,6 +1152,9 @@ class postgresEngine {
 
             case 'integer':
             case 'int': {
+                if (typeof value === 'boolean') return Number(value);
+                // parseInt() reads a text: 1e21 would be 1, and a bigint lose its last digits.
+                if (typeof value === 'bigint' || Number.isInteger(value)) return value;
                 const intVal = parseInt(value, 10);
                 if (isNaN(intVal)) {
                     throw new Error(`Field '${entityName}.${fieldName}' must be an integer, got: ${value}`);
@@ -1126,6 +1165,9 @@ class postgresEngine {
             case 'float':
             case 'double':
             case 'decimal': {
+                if (typeof value === 'boolean') return Number(value);
+                // A number written as text keeps all its digits: a DECIMAL holds more of them than a JavaScript number.
+                if (typeof value === 'bigint' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value)))) return value;
                 const floatVal = parseFloat(value);
                 if (isNaN(floatVal)) {
                     throw new Error(`Field '${entityName}.${fieldName}' must be a number, got: ${value}`);
@@ -1165,7 +1207,7 @@ class postgresEngine {
                 return value;
 
             default:
-                return value;
+                return columnForm(value, fieldDef);
         }
     }
 

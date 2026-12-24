@@ -10,6 +10,9 @@
  * the row then takes each parent's key (parentLinks.js). A changed row can be
  * given a new parent as well: that one is added too, and written before the
  * row's UPDATE.
+ *
+ * Rows are deleted the other way round: the rows that point at one before it
+ * (deleteWaves).
  */
 import tools from './Tools.js';
 import { changedRelations, isKey, isObject, isSavedRow, isThenable, linkToOwner, parentOf, refuseNonParent, relationsOf } from './parentLinks.js';
@@ -229,4 +232,55 @@ export function insertWaves(context, rows) {
         (waves[wave] = waves[wave] || []).push(row);
     }
     return waves;
+}
+
+/** The table that a relation means by the name it was given: with the context's prefix, and of a derived type its base's. */
+export function tableOf(context, name) {
+    const names = [name, `${context.tablePrefix || ''}${name}`, tools.capitalizeFirstLetter(String(name))];
+    const def = context.__entities.find(d => names.includes(d.__name)) || (context.__derivedEntities || []).find(d => d.__tph.typeName === name);
+    return def ? def.__name : name;
+}
+
+/**
+ * Rows to delete, in rounds: a row before the one it points at. The other way
+ * round the database takes it along, or refuses, and its own DELETE finds no row.
+ */
+export function deleteWaves(context, rows) {
+    const parentTables = new Map();
+    for (const def of [...context.__entities, ...(context.__derivedEntities || [])]) {
+        if (!parentTables.has(def.__name)) parentTables.set(def.__name, new Set());
+        for (const relation of relationsOf(def).parents) parentTables.get(def.__name).add(tableOf(context, relation.table));
+    }
+    const depths = new Map();
+    const depth = (table, below) => {
+        if (depths.has(table)) return depths.get(table);
+        let deepest = 0;
+        for (const parent of parentTables.get(table) || []) {
+            if (parent !== table && !below.includes(parent)) deepest = Math.max(deepest, 1 + depth(parent, [...below, table]));
+        }
+        depths.set(table, deepest);
+        return deepest;
+    };
+    const keyOf = (row) => `${row.__entity.__name}:${tools.dataValue(row, tools.getPrimaryKeyObject(row.__entity))}`;
+    const byKey = new Map(rows.map(row => [keyOf(row), row]));
+    const inTable = new Map();      // definition -> its relations to its own table
+    // How many of the rows of its own table stand above a row, in a tree of them.
+    const above = (row) => {
+        const table = row.__entity.__name;
+        const seen = new Set();
+        if (!inTable.has(row.__entity)) inTable.set(row.__entity, relationsOf(row.__entity).parents.filter(r => tableOf(context, r.table) === table));
+        const own = inTable.get(row.__entity);
+        for (let at = row; own.length > 0 && at && !seen.has(at);) {
+            seen.add(at);
+            at = own.map(r => byKey.get(`${table}:${tools.foreignKeyValue(at, r.field)}`)).find(parent => parent && !seen.has(parent));
+        }
+        return seen.size;
+    };
+    const waves = new Map();
+    for (const row of rows) {
+        const place = `${String(depth(row.__entity.__name, [])).padStart(6, '0')}:${String(above(row)).padStart(6, '0')}`;
+        if (!waves.has(place)) waves.set(place, []);
+        waves.get(place).push(row);
+    }
+    return [...waves.keys()].sort().reverse().map(place => waves.get(place));
 }

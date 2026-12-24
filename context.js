@@ -23,12 +23,13 @@ import DatabaseFacade from './Migrations/DatabaseFacade.js';
 import SQLLiteEngine from './SQLLiteEngine.js';
 import MySQLEngine from './mySQLEngine.js';
 import insertManager from './insertManager.js';
-import { carriedRows, insertWaves, joinNewParents } from './insertOrder.js';
-import { fieldsToWrite, forgetParents, linkToOwner, relationOfColumn } from './parentLinks.js';
+import { carriedRows, deleteWaves, insertWaves, joinNewParents, tableOf } from './insertOrder.js';
+import { fieldsToWrite, forgetParents, linkToOwner, parentRelations, relationOfColumn } from './parentLinks.js';
 import { editsSinceSent, forgetSent } from './Entity/sentValues.js';
 import deleteManager from './deleteManager.js';
 import EntityTrackerModel from './Entity/entityTrackerModel.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
+import { storedValue } from './Entity/storedValue.js';
 import { ConcurrencyError } from './errors.js';
 import { withRetry } from './resilience.js';
 import { log } from './logging.js';
@@ -372,6 +373,16 @@ class EntityValidationError extends ContextError {
     }
 }
 
+const ownedNames = new WeakMap();   // entity definition -> the names of its owned() fields
+function ownedFields(def) {
+    let names = ownedNames.get(def);
+    if (!names) {
+        names = Object.keys(def).filter(k => !k.startsWith('__') && def[k] && typeof def[k] === 'object' && def[k].owned);
+        ownedNames.set(def, names);
+    }
+    return names;
+}
+
 /**
  * MasterRecord Database Context
  *
@@ -405,6 +416,7 @@ class context {
     // writes whenever the two disagreed (a stale/colliding id in one but not the
     // other). All mutations go through __track / __untrack / __clearTracked.
     __trackedEntitiesMap = new Map();  // __ID -> entity; the authority
+    __neverSaved = new WeakSet();      // removed after add() or new(), before a save
     // Identity index beside the map: "<table>\0<primary key>" -> the tracked
     // instance of that row a query's read replaces, or which has pending changes.
     // __identityCopies holds the row's clean copy while an instance with pending
@@ -1605,9 +1617,11 @@ class context {
         }
 
         validModel.__name = tableName;
+        // What the relations of other entities call it.
+        Object.defineProperty(validModel, '__modelName', { value: name !== undefined ? name : model.name, enumerable: false, configurable: true });
 
         // Merge context-level composite indexes with entity-defined indexes
-        this.#mergeCompositeIndexes(validModel, tableName);
+        this.#mergeCompositeIndexes(validModel, validModel.__modelName);
 
         // Check if model is registered in this specific instance
         const existingIndex = this.__entities.findIndex(e => e.__name === tableName);
@@ -1712,6 +1726,7 @@ class context {
             rootDef[k] = col;                                  // the physical column lives in the hierarchy table (migrations)
         }
         derivedDef.__name = table;
+        Object.defineProperty(derivedDef, '__modelName', { value: rootDef.__modelName, enumerable: false, configurable: true });
         derivedDef.__compositeIndexes = rootDef.__compositeIndexes;
         const value = opts.value || model.name;
         Object.defineProperty(derivedDef, '__tph', {
@@ -1787,14 +1802,26 @@ class context {
         const entries = Object.keys(joinDef).filter(k => !k.startsWith('__') && isBt(joinDef[k])).map(k => [k, joinDef[k]]);
         const toThisEntry = def.joinForeignKey
             ? entries.find(([, c]) => c.foreignKey === def.joinForeignKey)
-            : entries.find(([, c]) => c.foreignTable === ownerDef.__name);
+            : entries.find(([, c]) => tableOf(this, c.foreignTable) === ownerDef.__name);
         const toTargetEntry = def.joinOtherKey
             ? entries.find(([, c]) => c.foreignKey === def.joinOtherKey)
-            : entries.find(([, c]) => c.foreignTable !== ownerDef.__name);
+            : entries.find(([, c]) => tableOf(this, c.foreignTable) !== ownerDef.__name);
         if (!toThisEntry || !toTargetEntry) throw new Error(`masterrecord: join entity '${joinDef.__name}' must declare belongsTo() to both '${ownerDef.__name}' and the target entity.`);
         const targetSet = this._dbsetByName(toTargetEntry[1].foreignTable);
         if (!targetSet) throw new Error(`masterrecord: entity '${toTargetEntry[1].foreignTable}' is not registered on this context.`);
         return { joinSet, joinDef, toThisField: toThisEntry[0], toThis: toThisEntry[1], toTargetField: toTargetEntry[0], toTarget: toTargetEntry[1], targetSet };
+    }
+
+    /** The rows of a join entity between two rows (or their keys) that the next save is to write (`state`: 'insert' or 'delete'). */
+    _pendingLinks(state, joinDef, sides) {
+        const points = ([field, to, pk]) => (row) => {
+            if (tools.dataValue(row, field) === to) return true;
+            const key = typeof to === 'object' ? tools.dataValue(to, pk) : to;
+            const held = tools.foreignKeyValue(row, field);
+            return key !== undefined && key !== null && typeof key !== 'function' && String(held) === String(key);
+        };
+        const [here, there] = sides.map(points);
+        return [...this.__dirtyEntities].filter(row => row.__entity === joinDef && row.__state === state && !this.__isNeverSaved(row) && here(row) && there(row));
     }
 
     /**
@@ -1817,8 +1844,14 @@ class context {
             throw new Error(`masterrecord: ${owner.__entity.__name} has no primary key yet — save it first, or assign the collection (owner.${field} = [...]) before add().`);
         }
         if (def.type === 'hasManyThrough') {
-            const { joinSet, toThisField, toTargetField, targetSet } = this._joinSides(owner.__entity, def);
+            const { joinSet, joinDef, toThisField, toTargetField, targetSet } = this._joinSides(owner.__entity, def);
             const targetPkName = tools.getPrimaryKeyObject(targetSet.__entity) || 'id';
+            // Taken away and not saved yet: the link is there still, and stays.
+            const [removed] = this._pendingLinks('delete', joinDef, [[toThisField, owner, ownerPkName], [toTargetField, item, targetPkName]]);
+            if (removed) {
+                this.entry(removed).state = 'track';
+                return removed;
+            }
             let targetRef = item;
             if (typeof item === 'object') {
                 const pk = tools.dataValue(item, targetPkName);
@@ -1859,10 +1892,14 @@ class context {
         const ownerPkName = tools.getPrimaryKeyObject(owner.__entity) || 'id';
         const ownerKey = tools.dataValue(owner, ownerPkName);
         if (def.type === 'hasManyThrough') {
-            const { joinSet, toThis, toTarget, targetSet } = this._joinSides(owner.__entity, def);
+            const { joinSet, joinDef, toThisField, toThis, toTargetField, toTarget, targetSet } = this._joinSides(owner.__entity, def);
             const targetPkName = tools.getPrimaryKeyObject(targetSet.__entity) || 'id';
-            const targetKey = (item && typeof item === 'object') ? tools.dataValue(item, targetPkName) : item;
-            if (targetKey === undefined || targetKey === null) return 0;
+            if (item === undefined || item === null) return 0;
+            // Linked and not saved yet: there is nothing to delete, the link is not written.
+            const added = this._pendingLinks('insert', joinDef, [[toThisField, owner, ownerPkName], [toTargetField, item, targetPkName]]);
+            for (const row of added) joinSet.remove(row);
+            const targetKey = typeof item === 'object' ? tools.dataValue(item, targetPkName) : item;
+            if (added.length > 0 || targetKey === undefined || targetKey === null) return added.length;
             const rows = await joinSet.where(`r => r.${toThis.foreignKey} == $$`, ownerKey).and(`r => r.${toTarget.foreignKey} == $$`, targetKey).toList();
             for (const r of rows) joinSet.remove(r);
             return rows.length;
@@ -1929,16 +1966,17 @@ class context {
 
     /** Remove a named (or the unnamed) global query filter from an entity. */
     removeQueryFilter(modelName, name = '__default') {
-        const m = this.__queryFilters.get(modelName);
-        if (m) m.delete(name);
+        for (const key of new Set([modelName, this._withoutPrefix(modelName), `${this.tablePrefix || ''}${modelName}`])) this.__queryFilters.get(key)?.delete(name);
         return this;
     }
 
     /** @private [{ name, expr, args }] for an entity (empty if none). */
     _queryFiltersFor(modelName) {
-        const m = this.__queryFilters.get(modelName);
-        if (!m || m.size === 0) return [];
-        return Array.from(m, ([name, f]) => ({ name, expr: f.expr, args: f.args }));
+        const list = [];
+        for (const key of new Set([modelName, this._withoutPrefix(modelName)])) {
+            for (const [name, f] of this.__queryFilters.get(key) || []) list.push({ name, expr: f.expr, args: f.args });
+        }
+        return list;
     }
 
     // ---- Events / interceptors (EF SavingChanges, SavedChanges, SaveChangesFailed,
@@ -2015,6 +2053,12 @@ class context {
 
     // ---- Explicit / lazy loading of navigations (EF Entry(e).Reference(n).Load() /
     //      Collection(n).Load()) — engine-agnostic and parameterized -------------
+
+    /** The name of a model that has this table. */
+    _withoutPrefix(tableName) {
+        const prefix = this.tablePrefix || '';
+        return prefix && String(tableName).startsWith(prefix) ? String(tableName).slice(prefix.length) : tableName;
+    }
 
     /** Resolve a dbset by model/table name, honoring tablePrefix. */
     _dbsetByName(name) {
@@ -2324,7 +2368,7 @@ class context {
             const f = def[key];
             if (key.startsWith('__') || !f || typeof f !== 'object' || Array.isArray(f)) continue;
             if (f.type === 'hasOne' || f.type === 'hasMany' || f.type === 'hasManyThrough') continue;
-            if (f.virtual === true || f.computedSql) continue;
+            if (f.virtual === true || f.computedSql || f.lifecycle === true) continue;
             if (!includePrimary && f.primary === true) continue;
             out.push(key);
         }
@@ -2356,6 +2400,7 @@ class context {
                 if (!allowed.includes(s)) throw new Error(`masterrecord: entry.state must be one of ${allowed.join(', ')}`);
                 if (s === 'detached') { ctx.__untrack([entity]); return; }
                 entity.__context = ctx;
+                if (s === 'delete') ctx.__noteRemoved(entity);
                 entity.__state = s;
                 if (s === 'track') {
                     entity.__dirtyFields = [];
@@ -2425,7 +2470,7 @@ class context {
     /** EF `ChangeTracker.HasChanges()`: are there pending inserts/updates/deletes? */
     hasChanges() {
         for (const e of this.__dirtyEntities) {
-            if (e && e.__state && e.__state !== 'track') return true;
+            if (e && e.__state && e.__state !== 'track' && !this.__isNeverSaved(e)) return true;
         }
         return false;
     }
@@ -2433,9 +2478,11 @@ class context {
     /** EF `ChangeTracker.Entries([T])`: entries for all tracked entities (optionally one entity type). */
     entries(modelName) {
         const out = [];
+        const def = modelName ? this._dbsetByName(modelName)?.__entity : null;
         for (const e of this.__trackedEntitiesMap.values()) {
             if (!e || !e.__entity) continue;
-            if (modelName && e.__entity.__name !== modelName) continue;
+            if (modelName && e.__entity.__name !== (def ? def.__name : modelName)) continue;
+            if (def?.__tph?.isDerived && e.__entity.__tph?.typeName !== def.__tph.typeName) continue;
             out.push(this.entry(e));
         }
         return out;
@@ -2555,7 +2602,9 @@ class context {
             for (const col of columns) if (col.type !== type) col.type = type;
         };
 
-        if (entity.__name) parents.set(entity.__name.toLowerCase(), entity);
+        const types = entity.__tph ? [...entity.__tph.derived.values()].map(d => d.__tph.typeName) : [];
+        const names = new Set([entity.__name, entity.__modelName, ...types].filter(Boolean).map(name => name.toLowerCase()));
+        for (const name of names) parents.set(name, entity);
         for (const key of Object.keys(entity)) {
             const col = entity[key];
             if (!col || typeof col !== 'object') continue;
@@ -2569,7 +2618,7 @@ class context {
             if (parent) assign([col], primaryKeyType(parent));
         }
         // FK columns registered before this entity, and a self-reference.
-        if (entity.__name && waiting.has(entity.__name.toLowerCase())) assign(waiting.get(entity.__name.toLowerCase()), primaryKeyType(entity));
+        for (const name of names) if (waiting.has(name)) assign(waiting.get(name), primaryKeyType(entity));
     }
 
     /**
@@ -3125,7 +3174,7 @@ class context {
         entities.forEach(unit.sending);
         if (entities.length === 1) {
             // Single insert - use existing insertManager (already sets ID)
-            const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link);
+            const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link, unit.undo);
             await insert.init(entities[0]);
         } else {
             // Batch insert. Two write paths used to disagree: the single-insert
@@ -3155,7 +3204,7 @@ class context {
 
             // Children-bearing entities: full single path (row + children).
             for (const entity of relationalEntities) {
-                const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link);
+                const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link, unit.undo);
                 await insert.init(entity);
             }
 
@@ -3163,7 +3212,7 @@ class context {
             if (flatEntities.length > 0) {
                 await this._bulkWithFallback('Bulk insert',
                     async () => {
-                        const manager = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link);
+                        const manager = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link, unit.undo);
                         const preparedModels = [];
                         for (const entity of flatEntities) {
                             preparedModels.push(await manager.prepareInsertModel(entity));
@@ -3178,16 +3227,15 @@ class context {
 
                             if (result && result.id) {
                                 const primaryKey = tools.getPrimaryKeyObject(entity.__entity);
-                                if (entity.__entity[primaryKey]?.auto === true) {
-                                    entity[primaryKey] = result.id;
-                                }
+                                if (entity.__entity[primaryKey]?.auto === true) manager.takeGeneratedKey(entity, primaryKey, result.id);
                             }
                         }
+                        await manager.readBackGenerated(flatEntities);
                     },
                     async () => {
                         // Fallback to individual inserts
                         for (const entity of flatEntities) {
-                            const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link);
+                            const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link, unit.undo);
                             await insert.init(entity);
                         }
                     }
@@ -3248,7 +3296,7 @@ class context {
                 tableName: cleanCurrentModel.__entity.__name,
                 arg: argu,
                 primaryKey: primaryKey,
-                primaryKeyValue: cleanCurrentModel[primaryKey],
+                primaryKeyValue: this._storedForm(currentModel.__entity, primaryKey, cleanCurrentModel[primaryKey]),
                 // Optimistic concurrency: ORIGINAL token values into the WHERE,
                 // and the rowVersion column bumped atomically in the SET.
                 // (+ the remaining columns of a composite key — EF HasKey(a, b))
@@ -3262,9 +3310,13 @@ class context {
             // entity so its value matches the row and the next save's WHERE
             // uses the new version.
             if (rowVersionColumn) {
-                const cur = Number(this._backingValue(currentModel, rowVersionColumn) || 0);
-                if (tools.hasSlot(currentModel, '_' + rowVersionColumn)) tools.setSlot(currentModel, '_' + rowVersionColumn, cur + 1);
-                else currentModel[rowVersionColumn] = cur + 1;
+                const before = this._backingValue(currentModel, rowVersionColumn);
+                const put = (version) => {
+                    if (tools.hasSlot(currentModel, '_' + rowVersionColumn)) tools.setSlot(currentModel, '_' + rowVersionColumn, version);
+                    else currentModel[rowVersionColumn] = version;
+                };
+                put(Number(before || 0) + 1);
+                unit.undo.push(() => put(before));
             }
         }
 
@@ -3279,6 +3331,25 @@ class context {
         // here. Keeping it in one place, applied uniformly to inserts, updates
         // and deletes, is what prevents state-specific gaps (a delete never
         // becomes 'track', so a per-processor reset here would strand it).
+    }
+
+    /** Delete rows of one table with one statement. */
+    async _deleteSet(rows) {
+        const def = rows[0].__entity;
+        const primaryKey = tools.getPrimaryKeyObject(def);
+        const ids = rows.map(e => this._storedForm(e.__entity, primaryKey, e[primaryKey]));
+        const eng = this._SQLEngine;
+        const result = await eng.bulkDelete(def.__name, ids, primaryKey);
+        const affected = typeof eng.affectedRows === 'function' ? eng.affectedRows(result) : ids.length;
+        if (affected !== ids.length) {
+            // Some rows were already gone: EF treats this as a
+            // concurrency conflict (expected N, affected M).
+            throw new ConcurrencyError(
+                `Bulk delete of ${def.__name} expected to affect ${ids.length} row(s) but affected ${affected}. ` +
+                `One or more rows were modified or deleted by another operation since they were loaded.`,
+                rows, { entity: def.__name, expected: ids.length, affected, verb: 'delete' }
+            );
+        }
     }
 
     /**
@@ -3300,68 +3371,39 @@ class context {
             const deleteObject = new deleteManager(this._SQLEngine, this.__entities);
             await deleteObject.init(entities[0]);
         } else {
-            // Batch delete - group by (table, primaryKey) for efficiency. The
-            // primary-key column is part of the grouping key so a context with
-            // entities that have different PK column names still produces one
-            // bulkDelete call per (table, PK) pair.
-            const deletesByTable = new Map();  // Map<`${table}::${pk}`, { tableName, primaryKey, ids: [] }>
-
-            for (const entity of entities) {
-                const tableName = entity.__entity.__name;
-                const primaryKey = tools.getPrimaryKeyObject(entity.__entity);
-                const id = entity[primaryKey];
-                const groupKey = `${tableName}::${primaryKey}`;
-
-                if (!deletesByTable.has(groupKey)) {
-                    deletesByTable.set(groupKey, { tableName, primaryKey, ids: [] });
-                }
-                deletesByTable.get(groupKey).ids.push(id);
-            }
-
-            // Entities with concurrency tokens need a per-row DELETE so each
-            // can carry its own token WHERE + rows-affected check; the rest go
-            // through the set-based WHERE IN with a total-rows-affected check.
-            // (composite-key entities too: a WHERE IN on one column cannot address them)
-            const tokenEntities = entities.filter(e => this._concurrencyTokenColumns(e).length > 0 || tools.isCompositeKey(e.__entity));
-            const tokenSet = new Set(tokenEntities);
-            for (const entity of tokenEntities) {
-                const deleteObject = new deleteManager(this._SQLEngine, this.__entities);
-                await deleteObject.init(entity);   // deleteManager asserts rows-affected
-            }
-            for (const [key, group] of deletesByTable) {
-                group.ids = entities
-                    .filter(e => !tokenSet.has(e) && `${e.__entity.__name}::${tools.getPrimaryKeyObject(e.__entity)}` === key)
-                    .map(e => e[tools.getPrimaryKeyObject(e.__entity)]);
-                if (group.ids.length === 0) deletesByTable.delete(key);
-            }
-
-            await this._bulkWithFallback('Bulk delete',
-                async () => {
-                    for (const { tableName, primaryKey, ids } of deletesByTable.values()) {
-                        const result = await this._SQLEngine.bulkDelete(tableName, ids, primaryKey);
-                        const eng = this._SQLEngine;
-                        const affected = (eng && typeof eng.affectedRows === 'function') ? eng.affectedRows(result) : ids.length;
-                        if (affected !== ids.length) {
-                            // Some rows were already gone: EF treats this as a
-                            // concurrency conflict (expected N, affected M).
-                            const missing = entities.filter(e => !tokenSet.has(e) && e.__entity.__name === tableName);
-                            throw new ConcurrencyError(
-                                `Bulk delete of ${tableName} expected to affect ${ids.length} row(s) but affected ${affected}. ` +
-                                `One or more rows were modified or deleted by another operation since they were loaded.`,
-                                missing, { entity: tableName, expected: ids.length, affected, verb: 'delete' }
-                            );
-                        }
+            // One DELETE for the rows of a table, WHERE key IN (…). Rows with a
+            // concurrency token or a composite key need one each: it carries
+            // the token, and one column cannot name the row.
+            const deleted = new Set();
+            const remove = (entity, done) => new deleteManager(this._SQLEngine, this.__entities, done).init(entity);   // asserts rows-affected
+            let sets = [];
+            const removeSets = async () => {
+                const now = sets;
+                sets = [];
+                if (now.length === 0) return;
+                await this._bulkWithFallback('Bulk delete', async () => {
+                    for (const rows of now) await this._deleteSet(rows);
+                }, async () => {
+                    const done = new Set(deleted);
+                    for (const entity of now.flat()) await remove(entity, done);
+                });
+                for (const entity of now.flat()) deleted.add(entity);
+            };
+            for (const wave of deleteWaves(this, entities)) {
+                const byTable = new Map();
+                for (const entity of wave) {
+                    if (this._concurrencyTokenColumns(entity).length > 0 || tools.isCompositeKey(entity.__entity)) {
+                        await removeSets();
+                        await remove(entity, deleted);
+                        continue;
                     }
-                },
-                async () => {
-                    // Fallback to individual deletes (each asserts rows-affected)
-                    for (const entity of entities) {
-                        if (tokenSet.has(entity)) continue;
-                        const deleteObject = new deleteManager(this._SQLEngine, this.__entities);
-                        await deleteObject.init(entity);
-                    }
+                    const table = `${entity.__entity.__name}::${tools.getPrimaryKeyObject(entity.__entity)}`;
+                    if (!byTable.has(table)) byTable.set(table, []);
+                    byTable.get(table).push(entity);
                 }
-            );
+                sets.push(...byTable.values());
+            }
+            await removeSets();
         }
 
         // Execute afterDelete hooks
@@ -3882,7 +3924,8 @@ class context {
         const collectChangeSet = () => {
             const cs = [];
             for (const e of this.__dirtyEntities) {
-                if (e && e.__state && e.__state !== 'track') { if (!isTheirs(e)) cs.push(e); }
+                if (e && this.__isNeverSaved(e)) this.__untrack([e]);
+                else if (e && e.__state && e.__state !== 'track') { if (!isTheirs(e)) cs.push(e); }
                 else this.__dirtyEntities.delete(e);
             }
             return cs;
@@ -3924,6 +3967,7 @@ class context {
         // across the per-state batch processors — which is how a delete (never
         // reset to 'track') used to be stranded forever.
         const affectedTables = new Set();
+        const deletedFrom = new Set();
         const unit = {
             /** Row -> the change this save writes. */
             rows: new Map(),
@@ -3937,6 +3981,8 @@ class context {
             sending: (e) => { const row = unit.rows.get(e); if (row) row.generation = e.__version || 0; },
             /** Saved rows that a new row carries (`parent.Kids = [savedChild]`): they are updated in this save. */
             linked: [],
+            /** What takes the generated keys and the new versions off the rows again when the save fails. */
+            undo: [],
             link: (e) => {
                 unit.linked.push(e);
                 if (!unit.rows.has(e)) { changeSet.push(e); unit.capture(e); }
@@ -3974,6 +4020,7 @@ class context {
             for (const tableName of affectedTables) {
                 this._tableChanged(tableName);
             }
+            for (const [entity, { wasDelete }] of unit.rows) if (wasDelete) this._rowsDeleted(entity.__name, deletedFrom);
 
             this._reconcileFlushed(unit.rows);
             if (this._hasListeners('savedChanges')) {
@@ -3982,6 +4029,7 @@ class context {
             return true;
         } catch (error) {
             this.__clearErrorHandler();
+            for (const takeBack of unit.undo.reverse()) takeBack();
             // The transaction rolled back, so nothing was committed. Leave the
             // change set tracked and dirty so a retry can persist it — never
             // silently drop a pending write (the caller sees the rejection).
@@ -4020,6 +4068,7 @@ class context {
     _reconcileFlushed(rows) {
         const detach = [];
         for (const [entity, { generation, wasDelete }] of rows) {
+            this.__neverSaved.delete(entity);
             forgetParents(entity);
             const edits = editsSinceSent(entity);
             forgetSent(entity);
@@ -4031,7 +4080,7 @@ class context {
                 entity.__state = 'modified';
                 entity.__dirtyFields = edits.map(e => e.field);
                 this._refreshOriginalValues(entity);
-                for (const { column, value } of edits) entity.__originalValues[column] = value;
+                for (const { field, column, value } of edits) entity.__originalValues[column] = this._originalForm(entity.__entity, field, value);
                 this.__markDirty(entity);
                 continue;
             }
@@ -4043,6 +4092,8 @@ class context {
                 // original-value snapshot (EF does the same after SaveChanges),
                 // so the next concurrency check compares against these values.
                 this._refreshOriginalValues(entity);
+                // A change inside an owned value calls no setter that would track the row again.
+                if (ownedFields(entity.__entity).length > 0) continue;
             }
             detach.push(entity);
         }
@@ -4090,8 +4141,25 @@ class context {
             column,
             value: Object.prototype.hasOwnProperty.call(originals, column)
                 ? originals[column]
-                : this._backingValue(entity, column),
+                : this._storedForm(entity.__entity, column, this._backingValue(entity, column)),
         }));
+    }
+
+    /**
+     * A value of a tracked row as its column holds it, to find the row by. The
+     * row keeps what was assigned to it: a Date, the number 5 in a column of
+     * text, or the value a transformer takes.
+     */
+    _storedForm(def, column, value) {
+        if (value === null || value === undefined) return value;
+        const field = def[column] ? column : relationOfColumn(def, column)?.field;
+        return field ? storedValue(value, def[field], def.__name, field, this.isPostgres) : value;
+    }
+
+    /** What `__originalValues` keeps of a value that was just written: of a concurrency token the stored form, as a read gives it, of an owned value its text. */
+    _originalForm(def, field, value) {
+        if (def[field].owned && value !== null && typeof value === 'object') return JSON.stringify(value);
+        return def[field].concurrencyToken === true ? this._storedForm(def, field, value) : value;
     }
 
     /** Raw stored (DB-side) value of a column on a tracked entity. */
@@ -4106,10 +4174,7 @@ class context {
         const asJson = (v) => (v === undefined || v === null) ? null : (typeof v === 'string' ? v : JSON.stringify(v));
         for (const e of this.__trackedEntitiesMap.values()) {
             if (!e || !e.__entity || e.__noTracking || e.__state === 'insert' || e.__state === 'delete' || isTheirs(e)) continue;
-            const def = e.__entity;
-            for (const k of Object.keys(def)) {
-                const f = def[k];
-                if (k.startsWith('__') || !f || typeof f !== 'object' || !f.owned) continue;
+            for (const k of ownedFields(e.__entity)) {
                 if (Array.isArray(e.__dirtyFields) && e.__dirtyFields.includes(k)) continue;
                 const originals = e.__originalValues;
                 if (!originals || !(k in originals)) continue;
@@ -4131,7 +4196,7 @@ class context {
         return keys.slice(1).map(k => {
             const f = def[k];
             const column = (f.relationshipType === 'belongsTo' && f.foreignKey) ? f.foreignKey : (f.name || k);
-            return { column, value: tools.dataValue(entity, k) };
+            return { column, value: this._storedForm(def, k, tools.dataValue(entity, k)) };
         });
     }
 
@@ -4151,7 +4216,7 @@ class context {
             if (!f || typeof f !== 'object') continue;
             if (f.type === 'hasOne' || f.type === 'hasMany' || f.type === 'hasManyThrough') continue;
             const column = (f.relationshipType === 'belongsTo' && f.foreignKey) ? f.foreignKey : (f.name || key);
-            originals[column] = this._backingValue(entity, column);
+            originals[column] = this._originalForm(def, key, this._backingValue(entity, column));
         }
         Object.defineProperty(entity, '__originalValues', {
             value: originals, enumerable: false, writable: true, configurable: true,
@@ -4348,6 +4413,16 @@ class context {
         changed.get(this._queryCache).add(tableName);
     }
 
+    /** Rows of a table were deleted, and by the database the rows that point at them, or their keys: those tables changed too. */
+    _rowsDeleted(tableName, seen = new Set()) {
+        if (seen.has(tableName)) return;
+        seen.add(tableName);
+        this._tableChanged(tableName);
+        for (const def of [...this.__entities, ...(this.__derivedEntities || [])]) {
+            if (parentRelations(def).some(r => tableOf(this, r.table) === tableName)) this._rowsDeleted(def.__name, seen);
+        }
+    }
+
     /** Names the database this context reads (the file, or the server's database and schemas) in the cache of the process, or in one that several processes share. */
     _databaseId() {
         const engine = this._SQLEngine;
@@ -4384,7 +4459,7 @@ class context {
             throw new Error('bulkCreate requires a non-empty array of data');
         }
 
-        const EntityClass = this[entityName];
+        const EntityClass = this._dbsetByName(entityName);
         if (!EntityClass) {
             throw new Error(`Entity ${entityName} not found in context`);
         }
@@ -4434,7 +4509,7 @@ class context {
             throw new Error('bulkUpdate requires a non-empty array of updates');
         }
 
-        const EntityClass = this[entityName];
+        const EntityClass = this._dbsetByName(entityName);
         if (!EntityClass) {
             throw new Error(`Entity ${entityName} not found in context`);
         }
@@ -4449,12 +4524,12 @@ class context {
             for (const rows of updateBatches(updates)) {
                 if (rows.length === 1) {
                     const [[id, changes]] = rows;
-                    if (await this[entityName].where(`r => r.${pk} == $$`, id).executeUpdate(changes) === 0 && !skip) throw new Error(`${entityName} with id ${id} not found`);
+                    if (await this._dbsetByName(entityName).where(`r => r.${pk} == $$`, id).executeUpdate(changes) === 0 && !skip) throw new Error(`${entityName} with id ${id} not found`);
                     continue;
                 }
                 const ids = rows.map(([id]) => id);
-                if (await this[entityName].where(`r => r.${pk}.any($$)`, ids).__updateByKey(pk, rows) === ids.length || skip) continue;
-                const there = new Set((await this[entityName].where(`r => r.${pk}.any($$)`, ids).pluck(pk)).map(String));
+                if (await this._dbsetByName(entityName).where(`r => r.${pk}.any($$)`, ids).__updateByKey(pk, rows) === ids.length || skip) continue;
+                const there = new Set((await this._dbsetByName(entityName).where(`r => r.${pk}.any($$)`, ids).pluck(pk)).map(String));
                 const gone = ids.find(id => !there.has(String(id)));
                 if (gone !== undefined) throw new Error(`${entityName} with id ${gone} not found`);
             }
@@ -4480,7 +4555,7 @@ class context {
             throw new Error('bulkDelete requires a non-empty array of IDs');
         }
 
-        const EntityClass = this[entityName];
+        const EntityClass = this._dbsetByName(entityName);
         if (!EntityClass) {
             throw new Error(`Entity ${entityName} not found in context`);
         }
@@ -4489,11 +4564,19 @@ class context {
         // + entity.delete() per id — N SELECTs and N transactions, despite the
         // docstring). Bypasses the change tracker like EF's ExecuteDelete.
         await this._ensureReady();
-        const tableName = EntityClass.__entity.__name;
-        const pk = tools.getPrimaryKeyObject(EntityClass.__entity) || 'id';
+        const def = EntityClass.__entity;
+        const tableName = def.__name;
+        if (tools.isCompositeKey(def)) {
+            throw new Error(`bulkDelete() finds a row by one key, and ${entityName} has ${tools.primaryKeys(def).join(' and ')}. Use ${entityName}.where(...).executeDelete().`);
+        }
+        const pk = tools.getPrimaryKeyObject(def) || 'id';
+        // Only rows this entity can see: of its own type, and those its query filters let through.
+        if (def.__tph?.isDerived || this._queryFiltersFor(tableName).length > 0 || (def.__tph && this._queryFiltersFor(def.__tph.typeName).length > 0)) {
+            return EntityClass.where(`r => r.${pk}.any($$)`, ids).executeDelete();
+        }
         const run = async () => {
-            const result = await this._SQLEngine.bulkDelete(tableName, ids, pk);
-            this._tableChanged(tableName);
+            const result = await this._SQLEngine.bulkDelete(tableName, ids.map(id => this._storedForm(def, pk, id)), pk);
+            this._rowsDeleted(tableName);
             return (typeof this._SQLEngine.affectedRows === 'function') ? this._SQLEngine.affectedRows(result) : ids.length;
         };
         return this._unitOfWork(run);
@@ -4826,17 +4909,8 @@ class context {
             // Mark all fields as potentially modified
             entity.__dirtyFields = entity.__dirtyFields || [];
 
-            // If no dirty fields yet, mark all non-metadata fields as dirty
-            if (entity.__dirtyFields.length === 0) {
-                // Security: Use Object.keys() instead of for...in to avoid prototype pollution
-                for (const fieldName of Object.keys(entity.__entity)) {
-                    if (!fieldName.startsWith('__') &&
-                        entity.__entity[fieldName].type !== 'hasMany' &&
-                        entity.__entity[fieldName].type !== 'hasOne') {
-                        entity.__dirtyFields.push(fieldName);
-                    }
-                }
-            }
+            // If no dirty fields yet, mark every column that can be written as dirty
+            if (entity.__dirtyFields.length === 0) entity.__dirtyFields = this._scalarFields(entity);
         }
 
         // Ensure context reference
@@ -4893,7 +4967,7 @@ class context {
      */
     async update(entityName, primaryKey, changes) {
         // Get entity class
-        const EntityClass = this[entityName];
+        const EntityClass = this._dbsetByName(entityName);
         if (!EntityClass) {
             throw new EntityValidationError(
                 `Entity '${entityName}' not found in context`,
@@ -4980,6 +5054,19 @@ class context {
             if (isInScope(scope)) scope.others.delete(model);
             else if (isNew) scope.others.add(model);
         }
+    }
+
+    /**
+     * A row is about to be removed. When it was only added and not saved yet,
+     * there is nothing to delete: the next save leaves it out, unless a save
+     * that is running now still inserts it (see _reconcileFlushed).
+     */
+    __noteRemoved(model) {
+        if (model.__state === 'insert') this.__neverSaved.add(model);
+    }
+
+    __isNeverSaved(model) {
+        return model.__state === 'delete' && this.__neverSaved.has(model);
     }
 
     /**

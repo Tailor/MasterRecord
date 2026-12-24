@@ -14,12 +14,14 @@ const RELATIONSHIP_TYPES = {
  * @class DeleteManager
  */
 class DeleteManager {
-    constructor(sqlEngine, entities) {
+    /** @param {Set<object>} [deleted] - the rows this save has deleted already: none is deleted twice */
+    constructor(sqlEngine, entities, deleted = new Set()) {
         if (!sqlEngine) {
             throw new Error('DeleteManager requires a valid SQL engine');
         }
         this._SQLEngine = sqlEngine;
         this._allEntities = entities || [];
+        this._deleted = deleted;
     }
 
     /**
@@ -72,6 +74,7 @@ class DeleteManager {
         if (!entity.__entity) {
             throw new Error('Entity missing __entity metadata');
         }
+        if (this._deleted.has(entity)) return;
 
         await this._deleteLoadedChildren(entity);
 
@@ -97,6 +100,7 @@ class DeleteManager {
         if (ctx && typeof ctx._assertAffected === 'function') {
             ctx._assertAffected(result, entity, 'delete');
         }
+        this._deleted.add(entity);
         this._releaseKeptChildren(entity);
     }
 
@@ -145,9 +149,21 @@ class DeleteManager {
             const relation = entity.__entity[property];
             if (!this._isRelationshipType(relation.type) || relation.cascadeOnDelete === false) continue;
             for (const item of this._loadedChildren(entity, property)) {
-                if (relation.type !== RELATIONSHIP_TYPES.HAS_MANY_THROUGH || this._isLink(entity, property, item)) await this.cascadeDelete(item);
+                const isChild = relation.type === RELATIONSHIP_TYPES.HAS_MANY_THROUGH ? this._isLink(entity, property, item) : !this._hasOtherParent(entity, relation, item);
+                if (isChild) await this.cascadeDelete(item);
             }
         }
+    }
+
+    /**
+     * Was this child given to another parent, or to none, since it was loaded?
+     * Then it is that parent's, and stays.
+     * @private
+     */
+    _hasOtherParent(entity, relation, child) {
+        const link = linkToOwner(entity.__entity, child.__entity, relation);
+        const key = link ? tools.foreignKeyValue(child, link.field) : undefined;
+        return key !== undefined && String(key) !== String(tools.dataValue(entity, tools.getPrimaryKeyObject(entity.__entity)));
     }
 
     /**

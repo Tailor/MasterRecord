@@ -8,7 +8,7 @@
 // PostgreSQL and MySQL; SQLite has none unless told), so escapeLike(text)
 // makes user text match literally: `%${escapeLike(q)}%`.
 
-import tools from '../Tools.js';
+import { textSql } from './literalSql.js';
 
 export const LIKE_FUNCS = Object.freeze(['like', 'ilike', 'not like', 'not ilike']);
 
@@ -26,7 +26,7 @@ export function isLikeFunc(func){
 export function likeSql(col, func, arg, db, quoted = false){
     const f = func.trim().replace(/\s+/g, ' ').toLowerCase();
     const not = f.startsWith('not ') ? 'NOT ' : '';
-    const value = !quoted && (arg === '?' || /^\$\d+$/.test(String(arg))) ? arg : `'${tools.escapeSqlLiteral(String(arg))}'`;
+    const value = !quoted && (arg === '?' || /^\$\d+$/.test(String(arg))) ? arg : textSql(arg, db);
     // MySQL string literals treat backslash as an escape themselves, so one backslash is written '\\'.
     const esc = db === 'mysql' ? "'\\\\'" : "'\\'";
     return f.endsWith('ilike')

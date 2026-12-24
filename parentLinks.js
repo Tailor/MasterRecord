@@ -54,11 +54,10 @@ export function relationOfColumn(def, column) {
 export function linkToOwner(ownerDef, childDef, list) {
     const { parents } = relationsOf(childDef);
     const tph = ownerDef.__tph;
-    const toOwner = parents.filter(r => r.table === ownerDef.__name || (tph && (r.table === tph.typeName || r.table === tph.base)));
+    const toOwner = parents.filter(r => r.table === ownerDef.__name || r.table === ownerDef.__modelName || (tph && (r.table === tph.typeName || r.table === tph.base)));
     const named = toOwner.find(r => r.column === list.foreignKey);
     if (named) return named;
     if (isObject(childDef[list.foreignKey]) && !childDef[list.foreignKey].relationshipType) return { field: list.foreignKey, column: list.foreignKey };
-    // (a table prefix is part of ownerDef.__name, not of the name belongsTo() was given)
     return toOwner[0] || parents.find(r => r.column === list.foreignKey) || null;
 }
 
