@@ -3276,6 +3276,13 @@ class context {
         // NOTE: the second argument to removePrimarykeyandVirtual must be
         // `__entity` (double underscore); `_entity` is undefined and would
         // strip nothing, leaving PK/virtual fields in the SET clause.
+        const put = (row, column, value) => {
+            const set = (given) => { if (tools.hasSlot(row, '_' + column)) tools.setSlot(row, '_' + column, given); else row[column] = given; };
+            const before = this._backingValue(row, column);
+            set(value);
+            unit.undo.push(() => set(before));
+        };
+        const written = [];
         for (const currentModel of entities) {
             unit.sending(currentModel);
             const rowVersionColumn = this._rowVersionColumn(currentModel);
@@ -3312,16 +3319,11 @@ class context {
             // Mirror the atomic `version = version + 1` onto the in-memory
             // entity so its value matches the row and the next save's WHERE
             // uses the new version.
-            if (rowVersionColumn) {
-                const before = this._backingValue(currentModel, rowVersionColumn);
-                const put = (version) => {
-                    if (tools.hasSlot(currentModel, '_' + rowVersionColumn)) tools.setSlot(currentModel, '_' + rowVersionColumn, version);
-                    else currentModel[rowVersionColumn] = version;
-                };
-                put(Number(before || 0) + 1);
-                unit.undo.push(() => put(before));
-            }
+            if (rowVersionColumn) put(currentModel, rowVersionColumn, Number(this._backingValue(currentModel, rowVersionColumn) || 0) + 1);
+            written.push(currentModel);
         }
+        // What the database works out from the new values.
+        await new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link, unit.undo).readBackGenerated(written, put);
 
         // Execute afterSave hooks
         for (const entity of entities) {

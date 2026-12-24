@@ -204,13 +204,15 @@ class InsertManager {
      * rows: one query for the rows of an entity. Engine-agnostic: goes through
      * the context's query builder. A row that a query filter hides is read too.
      * @param {Array<object>} rows - Rows that were inserted, of any entities
+     * @param {(row: object, column: string, value: *) => void} [putComputed] - Gives a row its value. After an UPDATE,
+     *   when only the computed columns have another one
      */
-    async readBackGenerated(rows) {
+    async readBackGenerated(rows, putComputed) {
         const isUnset = (v) => v === undefined || v === null || typeof v === 'function';
         const byEntity = new Map();
         for (const row of rows) {
             const def = row.__entity;
-            const columns = generatedColumns(def).filter(k => def[k].computedSql || isUnset(tools.dataValue(row, k)));
+            const columns = generatedColumns(def).filter(k => def[k].computedSql || (!putComputed && isUnset(tools.dataValue(row, k))));
             const keys = tools.primaryKeys(def).map(k => tools.dataValue(row, k));
             const dbset = row.__context && def.__name ? row.__context[def.__name] : null;
             if (columns.length === 0 || keys.length === 0 || keys.some(isUnset) || !dbset || typeof dbset.asNoTracking !== 'function') continue;
@@ -232,6 +234,7 @@ class InsertManager {
                     if (!found) continue;
                     for (const col of columns) {
                         if (found[col] === undefined) continue;
+                        if (putComputed) { putComputed(row, col, found[col]); continue; }
                         if (!def[col].computedSql && !isUnset(tools.dataValue(row, col))) continue;    // given while the default was read
                         row[col] = found[col];
                         noteGiven(row, col);
