@@ -161,7 +161,7 @@ The version in brackets is the one a method came in, from 1.33 on.
 | `db.rowVersion()` / `db.concurrencyToken()` (model builder) | `IsRowVersion` / `IsConcurrencyToken` | Optimistic concurrency (throws `ConcurrencyError`) |
 | `db.belongsTo(...).onDelete('cascade'\|'restrict'\|'setNull'\|'noAction')` / `.excludeForeignKeyFromMigrations()` | `OnDelete` / EF 11 | FK constraint behavior |
 | `db.defaultSql('CURRENT_TIMESTAMP')` | `HasDefaultValueSql` | Database-side default expression (read back after insert) |
-| `db.computed('expr', { stored: true })` | `HasComputedColumnSql` | `GENERATED ALWAYS AS (expr) STORED\|VIRTUAL`; never written, read back after insert |
+| `db.computed('expr', { stored: true })` | `HasComputedColumnSql` | `GENERATED ALWAYS AS (expr) STORED\|VIRTUAL`; never written, read back after a save |
 | `db.check('qty >= 0', 'CK_name')` | `HasCheckConstraint` | Column CHECK constraint |
 | `db.owned(Address)` / `db.owned()` | `OwnsOne().ToJson()` / `ComplexProperty` | JSON column, hydrated class on read, nested mutations detected at save |
 | `db.manyToMany('Tag', { through?, foreignKey?, otherKey? })` | `HasMany().WithMany()` (skip navigation) | Implicit join entity (`PostTag`) synthesized by the context. Deleting a post deletes its links, never the tags (1.59.0; before, the tags went too when they were loaded) |

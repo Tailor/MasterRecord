@@ -2604,7 +2604,7 @@ class context {
         const assign = (columns, parent) => {
             const type = primaryKeyType(parent);
             for (const col of columns) {
-                if (type && col.type !== type) col.type = type;
+                for (const column of [col, col.__keyColumn]) if (column && type && column.type !== type) column.type = type;
                 if (parent.__name === col.foreignTable) delete col.parentTable; else col.parentTable = parent.__name;
             }
         };

@@ -22,6 +22,9 @@ Tested on SQLite, PostgreSQL 16 and MySQL 8.4: each repair has a test that fails
 | `min()` and `max()` of a text, booleans in `groupBy()`, averages on MySQL, sums larger than an integer on PostgreSQL | a number or `NaN`, 0 and 1, four decimals, an error | the text, `true` and `false`, every decimal, the sum |
 | A `bigint()` above 2^53, on SQLite and MySQL | the nearest number that JavaScript has | the value as it is |
 | `computed()` and `defaultSql()` values after the save of several rows | only the save of one row had them | every row has them |
+| `computed()` values after the save of a changed row | the old value stayed in memory | the new one |
+| `belongsTo().primary()`, a row whose key is that of its parent | an insert failed on PostgreSQL, and no row could be read on SQLite and MySQL | works, also as one part of a key |
+| The column of a relation by its own name, `team_id`, in `pluck()`, `thenBy()`, `max()` and the like, `groupBy()`, `pick()`, `join()`, `executeUpdate()` and `upsert()` | an error, unless the class declares it too | works |
 | A `manyToMany()` link that is made and taken away before the save, or the other way round | written anyway, or refused as a duplicate | the last word counts |
 | `count(condition)`, and `count()` after `raw()` | a wrong number: the condition was left out | counts the rows that the condition matches, or the rows of your SQL |
 | `last()` and `bulkDelete()` with a composite key | looked at its first column only: `bulkDelete()` removed other rows too | `last()` sorts by all of it. `bulkDelete()` is an error that names `executeDelete()` |
@@ -31,13 +34,15 @@ Tested on SQLite, PostgreSQL 16 and MySQL 8.4: each repair has a test that fails
 | Rows that come with their own keys, saved several at once on MySQL | got the wrong keys in memory | keep theirs |
 | A `tablePrefix` with a key of text, `manyToMany()`, `hasManyThrough()`, a query filter or a composite index | was not found, or left out without a word | works |
 | Seeds: of a type that extends another one, `when()` and `upsert()` after a second `seed()`, and a `seedFactory()` | the row was one of the base type, other rows were marked, and every `add-migration` found new ones | each has its type, its own rows and stays the same |
-| A PostgreSQL user who may use a schema but not make one | could not connect | connects |
+| A PostgreSQL user who may use a schema but not make one | could not connect | connects, and may make tables in it |
 
 **Migrations**
 
 | | Before | Now |
 |---|---|---|
 | A `belongsTo()` that comes to a table that exists, goes from it, or gets another `onDelete` | the column changed and the foreign key did not. A column that the class still declares kept its foreign key | the foreign key and its index come and go too. `addForeignKey()` and `dropForeignKey()` work on SQLite |
+| The foreign key of a `belongsTo()` in a context with a `tablePrefix`, or to a type that extends another one | named a table that does not exist: SQLite refused every row, PostgreSQL and MySQL the table | points at the table that keeps the parent |
+| `stopCascadeOnDelete()` that comes to a `hasMany()` or `hasOne()`, or goes from it | "No changes detected" | the foreign key follows |
 | A `string()` that gets a length, or another one | "No changes detected" | the column follows |
 | A composite index that gets other columns, another order, `unique` or `where` under the same name | "No changes detected" | it is made again, and `down()` brings the old one back |
 | A class that is no longer in the context | nothing was said | `add-migration` names it and writes the `dropTable()` in a comment |
