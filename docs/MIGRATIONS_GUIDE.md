@@ -451,6 +451,13 @@ class AddIndexes extends masterrecord.schema {
 export default AddIndexes;
 ```
 
+**Dropping a column that has an index.** `dropColumn()` takes the column's indexes along, and so does a unique index over that column and others (1.59.0 on MySQL).
+`add-migration` writes the `dropIndex()` before the `dropColumn()`; in a migration of an older version it comes after it, which works too. `dropIndex()` and
+`dropCompositeIndex()` skip an index that is gone.
+
+MySQL needs an index for every foreign key. When you drop the last one that a foreign key can use, it first gets an index with the name of the foreign key (1.59.0).
+Before, MySQL refused: `Cannot drop index … needed in a foreign key constraint`.
+
 For an index over a part of the rows, such as one default per scope, see [Partial indexes](#partial-indexes-a-declarative-where-1430).
 
 ### Removing a migration (EF `migrations remove`)
@@ -469,7 +476,7 @@ The snapshot goes back to what it was before the migration, so the next `add-mig
 Migrations are designed to fail loudly and be observable — there are no silent no-ops:
 
 - **Generated migrations are self-contained.** `add-migration` bakes the full column spec into each `addColumn`/`dropColumn` (`await this.addColumn({ tableName, name, type, … })`), so a migration replays deterministically on every database regardless of how far the committed snapshot has advanced.
-- **Idempotent column ops.** `addColumn` skips if the column already exists (symmetric with `dropColumn`'s skip-if-gone and `createTable`'s `IF NOT EXISTS`), so re-running a migration — or applying one to a database that already has part of the schema — is safe. The existence check uses live introspection, which throws on a real error, so a genuine failure still aborts loudly.
+- **Idempotent column ops.** `addColumn` skips if the column already exists (symmetric with `dropColumn`'s skip-if-gone and `createTable`'s `IF NOT EXISTS`), so re-running a migration — or applying one to a database that already has part of the schema — is safe. The existence check uses live introspection, which throws on a real error, so a genuine failure still aborts loudly. `dropIndex` and `dropCompositeIndex` skip an index that is gone (on MySQL since 1.59.0).
 - **`down()` undoes the indexes too.** The generated `down()` drops the indexes that `up()` made and makes those again that it dropped (1.55.0).
 - **Loud failures.** `addColumn`/`dropColumn`/`alterColumn`/`dropNotNull` and the index operations throw on an incomplete operand or a context with no database; introspection (`tableExists`/`getTableInfo`) throws on a real error instead of masquerading as “table absent”; MySQL throws on partial-index `where`. A failed step aborts the migration rather than marking it applied.
 - **Observable DDL.** Every statement run by a migration is logged as `[masterrecord:migration] …`, **including in production**. Set `MR_SILENT_MIGRATIONS=true` to suppress it.

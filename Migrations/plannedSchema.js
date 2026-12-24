@@ -194,6 +194,7 @@ export class PlannedSchema {
             // `from`: where the database has the column, whatever the script calls it by now.
             columns: (await this._engine.getTableInfo(String(name))).map(c => ({ ...c, from: { table: String(name), column: c.name } })),
             indexes: await this._facade.listIndexes(String(name)),
+            foreignKeys: this.dialect === 'mysql' ? await this._engine.getForeignKeys(String(name)) : [],
         };
         this._tables.set(key, table);
         return table;
@@ -259,7 +260,7 @@ export class PlannedSchema {
         r.take('IF', 'NOT', 'EXISTS');
         const name = r.name();
         if (!name || await this._table(name)) return;
-        const table = { name, made: true, changed: true, columns: [], indexes: [] };
+        const table = { name, made: true, changed: true, columns: [], indexes: [], foreignKeys: [] };
         this._tables.set(this._key(name), table);
         if (r.take('USING')) return;                              // a virtual table
         if (r.take('LIKE')) {
@@ -336,6 +337,11 @@ export class PlannedSchema {
             const column = this._column(table, from);
             if (r.take('TO')) this._renameColumn(table, column, r.name());
         } else if (r.take('ADD')) {
+            if (r.take('CONSTRAINT')) {
+                const name = r.name();
+                if (r.take('FOREIGN', 'KEY')) table.foreignKeys.push({ name, column: r.on(r.group() || []).name() });
+                return;
+            }
             const unique = r.take('UNIQUE');
             r.skip('FULLTEXT', 'SPATIAL');
             if (r.take('INDEX') || r.take('KEY')) { const name = r.name(); return this._addIndex(table, name, unique, r); }
@@ -344,6 +350,7 @@ export class PlannedSchema {
             const column = columnFrom(r);
             if (column.name && !this._column(table, column.name)) table.columns.push(column);
         } else if (r.take('DROP')) {
+            if (r.take('FOREIGN', 'KEY') || r.take('CONSTRAINT')) { const name = r.name(); table.foreignKeys = table.foreignKeys.filter(k => k.name !== name); return; }
             if (r.take('INDEX') || r.take('KEY')) { const name = r.name(); table.indexes = table.indexes.filter(i => i.name !== name); return; }
             if (!r.take('COLUMN') && isWord(r.next, ...NO_COLUMN)) return;
             r.take('IF', 'EXISTS');
@@ -381,6 +388,7 @@ export class PlannedSchema {
             index.columns = index.columns.map(c => (c === column.name ? name : c));
             index.keys = index.keys.map(k => (k.column === column.name ? { ...k, column: name } : k));
         }
+        for (const key of table.foreignKeys) if (key.column === column.name) key.column = name;
         column.name = name;
     }
 
@@ -397,6 +405,12 @@ export class PlannedSchema {
         await this._followed;
         const table = await this._table(name);
         return table ? table.columns.map(({ definition: _definition, from: _from, ...column }) => column) : [];
+    }
+
+    /** Of MySQL only: elsewhere nobody asks. */
+    async getForeignKeys(name) {
+        await this._followed;
+        return ((await this._table(name))?.foreignKeys || []).map(key => ({ ...key }));
     }
 
     async listTables() {
@@ -498,6 +512,7 @@ function plannedEngine(plan, engine, write) {
     planned.planned = plan;
     planned.tableExists = (name) => plan.tableExists(name);
     planned.getTableInfo = (name) => plan.getTableInfo(name);
+    planned.getForeignKeys = (name) => plan.getForeignKeys(name);
     planned._execute = put;
     planned._executeUnprepared = async (sql) => put(sql);
     planned.query = async (sql, params) => {

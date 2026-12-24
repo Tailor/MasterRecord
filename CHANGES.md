@@ -12,6 +12,31 @@ Tested on SQLite (journal modes `delete` and `wal`), PostgreSQL 16 and MySQL 8.4
 - **Call it before the first read of the transaction.** After a read SQLite still cannot wait. `transaction(fn, { lock: 'immediate' })` takes the lock at the start and always waits. The guide says so now.
 - A table that does not exist gives the same error as before. If the first table of the list exists and a later one does not, the write lock is already taken by then, and stays until the transaction ends.
 
+## v1.59.0 — dropping an indexed column on MySQL, and deleting a row with many-to-many links
+
+Both were tested on SQLite, PostgreSQL 16 and MySQL 8.4.
+
+**Fixed: deleting a row deleted the rows it was linked to.** This happened when a `manyToMany()` or `hasManyThrough()` relation was loaded, on every database:
+
+```js
+const post = await ctx.Post.include(p => p.tags).where(p => p.id == $$, 1).single();
+await post.delete();      // before: deleted the post and its tags, also for other posts. Now: the post and its links
+```
+
+**Fixed: migrations that drop a column with an index**
+
+| | Before | Now |
+|---|---|---|
+| `update-database` with a generated migration that drops an indexed column, on MySQL | failed: `Can't DROP 'idx_…'` | works, also with a migration that an older version generated |
+| The same for a column in a unique index with other columns, on MySQL | failed when the other values repeat: `Duplicate entry` | the index goes with the column, as on SQLite and PostgreSQL |
+| Dropping the last index that a foreign key can use, on MySQL. Often in `down()` | failed: `needed in a foreign key constraint` | the foreign key first gets an index of its own |
+| A new index with the name of one that goes, on every database | was made and dropped again, without a word | stays |
+
+**Changed: look at these before you update**
+- On MySQL, `dropIndex()` and `dropCompositeIndex()` skip an index that does not exist and log that. Before, they threw. SQLite and PostgreSQL always skipped it.
+- If a migration failed halfway on MySQL because of this, update and run `update-database` again. Columns and indexes that are gone are skipped. An index that the same migration already made is not: drop it first (`Duplicate key name`).
+- Migrations that were applied are not changed. If one of them moved the name of an index to another column, look whether the table has that index: `await ctx.database.listIndexes('User')`.
+
 ## v1.58.0 — the older faults that were left
 
 All of it was tested on SQLite, PostgreSQL 16 and MySQL 8.4.
@@ -553,7 +578,6 @@ to the connection; transaction control is never failed.
 **Tests:** new `test/integration/introspection-locks.test.js` (31 cases: every API above on SQLite, PostgreSQL 16 and
 MySQL 8.4, plus statement classification). The full suite passes on all three engines.
 
-
 ## v1.42.0 — row guards; transaction isolation and SQLite's write lock; binary values; closing a SQLite file
 
 **New: `createGuard()` / `dropGuard()` refuse writes declaratively (row guards).**
@@ -948,7 +972,6 @@ around it with raw SQL (CodeBook `skillComposition.js`, OpenBook `agentConfigura
   PostgreSQL when `MR_TEST_MYSQL_URL` / `MR_TEST_PG_URL` are set: `||` in `where()` and `and()`, with
   `count()`, parenthesised groups, `.any()` in `and()` listed/counted/grouped, a comma value, and null
   checks. On 1.32.4 against PostgreSQL 16, five of its tests fail; with this release all pass.
-
 
 **Fix: any `$$` string containing a comma was split into an IN-list, even with `==`.**
 `where('c => c.name == $$', 'Acme, Inc.')` became `name = ?, ?` and failed with "Too many parameter

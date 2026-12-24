@@ -1764,6 +1764,14 @@ const user = await db.User.findById(1);
 await user.delete();  // ✅ Also deletes related Posts automatically
 ```
 
+With `manyToMany()` and `hasManyThrough()` only the links go, the rows of the join table. The rows on the other side stay:
+
+```javascript
+const post = await db.Post.findById(1);
+await post.tags;      // loaded or not, it makes no difference (before 1.59.0, loaded tags were deleted)
+await post.delete();  // deletes the post and its links; every tag stays
+```
+
 ### .reload()
 
 Refresh an entity from the database, discarding any unsaved changes.
