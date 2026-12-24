@@ -429,6 +429,12 @@ class MySQLEngine {
         }
     }
 
+    /** Introspection: the foreign keys of a table that have one column, { name, column }. */
+    async getForeignKeys(tableName) {
+        const sql = `SELECT CONSTRAINT_NAME as name, MIN(COLUMN_NAME) as col FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL GROUP BY CONSTRAINT_NAME HAVING COUNT(*) = 1`;
+        return (await this._runWithParams(sql, [tableName])).map(r => ({ name: r.name, column: r.col }));
+    }
+
     /**
      * Build complete SELECT query
      */

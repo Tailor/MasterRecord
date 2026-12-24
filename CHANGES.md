@@ -1,6 +1,6 @@
 # MasterRecord Changelog
 
-## v1.59.0 — the newest packages
+## v1.60.0 — the newest packages
 
 Nothing to change in an app. The whole suite passes on SQLite, PostgreSQL 16 and MySQL 8.4.
 
@@ -12,6 +12,31 @@ Nothing to change in an app. The whole suite passes on SQLite, PostgreSQL 16 and
 | `mysql2`, `pg` | 3.25, 8.22 | 3.27, 8.23.1 |
 
 `glob` 15 lists files in another order than 14. Migrations are sorted by the time in their name wherever they are read, so they run in the same order as before.
+## v1.59.0 — dropping an indexed column on MySQL, and deleting a row with many-to-many links
+
+Both were tested on SQLite, PostgreSQL 16 and MySQL 8.4.
+
+**Fixed: deleting a row deleted the rows it was linked to.** This happened when a `manyToMany()` or `hasManyThrough()` relation was loaded, on every database:
+
+```js
+const post = await ctx.Post.include(p => p.tags).where(p => p.id == $$, 1).single();
+await post.delete();      // before: deleted the post and its tags, also for other posts. Now: the post and its links
+```
+
+**Fixed: migrations that drop a column with an index**
+
+| | Before | Now |
+|---|---|---|
+| `update-database` with a generated migration that drops an indexed column, on MySQL | failed: `Can't DROP 'idx_…'` | works, also with a migration that an older version generated |
+| The same for a column in a unique index with other columns, on MySQL | failed when the other values repeat: `Duplicate entry` | the index goes with the column, as on SQLite and PostgreSQL |
+| Dropping the last index that a foreign key can use, on MySQL. Often in `down()` | failed: `needed in a foreign key constraint` | the foreign key first gets an index of its own |
+| A new index with the name of one that goes, on every database | was made and dropped again, without a word | stays |
+
+**Changed: look at these before you update**
+- On MySQL, `dropIndex()` and `dropCompositeIndex()` skip an index that does not exist and log that. Before, they threw. SQLite and PostgreSQL always skipped it.
+- If a migration failed halfway on MySQL because of this, update and run `update-database` again. Columns and indexes that are gone are skipped. An index that the same migration already made is not: drop it first (`Duplicate key name`).
+- Migrations that were applied are not changed. If one of them moved the name of an index to another column, look whether the table has that index: `await ctx.database.listIndexes('User')`.
+
 ## v1.58.0 — the older faults that were left
 
 All of it was tested on SQLite, PostgreSQL 16 and MySQL 8.4.

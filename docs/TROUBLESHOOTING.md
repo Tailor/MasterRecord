@@ -324,6 +324,7 @@ This pattern is consistent throughout MasterRecord and applies to all relationsh
 |---|---|
 | `duplicate column name: author_id` | Before 1.55.0, a class that declares `author_id` and also `belongsTo('Author', 'author_id')` got the column twice. Now it is one column, as `author_id` declares it |
 | `Cannot add a NOT NULL column with default value NULL` | `addColumn()` without `nullable: true` makes a NOT NULL column, and the table has rows. Add `nullable: true` or a `default` |
+| `Can't DROP 'idx_…'; check that column/key exists` | MySQL, before 1.59.0: the migration drops a column and then its index, which went with the column. Update masterrecord and run `update-database` again. If it then says `Duplicate key name`, drop that index first: the failed run made it already |
 | A unique index with `where` refuses rows it should allow | Before 1.55.0, `createTable()` made an index declared on the context or the class without its `where`. The table keeps that index until a migration drops it and makes it again. See [Partial indexes](./MIGRATIONS_GUIDE.md#partial-indexes-a-declarative-where-1430) |
 
 ---

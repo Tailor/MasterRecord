@@ -76,6 +76,10 @@ const steps = (eng) => {
                 assert.equal(await this.context.database.tableExists('SfRoom'), false);
                 await this.createIndex({ tableName: 'SfSpace', columnName: 'name', indexName: 'ix_sf_name' });
                 assert.ok((await this.context.database.listIndexes('SfSpace')).some(i => i.name === 'ix_sf_name'));
+                // MySQL: a foreign key that the script made needs an index before its last one goes.
+                await this.createIndex({ tableName: 'SfDesk', columnName: 'room_id', indexName: 'ix_sf_room' });
+                for (let i = 0; i < 2; i++) await this.dropIndex({ tableName: 'SfDesk', columnName: 'room_id', indexName: 'ix_sf_room' });
+                assert.ok((await this.context.database.listIndexes('SfDesk')).every(i => i.name !== 'ix_sf_room'));
             }
             async down() { await this.renameTable({ tableName: 'SfSpace', newName: 'SfRoom' }); }
         },
