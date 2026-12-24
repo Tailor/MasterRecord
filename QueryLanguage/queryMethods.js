@@ -743,6 +743,9 @@ class queryMethods extends QueryChain {
                 const { sql, params } = upsertSql(db, this.__entity.__name, cols.map(c => c.column), values.slice(i, i + perBatch), conflict, updates);
                 written += eng.affectedRows(await eng._runWithParams(sql, params));
             }
+            // Rows that came with their own ids: the next row without one must not get an id that is taken, as after insert().
+            const numbered = ctx.isPostgres && cols.find((c, i) => c.f.auto === true && values.some(row => row[i] !== null));
+            if (numbered) await eng._advanceSequence(this.__entity.__name, numbered.column);
             return written;
         });
     }
