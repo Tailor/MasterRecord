@@ -280,7 +280,9 @@ await this.dropForeignKey({ tableName: 'Post', column: 'author_id', withIndex: t
 - A column that is missing comes, with its default, its foreign key and its indexes.
 - A column that is there gets the default of the class and is optional or required as the class says. The rows without a value get the default first. When a row still has none, PostgreSQL leaves the column
   optional and says so in the log, SQLite writes `0` or an empty text, and MySQL stops with an error.
-- The type changes on SQLite, and on MySQL when something else about the column changes too. PostgreSQL keeps it. Use `alterColumn()` for a type.
+- The type changes on SQLite, and on MySQL when something else about the column changes too. PostgreSQL keeps it, and a column whose
+  type cannot hold the default of the class gets none: the log says so. Use `alterColumn()` for a type.
+- A default that the class does not have goes.
 - A column that the class does not have stays, with its values. Before 1.61.0 SQLite dropped it when it had to make the table again.
 - Rules, indexes and foreign keys of columns that are there stay as they are, and so does the expression of a computed column.
 
