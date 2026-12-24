@@ -5,7 +5,7 @@
 /**
  * @param {{fn:string, column:string|null, distinct?:boolean, when?:Array<{column:string, value:any}>}} a
  * @param {(c: string) => string} col     a column, qualified and quoted
- * @param {(v: any) => string} place      adds a parameter, returns its placeholder
+ * @param {(v: any, c: string) => string} place  adds a parameter that column c is compared with, returns its placeholder
  * @param {(c: string) => string} [of]    the column that is aggregated, when it needs a cast
  */
 export function aggregateSql(a, col, place, of = col){
@@ -14,8 +14,8 @@ export function aggregateSql(a, col, place, of = col){
     if(!a.when || !a.when.length) return `${a.fn}(${distinct}${target || '*'})`;
     const cond = a.when.map(w => {
         if(w.value === null) return `${col(w.column)} IS NULL`;
-        if(Array.isArray(w.value)) return `${col(w.column)} IN (${w.value.map(place).join(', ')})`;
-        return `${col(w.column)} = ${place(w.value)}`;
+        if(Array.isArray(w.value)) return `${col(w.column)} IN (${w.value.map(v => place(v, w.column)).join(', ')})`;
+        return `${col(w.column)} = ${place(w.value, w.column)}`;
     }).join(' AND ');
     return `${a.fn}(${distinct}CASE WHEN ${cond} THEN ${target || '1'} END)`;
 }
