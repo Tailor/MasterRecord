@@ -1743,8 +1743,10 @@ class context {
         // The derived type's columns live on the root now.
         this.#resolveBelongsToTypes(rootDef);
         this.#synthesizeJoinEntities(rootDef);
+        // A seed is written as it is: the row has to name its type.
+        const typed = (row) => ({ ...row, [rootDef.__tph.column]: row[rootDef.__tph.column] ?? value });
         const chain = {
-            seed: (data) => this.#addSeedData(table, data),
+            seed: (data) => this.#addSeedData(table, Array.isArray(data) ? data.map(typed) : typed(data), typed),
             queryFilter: (...a) => { this.queryFilter(model.name, ...a); return chain; },
         };
         return chain;
@@ -2711,9 +2713,10 @@ class context {
      * @private
      * @param {string} tableName - Table name
      * @param {object|Array<object>} data - Seed data (single object or array)
+     * @param {Function} [typed] - Gives a row of a derived type its discriminator
      * @returns {object} Chainable object with seed() method
      */
-    #addSeedData(tableName, data) {
+    #addSeedData(tableName, data, typed = (row) => row) {
         // Initialize seed data storage if not exists
         if (!this.__contextSeedData) {
             this.__contextSeedData = {};
@@ -2785,32 +2788,28 @@ class context {
         }
 
         // Upsert each record by primary key
-        records.forEach(newRecord => {
+        const batch = records.map(newRecord => {
             const pkValue = newRecord[primaryKey];
             if (pkValue !== undefined) {
                 // Find existing record with same primary key
                 const existingIndex = existingData.findIndex(r => r[primaryKey] === pkValue);
                 if (existingIndex !== -1) {
                     // Update existing record (merge properties)
-                    existingData[existingIndex] = { ...existingData[existingIndex], ...newRecord };
-                } else {
-                    // Insert new record
-                    existingData.push(newRecord);
+                    return existingData[existingIndex] = { ...existingData[existingIndex], ...newRecord };
                 }
-            } else {
-                // No primary key value - just append (insert semantics)
-                existingData.push(newRecord);
             }
+            // A new record, or one without a primary key value: append (insert semantics)
+            existingData.push(newRecord);
+            return newRecord;
         });
 
         // Return chainable object with seed(), when(), seedFactory(), and upsert() methods
         const chainable = {
-            seed: (moreData) => this.#addSeedData(tableName, moreData),
-            seedFactory: (count, generator) => this.#seedFactory(tableName, count, generator),
+            seed: (moreData) => this.#addSeedData(tableName, Array.isArray(moreData) ? moreData.map(typed) : typed(moreData), typed),
+            seedFactory: (count, generator) => this.#seedFactory(tableName, count, generator, typed),
             when: (...envs) => {
                 // Mark last batch of records with environment condition
-                const lastBatch = this.__contextSeedData[tableName].slice(-records.length);
-                lastBatch.forEach(r => {
+                batch.forEach(r => {
                     r.__seedEnv = {
                         conditions: envs,
                         strategy: 'generation-time'
@@ -2820,8 +2819,7 @@ class context {
             },
             upsert: (options = {}) => {
                 // Mark last batch of records with upsert strategy
-                const lastBatch = this.__contextSeedData[tableName].slice(-records.length);
-                lastBatch.forEach(r => {
+                batch.forEach(r => {
                     r.__seedStrategy = {
                         type: 'upsert',
                         conflictKey: options.conflictKey || 'primaryKey',
@@ -2841,9 +2839,10 @@ class context {
      * @param {string} tableName - Table name
      * @param {number} count - Number of records to generate
      * @param {Function} generator - Function that takes index and returns record object
+     * @param {Function} typed - Gives a row of a derived type its discriminator
      * @returns {object} Chainable object
      */
-    #seedFactory(tableName, count, generator) {
+    #seedFactory(tableName, count, generator, typed) {
         if (typeof generator !== 'function') {
             throw new Error('seedFactory requires a generator function as the second parameter');
         }
@@ -2862,15 +2861,14 @@ class context {
             // Mark as factory-generated
             record.__seedMeta = {
                 generated: true,
-                index: i,
-                generatedAt: Date.now()
+                index: i
             };
 
             return record;
         });
 
         // Add generated records using the existing #addSeedData method
-        return this.#addSeedData(tableName, records);
+        return this.#addSeedData(tableName, records.map(typed), typed);
     }
 
     /**
