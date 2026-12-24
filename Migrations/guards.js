@@ -185,6 +185,19 @@ export function conditionSql(c, dialect, row = 'NEW') {
     return walk(c);
 }
 
+/**
+ * A checked condition with its columns under the names that `called(tableName, name)` gives them;
+ * tableName is null for a column of the row itself.
+ */
+export function withColumns(c, called) {
+    if (c === true) return c;
+    if ('column' in c) return { ...c, column: called(null, c.column) };
+    if ('not' in c) return { not: withColumns(c.not, called) };
+    const [[key, value]] = Object.entries(c);
+    if (Array.isArray(value)) return { [key]: value.map(one => withColumns(one, called)) };
+    return { [key]: { ...value, match: Object.fromEntries(Object.entries(value.match).map(([theirs, mine]) => [called(value.tableName, theirs), called(null, mine)])) } };
+}
+
 /** Statements that drop a guard (and any trigger an earlier createGuard of that name made). */
 export function dropGuardStatements(spec, dialect) {
     const d = DIALECTS[dialect];

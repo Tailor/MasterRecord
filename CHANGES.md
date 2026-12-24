@@ -1,6 +1,6 @@
 # MasterRecord Changelog
 
-## v1.60.3 — generated migrations that change a rule, a computed value or a type
+## v1.60.3 — generated migrations that change a rule, a default, a computed value, a type or what is unique
 
 Tested on SQLite, PostgreSQL 16 and MySQL 8.4: up, down, the script and a new database.
 
@@ -13,7 +13,13 @@ Tested on SQLite, PostgreSQL 16 and MySQL 8.4: up, down, the script and a new da
 | A `check()` that changes | the migration ran and the table kept the old rule, on every database | the new rule takes its place, and `down()` puts the old one back |
 | A `computed()` whose expression changes | only MySQL followed. SQLite and PostgreSQL kept the old one | every database follows, and works the values out again |
 | A `check()` or `computed()` that comes to a column that is there, or goes from it | `add-migration` found no changes | it writes them |
+| A `default()` or `defaultSql()` that comes to a column that is there, or goes from it | `add-migration` found no changes. When another change took the default along, PostgreSQL kept it | it writes them, and every database follows. Rows that are there keep their values |
+| A `unique()` that comes to a column that is there | on PostgreSQL the migration ran and the column was not unique | it is. When a value is in more than one row, the migration stops, says which column it is, and changes no row |
+| A `unique()` that goes | the column stayed unique on PostgreSQL and MySQL | it no longer is |
+| A `unique()` column that goes, on SQLite | failed: `cannot drop UNIQUE column`. And `down()` could not bring one back | works |
 | A `unique()` column that gets another type, on MySQL | one more unique index each time: `email`, `email_2` | the one it has |
+| A new database, with a full-text index or a guard over a column that a later migration drops or renames | failed: the index on PostgreSQL and MySQL, the guard on MySQL. On the other databases they came, and refused every row until a migration took them away | works. The index comes over the columns that stay, and a guard that cannot do without the column is skipped. The log says so |
+| A [script](docs/MIGRATIONS_GUIDE.md#migration-commands) for SQLite that makes a table again, when a row does not fit the new one | the `sqlite3` shell went on after the error, up to the statement that drops the old table, and its rows were gone | the table is as it was |
 | `down()` of a migration that gives a column another type, on SQLite | the column kept the new type | it gets the old one back |
 
 **New: `addCheck()` and `dropCheck()`** change the rules of a table that exists, on every database. `add-migration` writes them. A rule without a name is found by what it says: its columns, values and comparisons, and their order.
@@ -28,7 +34,11 @@ A wrong column name is an error as before, and on SQLite `alterColumn()` now say
 **Look at these before you update**
 - **Migrations that are there already do not change.** Where one changed a `check()`, or a `computed()` on SQLite and PostgreSQL, the database still has the old one. [How to repair that](docs/MIGRATIONS_GUIDE.md#what-older-versions-left-out).
 - **A new rule is an error when a row breaks it.** Correct the rows first, in the same migration if you like.
-- **`alterColumn()` on SQLite now does what you pass**, as on MySQL and PostgreSQL. Before, it made the whole table again from the class. A migration of your own that leaves out `default` or `defaultSql` takes that from the column. When you pass only the name and the type, without `nullable`, it is still the class that counts.
+- **The next `add-migration` may find a `default()` that came to a class or went from it earlier.** Until now it did not see one that came or went by itself. What to do: run `add-migration` once right after the update, before you change a class, so that it gets a migration of its own. Read it, keep it and run it like any other. It changes what new rows get, and no row that is there. When it says "No changes detected", there was none to find.
+- **It does not find one when a migration for something else came after it.** Then the column still has no default, or the old one, in databases that were there. [How to repair that](docs/MIGRATIONS_GUIDE.md#what-older-versions-left-out).
+- **`unique` in `alterColumn()` now does what it says on every database**, also in a migration that is there already and has not run yet. On PostgreSQL a `unique()` that came with an older version is still missing where the migration has run; so is one that went still there, on PostgreSQL and MySQL. [How to repair that](docs/MIGRATIONS_GUIDE.md#what-older-versions-left-out).
+- **`alterColumn()` on SQLite now does what you pass**, as on MySQL and PostgreSQL. Before, it made the whole table again from the class. When you pass only the name and the type, without `nullable`, it is still the class that counts.
+- A migration of your own that leaves out `default` or `defaultSql` in `alterColumn()` takes the default away, on SQLite and now on PostgreSQL too. MySQL always did.
 - On PostgreSQL a computed column whose expression changes is dropped and added again, for PostgreSQL 16 cannot change it. It becomes the last column of its table. Its indexes, rules and foreign keys come back with it; a view that uses it stops the migration.
 - On MySQL, databases where a `unique()` column got another type have indexes such as `email_2`. They do no harm but cost time at every save: `await this.dropIndex({ tableName: 'User', indexName: 'email_2' })`.
 

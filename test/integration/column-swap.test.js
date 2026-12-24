@@ -8,15 +8,10 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { context, engines } from './tables.js';
-import schema from '../../Migrations/schema.js';
-import Migrator from '../../Migrations/Migrator.js';
-import MigrationsAssembly from '../../Migrations/MigrationsAssembly.js';
+import { runner, runScript } from './migrationRunner.js';
 import { columnChanges, otherWords } from '../../Migrations/columnChanges.js';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
 const TABLES = ['CsItem', '_masterrecord_migrations'];
 const table = (columns) => ({
     __name: 'CsItem', id: { name: 'id', type: 'integer', primary: true, auto: true, nullable: false }, title: { name: 'title', type: 'string', nullable: true },
@@ -179,40 +174,31 @@ for (const eng of engines('column-swap')) {
         const drop = async () => { for (const name of TABLES) await db.execute(`DROP TABLE IF EXISTS ${q(name)}`); };
         await drop();
         t.after(drop);
-        /** A runner of its own, as each command and each start of an app has. `made`: what createTable() finds in the class. */
-        const runner = (made) => {
-            const migrations = [async function up() { await this.createTable(table(made)); }, ...steps].map(up => { class Step extends schema {} Step.prototype.up = up; return Step; });
-            const files = migrations.map((_, i) => path.join(here, `${1700000000001 + i}_Step${i + 1}_migration.js`));
-            return new Migrator({
-                context: db, contextCtor: CsContext, tableObj: {}, migrationsAssembly: new MigrationsAssembly({ files }),
-                historyRepository: db.database.historyRepository, databaseCreator: db.database.databaseCreator,
-                loadMigration: async (file) => migrations[files.indexOf(file)],
-            });
-        };
-        const runScript = async (sql) => { for (const s of sql.split(/;\s*\n/).map(s => s.split('\n').filter(l => !l.startsWith('--')).join('\n').trim()).filter(Boolean)) await db.execute(s); };
+        /** `made`: what createTable() finds in the class. */
+        const migrator = (made) => runner(db, [async function up() { await this.createTable(table(made)); }, ...steps]);
         const look = async (when) => {
             const columns = (await db._SQLEngine.getTableInfo('CsItem')).map(c => [c.name, /int/i.test(c.type || c.data_type) ? 'integer' : 'string']).sort();
             assert.deepEqual(columns, Object.entries({ id: 'integer', title: 'string', ...today }).map(([name, type]) => [name, type.type || type]).sort(), `${when}: the columns`);
             assert.deepEqual((await db.database.listIndexes('CsItem')).filter(i => /^idx_/.test(i.name)).map(i => `${i.name}(${i.columns})`), indexes, `${when}: the indexes`);
             return (await db.query(`SELECT * FROM ${q('CsItem')} ORDER BY id`)).map(({ id: _id, title, ...rest }) => { assert.equal(title, 'a'); return rest; });
         };
-        const filled = async () => { await drop(); await runner(old).migrate('Step1'); await db.execute(`INSERT INTO ${q('CsItem')} (title, amount) VALUES ('a', 5)`); };
+        const filled = async () => { await drop(); await migrator(old).migrate('Step1'); await db.execute(`INSERT INTO ${q('CsItem')} (title, amount) VALUES ('a', 5)`); };
 
         const fresh = added ? [added === true ? row : added] : [];
         await filled();
-        await runner(today).migrate();
+        await migrator(today).migrate();
         assert.deepEqual(await look('a database with rows'), [row, ...fresh]);
 
         await filled();
-        await runScript((await runner(today).generateScript(null, null, { appliedMigrations: await db.database.getAppliedMigrations() })).sql);
+        await runScript(db, (await migrator(today).generateScript(null, null, { appliedMigrations: await db.database.getAppliedMigrations() })).sql);
         assert.deepEqual(await look('the script for a database with rows'), [row, ...fresh]);
 
         await drop();
-        await runner(today).migrate();
+        await migrator(today).migrate();
         assert.deepEqual(await look('a new database'), fresh);
 
         await drop();
-        await runScript((await runner(today).generateScript()).sql);
+        await runScript(db, (await migrator(today).generateScript()).sql);
         assert.deepEqual(await look('the script for a new database'), fresh);
     });
 }

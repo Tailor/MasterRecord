@@ -28,6 +28,7 @@ class Migrator {
             || new MigrationsAssembly({ migrationsPath: dependencies.migrationsPath, files: dependencies.files });
         this._read = new Map();                // id -> what its up() says of columns
         this._made = new Map();                // the tables that createTable() made in this run
+        this._unsearched = new Set();          // those whose full-text index did not come
     }
 
     get migrationsAssembly() { return this._assembly; }
@@ -153,8 +154,12 @@ class Migrator {
     _lookAhead(id) {
         const later = () => Promise.all(this.getMigrations().filter(other => MigrationsAssembly.compareIds(other, id) > 0).map(other => this._readUp(other)));
         return {
-            /** The tables that createTable() made in this run: name -> the columns that are as it made them. In small letters. */
+            /** The tables that createTable() made in this run: name -> the columns that are as it made them, each with what the class says of it. In small letters. */
             made: this._made,
+            /** The tables whose full-text index did not come in this run: a later migration drops its columns. In small letters. */
+            unsearched: this._unsearched,
+            /** What the migrations up to this one do to columns, in their order. */
+            before: async () => (await Promise.all(this.getMigrations().filter(other => MigrationsAssembly.compareIds(other, id) <= 0).map(other => this._readUp(other)))).flatMap(read => read.changes),
             /** What this migration does to columns and rules: columnChanges(), each with its `migration`. */
             here: async () => (await this._readUp(id)).changes,
             /** The same for those after it, in their order. */
@@ -311,6 +316,7 @@ class Migrator {
         await this.context._ensureReady();
         const planned = new PlannedSchema(this.context, { empty: fromEmpty });
         this._made.clear();
+        this._unsearched.clear();
 
         // EF emits the history-table bootstrap when scripting from an empty database.
         if (fromEmpty || (appliedMigrations && !(await this.historyRepository.exists()))) {
@@ -390,6 +396,7 @@ class Migrator {
         }
         await this.historyRepository.createIfNotExists();
         this._made.clear();
+        this._unsearched.clear();
 
         const plan = await this.plan(targetMigration);
         const reverted = [];
