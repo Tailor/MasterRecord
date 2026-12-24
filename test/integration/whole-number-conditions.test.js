@@ -41,4 +41,34 @@ for (const eng of engines('whole-numbers')) {
         const joined = await db.WnSale.where((s) => s.id < $$, FAR).join(db.WnShop, (s) => s.WnShop, (t) => t.id).where((t) => t.id < $$, 1.5).pick((s) => s.id).orderBy((s) => s.id).toList();
         assert.deepEqual(joined, [{ id: 1 }, { id: 3 }]);
     });
+
+    test(`[${eng.name}] the same numbers written in the condition, in having and in when`, eng.opts, async () => {
+        const { db } = await eng.open([WnShop, WnSale]);
+        await db.WnShop.insert([{ name: 'a' }, { name: 'b' }]);
+        await db.WnSale.insert([{ n: 1, big: 1, WnShop: 1 }, { n: 2, big: FAR, WnShop: 2 }, { n: 3, big: 3, WnShop: 1 }]);
+        db.clearChangeTracker();
+
+        assert.deepEqual(await ids(db.WnSale.where((s) => s.n >= 1.5)), [2, 3]);
+        assert.deepEqual(await ids(db.WnSale.where((s) => s.n < 3000000000)), [1, 2, 3]);
+        assert.deepEqual(await ids(db.WnSale.where((s) => s.wnshop_id > 1.5)), [2]);
+        assert.deepEqual(await ids(db.WnSale.where((s) => s.big < 99999999999999999999)), [1, 2, 3]);
+        assert.deepEqual(await ids(db.WnSale.where((s) => s.n >= $$, '1.5')), [2, 3], 'a fraction as text');
+
+        const having = (cond) => db.WnSale.groupBy((s) => s.n).aggregate({ shop: ['max', (s) => s.WnShop] }, { having: { shop: cond } });
+        assert.deepEqual(await having(['>', 1.5]), [{ n: 2, shop: 2 }]);
+        assert.equal((await having(['<', 3000000000])).length, 3);
+        const when = (cond) => db.WnSale.groupBy((s) => s.WnShop).aggregate({ c: ['count', (s) => s.id, { when: cond }] });
+        assert.deepEqual((await when({ n: [1, 1.5, 3000000000] })).map((g) => g.c), [1, 0]);
+        assert.deepEqual((await when({ WnShop: 1.5 })).map((g) => g.c), [0, 0]);
+    });
+
+    test(`[${eng.name}] a number given as text beside a sum`, eng.opts, async () => {
+        const { db } = await eng.open([WnShop, WnSale]);
+        await db.WnSale.insert([{ n: 1, big: 1 }, { n: 2, big: 5 }]);
+        db.clearChangeTracker();
+        assert.deepEqual(await ids(db.WnSale.where((s) => s.n + 1 >= $$, '3')), [2]);
+        assert.deepEqual(await ids(db.WnSale.where((s) => s.n + 1 == $$, '2')), [1]);
+        assert.deepEqual(await ids(db.WnSale.where((s) => $$ >= s.big - 1, '2.5')), [1]);
+        assert.deepEqual(await ids(db.WnSale.where((s) => s.n + $$ <= 2, 1)), [1]);
+    });
 }

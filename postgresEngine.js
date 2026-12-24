@@ -24,6 +24,12 @@ const { Pool } = pg;
 
 const WHOLE_TYPES = new Set(['integer', 'int', 'bigint']);
 
+/** Whether a column holds whole numbers; a foreign key is known by its own name or by the relation's. */
+function isWhole(entity, name) {
+    const def = entity[name] || entity[relationOfColumn(entity, name)?.field];
+    return Boolean(def) && WHOLE_TYPES.has(def.type);
+}
+
 class postgresEngine {
 
     constructor() {
@@ -181,10 +187,14 @@ class postgresEngine {
         const qi = (n) => this._q(n);
         // WHERE is numbered $1..$k first; aggregate and HAVING values continue from $k+1.
         const params = q.parameters ? [...q.parameters.getParams()] : [];
-        const place = (v) => { params.push(v); return `$${params.length}`; };
+        const place = (v, column) => {
+            params.push(v);
+            const placeholder = `$${params.length}`;
+            return column && isWhole(entity, column) ? this._wideEnough(v, placeholder) : placeholder;
+        };
         const col = (c) => `${alias}.${qi(c)}`;
         const of = (c) => this._numeric(col(c), entity[c]);
-        const whole = (a) => a.fn === 'COUNT' || WHOLE_TYPES.has(entity[a.column]?.type) || entity[a.column]?.type === 'boolean';
+        const whole = (a) => a.fn === 'COUNT' || isWhole(entity, a.column) || entity[a.column]?.type === 'boolean';
         const sel = [
             ...groups.map(g => `${alias}.${qi(g.column)} AS ${qi(g.column)}`),
             // COUNT is bigint on Postgres; cast it to int so the driver returns a number
@@ -701,10 +711,7 @@ class postgresEngine {
         const entity = this.getEntity(query.parentName, query.entityMap);
         const exprs = (item && item.expressions) || [];
 
-        const whole = (name) => {
-            const def = mainQuery[name] || mainQuery[relationOfColumn(mainQuery, name)?.field];
-            return Boolean(def) && WHOLE_TYPES.has(def.type);
-        };
+        const whole = (name) => isWhole(mainQuery, name);
         const valueOf = (p) => (query.parameters ? query.parameters.getParams()[Number(p.slice(1)) - 1] : undefined);
         const placeholder = (name) => (p) => (whole(name) ? $that._wideEnough(valueOf(p), p) : p);
 
@@ -762,21 +769,24 @@ class postgresEngine {
                 return `${entityRef}.${$that._q(field)} ${func} ${booleanSql(arg, mainQuery && mainQuery[field], 'postgres')}`;
             }
             // Escape the single quote so a literal can't break out.
-            return `${entityRef}.${$that._q(field)} ${func} ${textSql(arg, 'postgres')}`;
+            const literal = textSql(arg, 'postgres');
+            return `${entityRef}.${$that._q(field)} ${func} ${whole(field) ? $that._wideEnough(arg, literal) : literal}`;
         };
 
         return groupSql(exprs, exprToSql);
     }
 
     /**
-     * A placeholder beside a column of whole numbers, with a cast when its value is none that the column could hold:
+     * A placeholder or literal beside a column of whole numbers, with a cast when its value is none that the column could hold:
      * 2.5, or an id above 2147483647. PostgreSQL takes a bare one for an INTEGER and refuses it; compared, it just is
      * larger, smaller or not equal, as on SQLite and MySQL.
      */
     _wideEnough(value, placeholder) {
         if (typeof value === 'number' && !Number.isInteger(value)) return Number.isFinite(value) ? `${placeholder}::float8` : placeholder;
         // As text too: an id from an address is one.
-        const whole = typeof value === 'number' || typeof value === 'bigint' || (typeof value === 'string' && /^\s*-?\d+\s*$/.test(value));
+        const digits = typeof value === 'string' && /^\s*-?\d+\s*$/.test(value);
+        if (typeof value === 'string' && !digits) return /^\s*-?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?\s*$/i.test(value) ? `${placeholder}::numeric` : placeholder;
+        const whole = typeof value === 'number' || typeof value === 'bigint' || digits;
         if (!whole || (value >= -2147483648 && value <= 2147483647)) return placeholder;
         return BigInt.asIntN(64, BigInt(value)) === BigInt(value) ? `${placeholder}::bigint` : `${placeholder}::numeric`;
     }

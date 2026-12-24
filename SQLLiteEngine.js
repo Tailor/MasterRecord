@@ -668,7 +668,9 @@ class SQLLiteEngine {
             }
             if(expr.func === 'arith' && expr.arith){
                 // b.used + b.held + $$ <= b.limit: arithmetic over this row's columns.
-                const sql = arithSql(expr.arith, (c) => `${ent}.${$that._q(c)}`);
+                // A sum has no column type: beside it SQLite compares the text '2' as a text, which is larger than any number.
+                const reckoned = expr.arith.left.length > 1 || expr.arith.right.length > 1;
+                const sql = arithSql(expr.arith, (c) => `${ent}.${$that._q(c)}`, reckoned ? (p) => `CAST(${p} AS NUMERIC)` : undefined);
                 return expr.arith.negate ? `NOT (${sql})` : sql;
             }
             if(expr.argColumn){
