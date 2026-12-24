@@ -12,6 +12,7 @@ Nothing to change in an app. The whole suite passes on SQLite, PostgreSQL 16 and
 | `mysql2`, `pg` | 3.25, 8.22 | 3.27, 8.23.1 |
 
 `glob` 15 lists files in another order than 14. Migrations are sorted by the time in their name wherever they are read, so they run in the same order as before.
+
 ## v1.59.1 — `lockTable()` waits for the write lock on SQLite
 
 Tested on SQLite (journal modes `delete` and `wal`), PostgreSQL 16 and MySQL 8.4. Nothing changes on PostgreSQL and MySQL.
