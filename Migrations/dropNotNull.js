@@ -122,6 +122,9 @@ export function tokenize(sql, { backslashEscapes = false, brackets = true, dolla
     return tokens;
 }
 
+/** How tokenize() reads the SQL of an engine. */
+export const syntaxOf = (dialect) => ({ backslashEscapes: dialect === 'mysql', brackets: dialect === 'sqlite', dollarQuotes: dialect === 'postgres' });
+
 /** The names and words in a piece of SQL, in small letters; none when it cannot be read. */
 export function wordsOf(sql) {
     try { return new Set(tokenize(String(sql)).filter(t => t.kind !== 'string').map(t => t.value.toLowerCase())); } catch { return new Set(); }
@@ -160,8 +163,8 @@ export function notNullRanges(tokens) {
  * Split a CREATE TABLE statement into its top-level definitions.
  * Returns [{ start, end, tokens }] with offsets into `sql`.
  */
-export function tableDefinitions(sql) {
-    const tokens = tokenize(sql);
+export function tableDefinitions(sql, syntax) {
+    const tokens = tokenize(sql, syntax);
     const open = tokens.findIndex(t => t.kind === 'punct' && t.value === '(');
     if (open < 0) throw new Error('no column list');
     const defs = [];
@@ -180,7 +183,10 @@ export function tableDefinitions(sql) {
     throw new Error('unbalanced column list');
 }
 
-export const TABLE_CONSTRAINT_WORDS = new Set(['CONSTRAINT', 'PRIMARY', 'UNIQUE', 'CHECK', 'FOREIGN']);
+const TABLE_CONSTRAINT_WORDS = new Set(['CONSTRAINT', 'PRIMARY', 'UNIQUE', 'CHECK', 'FOREIGN']);
+
+/** Is this one of tableDefinitions() a clause of the table, and not a column? SQLite takes a column named key without quotes. */
+export const isTableClause = (def) => !def[0].quoted && TABLE_CONSTRAINT_WORDS.has(def[0].value.toUpperCase());
 
 /**
  * Remove the NOT NULL clause(s) of `names` from a SQLite CREATE TABLE text.
@@ -194,7 +200,7 @@ export function sqliteCreateWithoutNotNull(sql, names) {
     for (const def of tableDefinitions(sql)) {
         const head = def[0];
         if (!head) continue;
-        if (!head.quoted && head.kind === 'word' && TABLE_CONSTRAINT_WORDS.has(head.value.toUpperCase())) continue;
+        if (isTableClause(def)) continue;
         if (head.kind !== 'word' && head.kind !== 'ident') continue;
         const key = head.value.toLowerCase();
         if (!wanted.has(key)) continue;

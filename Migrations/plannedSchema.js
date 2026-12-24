@@ -7,15 +7,14 @@
 // statements did not touch is read from the database.
 
 import tools from '../Tools.js';
-import { tokenize, notNullRanges, mysqlDefinitionWithNull, mysqlColumnLine } from './dropNotNull.js';
+import { tokenize, syntaxOf, notNullRanges, mysqlDefinitionWithNull, mysqlColumnLine } from './dropNotNull.js';
 import { foreignKeysOf, sqliteForeignKeys } from './sqliteForeignKeys.js';
 import { sqliteTable } from './sqliteRebuild.js';
-
-const syntax = (dialect) => ({ backslashEscapes: dialect === 'mysql', brackets: dialect === 'sqlite', dollarQuotes: dialect === 'postgres' });
+import { checksOf, clausesOf, columnsOf, isAuto, mysqlChecks, nameOfCheck, postgresObjects, withNames } from './checks.js';
 
 /** The tokens of a statement; [] when it cannot be read. */
 function tokensOf(sql, dialect) {
-    try { return tokenize(String(sql), syntax(dialect)); } catch { return []; }
+    try { return tokenize(String(sql), syntaxOf(dialect)); } catch { return []; }
 }
 
 const isPunct = (t, value) => !!t && t.kind === 'punct' && t.value === value;
@@ -194,14 +193,22 @@ export class PlannedSchema {
         const key = this._key(name);
         if (this._tables.has(key)) return this._tables.get(key);
         if (this.empty || !(await this._engine.tableExists(String(name)))) return null;
+        const query = (sql, params) => this._engine.query(sql, params);
+        const objects = this.dialect === 'postgres' ? await postgresObjects(query, String(name)) : { constraints: [], indexes: [] };
         const table = {
             name: String(name), made: false, changed: false,
             // `from`: where the database has the column, whatever the script calls it by now.
             columns: (await this._engine.getTableInfo(String(name))).map(c => ({ ...c, from: { table: String(name), column: c.name } })),
-            indexes: await this._facade.listIndexes(String(name)),
+            indexes: (await this._facade.listIndexes(String(name))).map(index => {
+                const own = objects.indexes.find(i => i.name === index.name);
+                return own ? { ...index, tail: this._indexTail(own.sql), uses: own.columns.map(c => c.toLowerCase()) } : index;
+            }),
             foreignKeys: this.dialect === 'mysql' ? await this._engine.getForeignKeys(String(name))
                 : this.dialect === 'sqlite' ? sqliteForeignKeys(this._engine.db, String(name)) : [],
+            // MySQL: the rules. PostgreSQL: whatever stands on the columns, except the primary key.
+            constraints: objects.constraints.map(c => ({ ...c, columns: c.columns.map(column => column.toLowerCase()) })),
         };
+        if (this.dialect === 'mysql') for (const rule of await mysqlChecks(query, String(name))) this._addCheck(table, rule.name, rule.sql);
         this._tables.set(key, table);
         return table;
     }
@@ -267,7 +274,7 @@ export class PlannedSchema {
         r.take('IF', 'NOT', 'EXISTS');
         const name = r.name();
         if (!name || await this._table(name)) return;
-        const table = { name, made: true, changed: true, columns: [], indexes: [], foreignKeys: [] };
+        const table = { name, made: true, changed: true, columns: [], indexes: [], foreignKeys: [], constraints: [] };
         this._tables.set(this._key(name), table);
         if (r.take('USING')) return;                              // a virtual table
         if (r.take('LIKE')) {
@@ -276,7 +283,8 @@ export class PlannedSchema {
             return;
         }
         if (this.dialect === 'sqlite') table.foreignKeys = foreignKeysOf(r.sql);
-        for (const definition of split(r.group() || [], ',')) {
+        const definitions = split(r.group() || [], ',');
+        for (const definition of definitions) {
             if (!isWord(definition[0], ...NO_COLUMN)) { table.columns.push(columnFrom(r.on(definition))); continue; }
             const at = definition.findIndex((t, i) => isWord(t, 'PRIMARY') && isWord(definition[i + 1], 'KEY'));
             if (at < 0) continue;
@@ -286,6 +294,38 @@ export class PlannedSchema {
                 if (column) Object.assign(column, { pk: 1, is_nullable: 'NO' });
             }
         }
+        for (const definition of definitions) this._addClauses(table, r.sql, definition);
+    }
+
+    /** What a definition makes beside a column: its rules, and on MySQL the index of a UNIQUE. SQLite is asked for its text. */
+    _addClauses(table, sql, definition) {
+        if (this.dialect === 'sqlite') return;
+        for (const rule of checksOf(sql, definition)) this._addCheck(table, rule.name, rule.sql);
+        const column = this._column(table, definition[0].value)?.name;
+        if (this.dialect !== 'mysql' || !column || !clausesOf(definition).some(clause => clause.kind === 'UNIQUE')) return;
+        let name = column;
+        for (let n = 2; table.indexes.some(i => this._key(i.name) === this._key(name)); n++) name = `${column}_${n}`;
+        table.indexes.push({
+            name, table: table.name, unique: true, columns: [column], keys: [{ column, order: 'asc', collation: null, prefixLength: null }],
+            partial: false, predicate: null, valid: true, ready: true, origin: 'index',
+        });
+    }
+
+    _addCheck(table, name, sql) {
+        if (this.dialect === 'sqlite') return;
+        const names = table.columns.map(c => c.name);
+        const columns = columnsOf(sql, names, this.dialect);
+        const made = name || nameOfCheck(this.dialect, table.name, names.filter(c => columns.includes(c.toLowerCase())), table.constraints.map(c => c.name));
+        table.constraints.push({ name: made, type: 'c', sql: `CHECK (${sql})`, columns });
+    }
+
+    /** What stands in a CREATE INDEX after the name of the table. */
+    _indexTail(sql) {
+        const r = new Reader(sql, tokensOf(sql, this.dialect), this.dialect);
+        while (r.next && !r.take('ON')) r.at++;
+        r.take('ONLY');
+        r.name();
+        return r.text(r.rest());
     }
 
     _column(table, name) {
@@ -299,11 +339,12 @@ export class PlannedSchema {
         if (!r.take('ON')) return;
         r.take('ONLY');
         const table = await this._changed(r.name());
+        const tail = r.text(r.rest());
         if (table && r.take('USING')) r.name();
-        if (table) this._addIndex(table, name, unique, r);
+        if (table) this._addIndex(table, name, unique, r, tail);
     }
 
-    _addIndex(table, name, unique, r) {
+    _addIndex(table, name, unique, r, tail = '') {
         if (table.indexes.some(i => i.name === name)) return;
         const keys = split(r.group() || [], ',').map(part => {
             const column = r.on(part).name();
@@ -313,6 +354,7 @@ export class PlannedSchema {
         table.indexes.push({
             name, table: table.name, unique, columns: keys.map(k => k.column), keys,
             partial: where !== null, predicate: where, valid: true, ready: true, origin: 'index',
+            ...(this.dialect === 'postgres' ? { tail, uses: columnsOf(tail, table.columns.map(c => c.name), this.dialect) } : {}),
         });
     }
 
@@ -333,6 +375,8 @@ export class PlannedSchema {
         table.name = name;
         table.made = true;                       // the database has no table of this name
         for (const index of table.indexes) index.table = name;
+        // MySQL gives its own names of rules the new name of the table, where the server tells big from small letters.
+        if (this.dialect === 'mysql') for (const rule of table.constraints) if (isAuto(rule.name, 'mysql')) rule.name = null;
         this._tables.set(this._key(name), table);
     }
 
@@ -347,33 +391,51 @@ export class PlannedSchema {
         } else if (r.take('ADD')) {
             if (r.take('CONSTRAINT')) {
                 const name = r.name();
-                if (r.take('FOREIGN', 'KEY')) table.foreignKeys.push({ name, column: r.on(r.group() || []).name() });
+                const sql = r.text(r.rest());
+                if (r.take('CHECK')) this._addCheck(table, name, r.text(r.group() || []));
+                else if (r.take('FOREIGN', 'KEY')) {
+                    const column = r.on(r.group() || []).name();
+                    table.foreignKeys.push({ name, column });
+                    if (this.dialect === 'postgres' && column) table.constraints.push({ name, type: 'f', sql, columns: [column.toLowerCase()] });
+                }
                 return;
             }
+            if (r.take('CHECK')) return this._addCheck(table, null, r.text(r.group() || []));
             const unique = r.take('UNIQUE');
             r.skip('FULLTEXT', 'SPATIAL');
             if (r.take('INDEX') || r.take('KEY')) { const name = r.name(); return this._addIndex(table, name, unique, r); }
             if (unique || (!r.take('COLUMN') && isWord(r.next, ...NO_COLUMN))) return;
             r.take('IF', 'NOT', 'EXISTS');
+            const definition = r.rest();
             const column = columnFrom(r);
-            if (column.name && !this._column(table, column.name)) table.columns.push(column);
+            if (column.name && !this._column(table, column.name)) { table.columns.push(column); this._addClauses(table, r.sql, definition); }
         } else if (r.take('DROP')) {
-            if (r.take('FOREIGN', 'KEY') || r.take('CONSTRAINT')) { const name = r.name(); table.foreignKeys = table.foreignKeys.filter(k => k.name !== name); return; }
+            if (r.take('FOREIGN', 'KEY') || r.take('CONSTRAINT') || (this.dialect === 'mysql' && r.take('CHECK'))) {
+                r.take('IF', 'EXISTS');
+                const name = r.name();
+                table.foreignKeys = table.foreignKeys.filter(k => k.name !== name);
+                table.constraints = table.constraints.filter(c => c.name === null || this._key(c.name) !== this._key(name));
+                return;
+            }
             if (r.take('INDEX') || r.take('KEY')) { const name = r.name(); table.indexes = table.indexes.filter(i => i.name !== name); return; }
             if (!r.take('COLUMN') && isWord(r.next, ...NO_COLUMN)) return;
             r.take('IF', 'EXISTS');
             const column = this._column(table, r.name());
             if (!column) return;
             table.columns = table.columns.filter(c => c !== column);
-            table.indexes = table.indexes.filter(i => !i.columns.includes(column.name));
+            const uses = (columns) => !!columns && columns.includes(column.name.toLowerCase());
+            table.indexes = table.indexes.filter(i => !i.columns.includes(column.name) && !uses(i.uses));
+            table.constraints = table.constraints.filter(c => !uses(c.columns));
         } else if (r.take('MODIFY') || isWord(r.next, 'CHANGE')) {
             const renamed = r.take('CHANGE');
             r.take('COLUMN');
             const old = this._column(table, renamed ? r.name() : r.next?.value);
+            const definition = r.rest();
             const column = columnFrom(r);
             if (!old) return;
             if (renamed) this._renameColumn(table, old, column.name);
             Object.assign(old, column, { pk: old.pk || column.pk });
+            this._addClauses(table, r.sql, definition);
         } else if (r.take('ALTER')) {
             r.take('COLUMN');
             const column = this._column(table, r.name());
@@ -382,6 +444,7 @@ export class PlannedSchema {
             else if (r.take('DROP', 'NOT', 'NULL')) setNullable(column, true);
             else if (r.take('SET', 'DEFAULT')) column.dflt_value = defaultText(r);
             else if (r.take('DROP', 'DEFAULT')) column.dflt_value = null;
+            else if (r.take('DROP', 'EXPRESSION')) column.hidden = 0;
             else if (r.take('TYPE') || r.take('SET', 'DATA', 'TYPE')) {
                 const end = r.rest().findIndex(t => isWord(t, 'USING', 'COLLATE'));
                 column.type = r.text(end < 0 ? r.rest() : r.rest().slice(0, end));
@@ -396,6 +459,10 @@ export class PlannedSchema {
             index.columns = index.columns.map(c => (c === column.name ? name : c));
             index.keys = index.keys.map(k => (k.column === column.name ? { ...k, column: name } : k));
         }
+        const called = new Map([[column.name.toLowerCase(), name]]);
+        const now = (columns) => columns.map(c => (called.has(c) ? name.toLowerCase() : c));
+        for (const index of table.indexes) if (index.uses) Object.assign(index, { uses: now(index.uses), tail: withNames(index.tail, called, this.dialect) });
+        for (const rule of table.constraints) Object.assign(rule, { columns: now(rule.columns), ...(rule.type === 'c' ? { sql: withNames(rule.sql, called, this.dialect) } : {}) });
         for (const key of table.foreignKeys) {
             if (key.columns) key.columns = key.columns.map(c => (c === column.name ? name : c));
             else if (key.column === column.name) key.column = name;
@@ -422,6 +489,22 @@ export class PlannedSchema {
     async getForeignKeys(name) {
         await this._followed;
         return ((await this._table(name))?.foreignKeys || []).map(key => ({ ...key }));
+    }
+
+    /** MySQL and PostgreSQL: the rules of a table, { name, auto, sql }. MySQL: name is null when only the server knows it. */
+    async listChecks(name) {
+        await this._followed;
+        return ((await this._table(name))?.constraints || []).filter(c => c.type === 'c').map(c => ({ name: c.name, auto: isAuto(c.name, this.dialect), sql: c.sql }));
+    }
+
+    /** PostgreSQL: what stands on the columns of a table, as postgresObjects() has it; columns in small letters. */
+    async postgresObjects(name) {
+        await this._followed;
+        const { constraints = [], indexes = [] } = (await this._table(name)) || {};
+        return {
+            constraints: constraints.map(c => ({ ...c })),
+            indexes: indexes.filter(i => i.uses).map(i => ({ name: i.name, sql: `CREATE ${i.unique ? 'UNIQUE ' : ''}INDEX "${i.name}" ON "${i.table}" ${i.tail}`, columns: [...i.uses] })),
+        };
     }
 
     /**
@@ -474,7 +557,7 @@ export class PlannedSchema {
 
     async listIndexes(name = null) {
         await this._followed;
-        const copy = (table) => (table ? table.indexes.map(i => ({ ...i })) : []);
+        const copy = (table) => (table ? table.indexes.map(({ tail: _tail, uses: _uses, ...index }) => index) : []);
         if (name) return copy(await this._table(name));
         const live = this.empty ? [] : (await this._facade.listIndexes()).filter(i => !this._tables.has(this._key(i.table)));
         return [...live, ...[...this._tables.values()].flatMap(copy)].sort((a, b) => (a.table + a.name).localeCompare(b.table + b.name));

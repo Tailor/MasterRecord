@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { engines } from './tables.js';
 import { withColumn } from '../../Migrations/sqliteRebuild.js';
-import { droppedColumns } from '../../Migrations/droppedColumns.js';
+import { columnChanges } from '../../Migrations/columnChanges.js';
 import { PlannedSchema, planOn } from '../../Migrations/plannedSchema.js';
 
 const [sqlite] = engines('sqlite-rebuild');
@@ -114,12 +114,16 @@ test('inside a transaction SQLite holds on to the foreign keys: a table that oth
     works(raw);
 });
 
-test('an index or trigger over a column that the class no longer has goes with it, and the others stay', async () => {
-    const { migration, raw, belongs } = await shelves(', old TEXT');
+test('alterColumn() leaves a column that the class does not have; when syncTable() takes it, its indexes and triggers go along', async () => {
+    const { db, migration, raw, belongs } = await shelves(', old TEXT');
     const before = belongs();
     raw.exec(`CREATE INDEX ix_old ON RbShelf(code, old); CREATE INDEX ix_where ON RbShelf(code) WHERE old IS NOT NULL;
-        CREATE TRIGGER t_old AFTER UPDATE OF old ON RbShelf BEGIN SELECT 1; END; CREATE TRIGGER t_new AFTER INSERT ON RbShelf WHEN NEW.old = 'x' BEGIN SELECT 1; END;`);
+        CREATE TRIGGER t_old AFTER UPDATE OF old ON RbShelf BEGIN SELECT 1; END; CREATE TRIGGER t_new AFTER INSERT ON RbShelf WHEN NEW.old = 'x' BEGIN SELECT 1; END; UPDATE RbShelf SET old = 'kept'`);
+    const all = belongs();
     await migration.alterColumn(TO_TEXT);
+    assert.deepEqual([belongs(), raw.prepare('SELECT old FROM RbShelf').pluck().all()], [all, ['kept', 'kept']]);
+    await migration.alterColumn({ tableName: 'RbShelf', name: 'n', type: 'integer', nullable: true });
+    await migration.syncTable(db.__entities.find(e => e.__name === 'RbShelf'));
     assert.deepEqual(belongs(), before);
     works(raw);
 });
@@ -185,7 +189,25 @@ test('one more column in the text of a table', () => {
     ]) assert.equal(withColumn(sql, 'x TEXT'), want);
 });
 
-test('the columns that an up() drops', () => {
+test('alterColumn() changes what it is told and leaves the rest of the column', async () => {
+    const { migration, raw } = await shelves(", u INTEGER CONSTRAINT ck_u CHECK (u > 0) UNIQUE DEFAULT NULL COLLATE NOCASE REFERENCES RbShelf(id) ON DELETE SET NULL, key TEXT NOT NULL DEFAULT 'a, b'");
+    const text = () => raw.prepare("SELECT sql FROM sqlite_schema WHERE name = 'RbShelf'").pluck().get();
+    await migration.alterColumn({ tableName: 'RbShelf', name: 'u', type: 'string', nullable: true });
+    assert.match(text(), /\[u\] TEXT CONSTRAINT ck_u CHECK \(u > 0\) UNIQUE COLLATE NOCASE REFERENCES RbShelf\(id\) ON DELETE SET NULL, key TEXT NOT NULL DEFAULT 'a, b'\)$/);
+    await migration.alterColumn({ tableName: 'RbShelf', name: 'u', type: 'string', nullable: true, unique: false });
+    assert.match(text(), /\[u\] TEXT CONSTRAINT ck_u CHECK \(u > 0\) COLLATE NOCASE REFERENCES/);
+    // The key is one still, and a column called key is a column.
+    await migration.alterColumn({ tableName: 'RbShelf', name: 'id', type: 'bigint', nullable: false });
+    assert.match(text(), /\[id\] \w+ NOT NULL PRIMARY KEY AUTOINCREMENT,/);
+    await migration.alterColumn({ tableName: 'RbShelf', name: 'key', type: 'integer', nullable: false, default: 3 });
+    assert.match(text(), /, \[key\] INTEGER NOT NULL DEFAULT 3\)$/);
+    const before = text();
+    await migration.alterColumn({ tableName: 'RbShelf', name: 'key', type: 'integer', nullable: false, default: 3 });
+    assert.equal(text(), before);
+    await assert.rejects(migration.alterColumn({ tableName: 'RbShelf', name: 'kye', type: 'integer', nullable: true }), /has no column 'kye'/);
+});
+
+test('the columns that an up() drops and renames', () => {
     class Example {
         async up(table) {
             await this.init(table);
@@ -193,6 +215,10 @@ test('the columns that an up() drops', () => {
             /* await this.dropColumn({ tableName: 'T', name: 'commented' }); */
             await this.dropColumn({"tableName":"T","name":"generated","type":"json","default":"{\"a\": 1}, name: 'x'","nullable":true});
             await this.dropColumn({ tableName: 'T', name: 'by_hand' });
+            await this.renameColumn({"tableName":"T","name":"nick","newName":"label"});
+            await this.renameColumn({ tableName: 'T', name: 'nick', newName: table.now });
+            await this.dropCheck({"tableName":"T","name":"n","check":"n > 0 AND s <> 'a\"}'","checkName":"ck_n"});
+            await this.dropCheck({ tableName: 'T', name: 'n', check: 'n > 0' });
             await this.dropColumn({
                 name: "other",  // https://example.com
                 tableName: "U",
@@ -203,6 +229,8 @@ test('the columns that an up() drops', () => {
             await this.context.execute("this.dropColumn({ tableName: 'T', name: 'in_a_text' })");
         }
     }
-    assert.deepEqual(droppedColumns(Example.prototype.up), [{ tableName: 'T', name: 'generated' }, { tableName: 'T', name: 'by_hand' }, { tableName: 'U', name: 'other' }]);
-    assert.deepEqual(droppedColumns(undefined), []);
+    assert.deepEqual(columnChanges(Example.prototype.up), [
+        { tableName: 'T', name: 'generated' }, { tableName: 'T', name: 'by_hand' }, { tableName: 'T', name: 'nick', newName: 'label' }, { tableName: 'T', checkName: 'ck_n' }, { tableName: 'U', name: 'other' },
+    ]);
+    assert.deepEqual(columnChanges(undefined), []);
 });

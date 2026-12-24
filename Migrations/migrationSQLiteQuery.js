@@ -170,12 +170,12 @@ class migrationSQLiteQuery {
         */
     }
 
-    /** A new column as it stands in the text of its table. */
-    columnDefinition(table){
+    /** A column as it stands in the text of its table. inKey: the primary key is a clause of the table. */
+    columnDefinition(table, inKey = false){
         // A new belongsTo column carries its FOREIGN KEY inline (SQLite
         // allows REFERENCES on ADD COLUMN; the column must default to NULL
         // when foreign keys are enforced, which schema.js ensures).
-        return this.#columnMapping(table) + (table.__fkRef ? this.columnReferencesClause(table.__fkRef) : '');
+        return this.#columnMapping(table, inKey) + (table.__fkRef ? this.columnReferencesClause(table.__fkRef) : '');
     }
 
     dropColumn(table){

@@ -5,7 +5,7 @@ import MigrationsAssembly from './MigrationsAssembly.js';
 import { createHistoryRepository } from './HistoryRepository.js';
 import HistoryRow from './HistoryRow.js';
 import { PlannedSchema, planOn, statementText } from './plannedSchema.js';
-import { droppedColumns } from './droppedColumns.js';
+import { columnChanges } from './columnChanges.js';
 
 /**
  * Decides which migrations to apply and which to revert (EF `Migrator`).
@@ -26,6 +26,7 @@ class Migrator {
         this.dependencies = dependencies;
         this._assembly = dependencies.migrationsAssembly
             || new MigrationsAssembly({ migrationsPath: dependencies.migrationsPath, files: dependencies.files });
+        this._columnChanges = new Map();       // id -> what its up() does to the names of columns
     }
 
     get migrationsAssembly() { return this._assembly; }
@@ -133,18 +134,23 @@ class Migrator {
     }
 
     /**
-     * The columns that the migrations after this one drop: { tableName, name, migration }. A new
-     * database never has them, because createTable() makes a table as its class is today.
+     * What the migrations after this one do to the names of columns, in their order: one that is
+     * dropped { tableName, name, migration }, or gets another name (newName). Also the rules with a
+     * name that they drop { tableName, checkName, migration }. A new database is as they leave it,
+     * because createTable() makes a table as its class is today.
      */
-    async _droppedAfter(id) {
-        const dropped = [];
+    async _changedAfter(id) {
+        const changes = [];
         for (const later of this.getMigrations().filter(other => MigrationsAssembly.compareIds(other, id) > 0)) {
-            let up;
-            // One that cannot be loaded says so when its turn comes.
-            try { up = (await this._loadMigration(this.migrationsAssembly.getMigrationFile(later))).prototype.up; } catch { continue; }
-            for (const column of droppedColumns(up)) dropped.push({ ...column, migration: later.replace(/\.js$/, '') });
+            if (!this._columnChanges.has(later)) {
+                let up;
+                // One that cannot be loaded says so when its turn comes.
+                try { up = (await this._loadMigration(this.migrationsAssembly.getMigrationFile(later))).prototype.up; } catch { continue; }
+                this._columnChanges.set(later, columnChanges(up).map(change => ({ ...change, migration: later.replace(/\.js$/, '') })));
+            }
+            changes.push(...this._columnChanges.get(later));
         }
-        return dropped;
+        return changes;
     }
 
     /**
@@ -168,7 +174,7 @@ class Migrator {
         const MigrationCtor = await this._loadMigration(file);
         const instance = new MigrationCtor(this.dependencies.contextCtor);
         if (typeof instance[direction] !== 'function') throw new Error(`masterrecord: migration '${id}' has no ${direction}().`);
-        if (direction === 'up') instance._droppedLater = () => this._droppedAfter(id);
+        if (direction === 'up') instance._changedLater = () => this._changedAfter(id);
         const ctx = (instance && instance.context) ? instance.context : this.context;
         const tableObj = await this._tableObject();
 
@@ -233,7 +239,7 @@ class Migrator {
         if (!file) throw new Error(`masterrecord: migration '${id}' has no file on disk.`);
         const MigrationCtor = await this._loadMigration(file);
         const instance = new MigrationCtor(this.dependencies.contextCtor);
-        if (direction === 'up') instance._droppedLater = () => this._droppedAfter(id);
+        if (direction === 'up') instance._changedLater = () => this._changedAfter(id);
         const mctx = (instance && instance.context) ? instance.context : this.context;
         const tableObj = await this._tableObject();
         const captured = [];

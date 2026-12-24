@@ -274,6 +274,14 @@ class migrationPostgresQuery {
         return `ALTER TABLE "${fk.tableName}" ADD CONSTRAINT "${fk.name}" FOREIGN KEY ("${fk.column}") REFERENCES "${fk.refTable}" ("${fk.refColumn}") ON DELETE ${fk.onDelete || 'CASCADE'}`;
     }
 
+    addCheck(rule){
+        return `ALTER TABLE "${rule.tableName}" ADD${checkClause(rule, (n) => '"' + String(n).replace(/"/g, '""') + '"')}`;
+    }
+
+    dropCheck(rule){
+        return `ALTER TABLE "${rule.tableName}" DROP CONSTRAINT "${rule.checkName.replace(/"/g, '""')}"`;
+    }
+
     dropForeignKey(fk){
         return `ALTER TABLE "${fk.tableName}" DROP CONSTRAINT IF EXISTS "${fk.name}"`;
     }
