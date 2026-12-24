@@ -152,8 +152,8 @@ class migrationPostgresQuery {
         return `${value}::${to}`;
     }
 
-    /** table is the altered field; `from`: the type that the column has, when that is known. */
-    alterColumn(table, from = 'text'){
+    /** table is the altered field; `from`: the type that the column has, when that is known; `isRequired`: it has a value in every row. */
+    alterColumn(table, from = 'text', isRequired = false){
         if(table){
             // PostgreSQL uses different syntax for ALTER COLUMN
             // ALTER TABLE table_name ALTER COLUMN column_name TYPE new_type;
@@ -177,7 +177,7 @@ class migrationPostgresQuery {
 
             // Change nullability
             if(col.nullable === false){
-                const filled = !col.computedSql && !col.primary && fillEmpty({ ...col, tableName }, 'postgres');
+                const filled = !isRequired && !col.computedSql && !col.primary && fillEmpty({ ...col, tableName }, 'postgres');
                 if(filled) statements.push(filled);
                 statements.push(`ALTER TABLE "${tableName}" ALTER COLUMN "${colName}" SET NOT NULL`);
             } else if(col.nullable === true){

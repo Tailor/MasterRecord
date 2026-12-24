@@ -987,7 +987,7 @@ class schema{
             const isNumbered = /^nextval\(/i.test(live?.dflt_value ?? '');
             const sequence = `${tableName}_${column.name}_seq`;
             if(isNumbered && column.auto === false && live.dflt_value.includes(sequence)) await this.context._execute(`DROP SEQUENCE IF EXISTS "${sequence}" CASCADE`);
-            await this.context._execute(builder.alterColumn(column, live?.data_type));
+            await this.context._execute(builder.alterColumn(column, live?.data_type, live?.is_nullable === 'NO'));
             if(live && !isNumbered && column.auto === true && !isDefaultOf(column)){
                 await this.context._execute(`CREATE SEQUENCE IF NOT EXISTS "${sequence}" AS ${/^bigint$/i.test(type) ? 'BIGINT' : 'INTEGER'} OWNED BY "${tableName}"."${column.name}"`);
                 await this.context._execute(`${alter} ALTER COLUMN "${column.name}" SET DEFAULT nextval('"${sequence}"')`);
