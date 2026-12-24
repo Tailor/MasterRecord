@@ -3216,6 +3216,7 @@ class context {
                                 if (entity.__entity[primaryKey]?.auto === true) manager.takeGeneratedKey(entity, primaryKey, result.id);
                             }
                         }
+                        await manager.readBackGenerated(flatEntities);
                     },
                     async () => {
                         // Fallback to individual inserts

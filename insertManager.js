@@ -37,6 +37,18 @@ class RelationshipError extends InsertManagerError {
     }
 }
 
+const generated = new WeakMap();     // entity definition -> its columns that the database may fill in
+
+/** The columns with a value the database works out: computed ones, and those with a default. */
+function generatedColumns(def) {
+    if (!generated.has(def)) {
+        const given = (v) => v !== undefined && v !== null;
+        generated.set(def, Object.keys(def).filter(k => !k.startsWith('__') && def[k] && typeof def[k] === 'object'
+            && (def[k].computedSql || given(def[k].defaultSql) || given(def[k].default))));
+    }
+    return generated.get(def);
+}
+
 /**
  * Insert Manager - Handles entity insertion with relationship processing
  *
@@ -104,7 +116,7 @@ class InsertManager {
         // — are read back so the in-memory entity reflects the stored row (EF
         // fetches generated values after SaveChanges). Without this a later
         // "mark everything modified" update would write NULL over a DB default.
-        await this._readBackGeneratedColumns(currentModel, modelEntity, primaryKey);
+        await this.readBackGenerated([currentModel]);
 
         const proto = Object.getPrototypeOf(currentModel);
         const props = Object.getOwnPropertyNames(proto);
@@ -189,41 +201,43 @@ class InsertManager {
 
     /**
      * After INSERT, load database-generated (computed) column values onto the
-     * entity. Engine-agnostic: goes through the context's query builder.
-     * @private
+     * rows: one query for the rows of an entity. Engine-agnostic: goes through
+     * the context's query builder. A row that a query filter hides is read too.
+     * @param {Array<object>} rows - Rows that were inserted, of any entities
      */
-    async _readBackGeneratedColumns(currentModel, modelEntity, primaryKey) {
+    async readBackGenerated(rows) {
         const isUnset = (v) => v === undefined || v === null || typeof v === 'function';
-        const computedCols = Object.keys(modelEntity).filter(k => {
-            const f = modelEntity[k];
-            if (!f || typeof f !== 'object' || k.startsWith('__')) return false;
-            if (f.computedSql) return true;
-            const hasDbDefault = (f.defaultSql !== undefined && f.defaultSql !== null) || (f.default !== undefined && f.default !== null);
-            return hasDbDefault && isUnset(tools.dataValue(currentModel, k));
-        });
-        if (computedCols.length === 0) return;
-        const ctx = currentModel.__context;
-        const dbset = ctx && modelEntity.__name ? ctx[modelEntity.__name] : null;
-        const pkVal = currentModel[primaryKey];
-        if (!dbset || typeof dbset.asNoTracking !== 'function' || pkVal === undefined || pkVal === null) return;
-        if (!this._isValidIdentifier(primaryKey)) return;
-        // (all columns of a composite key)
-        const keys = tools.primaryKeys(modelEntity);
-        let q = dbset.asNoTracking();
-        for (let i = 0; i < keys.length; i++) {
-            if (!this._isValidIdentifier(keys[i])) return;
-            const v = i === 0 ? pkVal : tools.dataValue(currentModel, keys[i]);
-            if (v === undefined || v === null) return;
-            q = i === 0 ? q.where(`r => r.${keys[i]} == $$`, v) : q.and(`r => r.${keys[i]} == $$`, v);
+        const byEntity = new Map();
+        for (const row of rows) {
+            const def = row.__entity;
+            const columns = generatedColumns(def).filter(k => def[k].computedSql || isUnset(tools.dataValue(row, k)));
+            const keys = tools.primaryKeys(def).map(k => tools.dataValue(row, k));
+            const dbset = row.__context && def.__name ? row.__context[def.__name] : null;
+            if (columns.length === 0 || keys.length === 0 || keys.some(isUnset) || !dbset || typeof dbset.asNoTracking !== 'function') continue;
+            if (!byEntity.has(def)) byEntity.set(def, []);
+            byEntity.get(def).push({ row, columns, keys });
         }
-        const rows = await q.toObjectList();
-        const row = rows && rows[0];
-        if (!row) return;
-        for (const col of computedCols) {
-            if (row[col] === undefined) continue;
-            if (!modelEntity[col].computedSql && !isUnset(tools.dataValue(currentModel, col))) continue;    // given while the default was read
-            currentModel[col] = row[col];
-            noteGiven(currentModel, col);
+        for (const [def, list] of byEntity) {
+            const names = tools.primaryKeys(def);
+            if (!names.every(k => this._isValidIdentifier(k))) continue;
+            const size = names.length === 1 ? 500 : 1;
+            for (let i = 0; i < list.length; i += size) {
+                const part = list.slice(i, i + size);
+                let q = part[0].row.__context[def.__name].asNoTracking().ignoreQueryFilters();
+                if (part.length > 1) q = q.where(`r => r.${names[0]}.any($$)`, part.map(p => p.keys[0]));
+                else names.forEach((k, at) => { q = q.where(`r => r.${k} == $$`, part[0].keys[at]); });
+                const stored = new Map((await q.toObjectList()).map(r => [String(r[names[0]]), r]));
+                for (const { row, columns, keys } of part) {
+                    const found = stored.get(String(keys[0]));
+                    if (!found) continue;
+                    for (const col of columns) {
+                        if (found[col] === undefined) continue;
+                        if (!def[col].computedSql && !isUnset(tools.dataValue(row, col))) continue;    // given while the default was read
+                        row[col] = found[col];
+                        noteGiven(row, col);
+                    }
+                }
+            }
         }
     }
 
