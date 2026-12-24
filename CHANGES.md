@@ -1,5 +1,69 @@
 # MasterRecord Changelog
 
+## v1.61.0 — every fault that we know of, in one version
+
+Tested on SQLite, PostgreSQL 16 and MySQL 8.4: each repair has a test that fails on 1.60.3, on every database that it concerns. For migrations that is up, down, the script and a new database.
+
+**Queries and saves**
+
+| | Before | Now |
+|---|---|---|
+| A change inside an owned value: `row.address.city = 'Paris'` | not saved on PostgreSQL and MySQL, and on no database for a row that was saved before | saved |
+| A save that failed, made again once its cause is gone | rows got keys that others had by then, links pointed at rows that do not exist, and a changed row with a `rowVersion()` was refused | writes every row and link once |
+| A parent and its children removed in one save | failed when the parent was removed first | any order works |
+| A child that was given to another parent, when the old parent is removed | removed too, when it was loaded | stays |
+| `bulkDelete()` of a class with a query filter or a type column | also removed rows that the class does not see | keeps to them |
+| A clause beside `raw()`, such as `where()` | left out without a word: `sum()` was that of the whole table | an error |
+| A row that is removed before it was ever saved | was written | is left out |
+| `reload()` | kept old foreign keys, and did not find a row that a query filter hides | reads them all |
+| A value of another kind than its column: a number for a `string()`, a `Date` for a `bigint()` or a `concurrencyToken()` | was stored and compared in another form on each database | has the form of the column, in a save and in a condition |
+| A text in the lambda itself with a quote, a point, a bracket or `$$` in it | could change what the condition means, or fail | means what it means in JavaScript |
+| A lambda whose parameter is called `user`, `order` or `group` | failed | works |
+| `min()` and `max()` of a text, booleans in `groupBy()`, averages on MySQL, sums larger than an integer on PostgreSQL | a number or `NaN`, 0 and 1, four decimals, an error | the text, `true` and `false`, every decimal, the sum |
+| A `bigint()` above 2^53, on SQLite and MySQL | the nearest number that JavaScript has | the value as it is |
+| `computed()` and `defaultSql()` values after the save of several rows | only the save of one row had them | every row has them |
+| A `manyToMany()` link that is made and taken away before the save, or the other way round | written anyway, or refused as a duplicate | the last word counts |
+| `count(condition)`, and `count()` after `raw()` | a wrong number: the condition was left out | counts the rows that the condition matches, or the rows of your SQL |
+| `last()` and `bulkDelete()` with a composite key | looked at its first column only: `bulkDelete()` removed other rows too | `last()` sorts by all of it. `bulkDelete()` is an error that names `executeDelete()` |
+| A subquery with `take()`, on MySQL | failed | works |
+| A number with a fraction, or one that is too large, beside an `integer()`, on PostgreSQL | failed | is compared, as on the other databases |
+| Rows that come with their own keys, saved several at once on MySQL | got the wrong keys in memory | keep theirs |
+| A `tablePrefix` with a key of text, `manyToMany()`, `hasManyThrough()`, a query filter or a composite index | was not found, or left out without a word | works |
+| Seeds: of a type that extends another one, `when()` and `upsert()` after a second `seed()`, and a `seedFactory()` | the row was one of the base type, other rows were marked, and every `add-migration` found new ones | each has its type, its own rows and stays the same |
+| A PostgreSQL user who may use a schema but not make one | could not connect | connects |
+
+**Migrations**
+
+| | Before | Now |
+|---|---|---|
+| A `belongsTo()` that comes to a table that exists, goes from it, or gets another `onDelete` | the column changed and the foreign key did not. A column that the class still declares kept its foreign key | the foreign key and its index come and go too. `addForeignKey()` and `dropForeignKey()` work on SQLite |
+| A `string()` that gets a length, or another one | "No changes detected" | the column follows |
+| A composite index that gets other columns, another order, `unique` or `where` under the same name | "No changes detected" | it is made again, and `down()` brings the old one back |
+| A class that is no longer in the context | nothing was said | `add-migration` names it and writes the `dropTable()` in a comment |
+| A migration of a [script](docs/MIGRATIONS_GUIDE.md#migration-commands) that fails in a shell which goes on after an error | was recorded as applied, with only a part of it done | is taken back as a whole on SQLite and PostgreSQL, is not recorded, and none after it runs |
+| A new database whose `update-database` stopped halfway | a rename in a later migration failed the next time: you had to begin again | goes on from where it stopped |
+| `alterColumn()` between a number or a boolean and `json()`, or with a default that has no form in the new type, on PostgreSQL | failed | works |
+| `alterColumn()` of a primary key on MySQL | failed: `Multiple primary key defined` | works |
+| `alterColumn()` with only a name and a type | made the column required and took its default away on MySQL, and took the column from the class on SQLite | changes the type and nothing else |
+| `alterColumn()` that makes a column required and gives it a `default`, on PostgreSQL and MySQL | failed when a row had no value | those rows get the default, as on SQLite |
+| Renaming or dropping a column that a `check()` or a computed column names, on MySQL | failed | works |
+| Rows that `seed()` gives an id, on PostgreSQL | the next new row failed: `duplicate key value` | gets a free id. A row that you save with its own id moves the counter forward only |
+| `seed()` of an object or a list, and of a text with a backslash on MySQL | `[object Object]`, and the backslash was gone | JSON, and the text as it is |
+| `boolean().default(1)` | was `false` on SQLite and PostgreSQL | is `true` |
+| A new database, when a column with a `check()` goes and another one of that name comes with a type that the rule does not fit | failed on PostgreSQL | works |
+| A default for `text()`, `json()` and the date types, on MySQL | failed | works. An object or a list is a default too |
+| `decimal()` on MySQL | kept no decimals: 12.5 was 13 | ten of them. `decimal(12, 2)` says how many, on PostgreSQL and MySQL |
+| [`syncTable()`](docs/MIGRATIONS_GUIDE.md#a-table-that-is-there-already-synctable), and `createTable()` of a table that exists | lost defaults and computed columns on MySQL, set no default on PostgreSQL, and on SQLite made new columns without a type or default and dropped columns that the class does not have | the table follows its class, and nothing is dropped |
+
+**Look at these before you update**
+- **Run `add-migration` once right after the update, before you change a class.** It now finds lengths, composite indexes, foreign keys and classes that are gone, also from changes that you made earlier, and puts them in a migration of their own. Read it, and run it like any other. "No changes detected" means that there was none.
+- **What it cannot find is a change whose migration has run already.** So a `belongsTo()` that came to a table earlier can still lack its foreign key and index. [How to repair that](docs/MIGRATIONS_GUIDE.md#what-older-versions-left-out).
+- **A clause beside `raw()` is an error.** Put the condition into the SQL.
+- **A number that you compare with a text column is compared as text** on every database, as PostgreSQL already did.
+- **A script has a transaction around each migration** on SQLite and PostgreSQL. For a tool that has one of its own, use `--no-transactions`.
+- **New `decimal()` columns on MySQL are `DECIMAL(38,10)`**, so their text has ten decimals: `'12.5000000000'`. Columns that are there stay as they are.
+- `alterColumn()` on SQLite no longer takes what you leave out from the class.
+
 ## v1.60.3 — generated migrations that change a rule, a default, a computed value, a type or what is unique
 
 Tested on SQLite, PostgreSQL 16 and MySQL 8.4: up, down, the script and a new database.
