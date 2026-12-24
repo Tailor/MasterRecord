@@ -615,9 +615,16 @@ class DatabaseFacade {
      *             whoever takes it (an advisory lock only excludes callers taking
      *             the same advisory lock).
      * SQLite      takes the database write lock now, if this transaction does not
-     *             hold it yet (as BEGIN IMMEDIATE would have): every other writer
-     *             waits (busy timeout) or gets SQLITE_BUSY until this transaction
-     *             ends. SQLite has one lock for the whole database, so every mode
+     *             hold it yet (as BEGIN IMMEDIATE would have). When another
+     *             connection has it, this waits up to the connection's `timeout`
+     *             (5000 ms by default), then fails with SQLITE_BUSY; every other
+     *             writer waits for this transaction in the same way.
+     *             Call it before the first read of the transaction. SQLite does not
+     *             wait for the write lock in a transaction that has read: then it
+     *             fails with SQLITE_BUSY at once, whatever the timeout. What always
+     *             waits is ctx.transaction(fn, { lock: 'immediate' }), which takes
+     *             the lock at BEGIN.
+     *             SQLite has one lock for the whole database, so every mode
      *             is met for writers; readers are not blocked in WAL mode, so the
      *             modes that exclude readers ('exclusive', 'access exclusive') are
      *             met only for writers there.
@@ -651,17 +658,34 @@ class DatabaseFacade {
         if (!(engine && typeof engine.inTransaction === 'function' && engine.inTransaction())) {
             throw new Error('masterrecord: lockTable() holds the lock until the transaction ends; call it inside ctx.transaction(...).');
         }
-        for (const t of list) {
-            if (!(await engine.tableExists(t))) throw new Error(`masterrecord: lockTable — table '${t}' does not exist.`);
-        }
+        const mustExist = async () => {
+            for (const t of list) {
+                if (!(await engine.tableExists(t))) throw new Error(`masterrecord: lockTable — table '${t}' does not exist.`);
+            }
+        };
         if (db === 'postgres') {
+            await mustExist();
             await engine._runWithParams(`LOCK TABLE ${list.map(t => `"${t}"`).join(', ')} IN ${mode.toUpperCase()} MODE`, []);
             return;
         }
         if (db === 'sqlite') {
+            // The lock first, the tables after it: looking for a table is a read,
+            // and after a read SQLite no longer waits for the write lock.
             // A write that changes nothing still makes SQLite take the RESERVED
             // (write) lock for the transaction; a no-op if it already holds it.
-            await engine._runWithParams(`DELETE FROM "${list[0]}" WHERE 0`, []);
+            let refused = null;
+            try {
+                await engine._runWithParams(`DELETE FROM "${list[0]}" WHERE 0`, []);
+            } catch (err) {
+                // SQLITE_ERROR: the statement does not compile, so the first name is
+                // no table; mustExist() says so. Anything else, SQLITE_BUSY above
+                // all, goes to the caller without a read, so that asking again in
+                // this transaction still waits.
+                if (err.code !== 'SQLITE_ERROR') throw err;
+                refused = err;
+            }
+            await mustExist();
+            if (refused) throw refused;
             return;
         }
         throw new Error('masterrecord: lockTable() is supported on PostgreSQL and SQLite.');
