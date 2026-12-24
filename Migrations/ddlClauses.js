@@ -58,6 +58,11 @@ export function assertDdlOptions(col) {
     if (col.auto) throw new Error(`masterrecord: computed column '${col.name}' cannot be auto-increment.`);
 }
 
+/** The column a field has in the table: a belongsTo() has its value in the one of its key. */
+export function columnOf(col) {
+    return (col.relationshipType === 'belongsTo' && col.foreignKey) ? col.foreignKey : col.name;
+}
+
 /**
  * Is this belongsTo field's foreign key declared as a column of the class too
  * (`user_id(db){ db.integer(); }` next to `User(db){ db.belongsTo('User'); }`)?
@@ -81,7 +86,7 @@ export function primaryKeyColumns(table) {
         const col = table[key];
         if (!col || typeof col !== 'object' || col.primary !== true) continue;
         if (col.type === 'hasOne' || col.type === 'hasMany' || col.type === 'hasManyThrough') continue;
-        out.push((col.relationshipType === 'belongsTo' && col.foreignKey) ? col.foreignKey : (col.name || key));
+        out.push(columnOf(col) || key);
     }
     return out;
 }

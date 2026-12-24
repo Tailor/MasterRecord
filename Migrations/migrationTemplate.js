@@ -84,6 +84,14 @@ export default ${this.name};
         else{ this.#down += os.EOL + lines; }
     }
 
+    /** Said in up(): the column of a relation stays as it is, and so does what the database has of a foreign key. */
+    foreignKeyNote({ tableName, column, comes }){
+        this.#up += os.EOL + [
+            `     // ${tableName}.${column} stays, with its values. This migration does not ${comes ? 'add a foreign key to it' : 'take its foreign key away'}:`,
+            `     // MySQL and PostgreSQL do that with this.${comes ? 'addForeignKey' : 'dropForeignKey'}(), SQLite only when the table is made.`,
+        ].join(os.EOL);
+    }
+
     // A column statement needs a column name to produce valid DDL. When the
     // diff can't resolve one (e.g. a phantom column from a metadata key), the
     // spec is `{tableName}` with no `name` — emitting it would bake a malformed

@@ -8,6 +8,7 @@
 
 import tools from '../Tools.js';
 import { tokenize, notNullRanges, mysqlDefinitionWithNull, mysqlColumnLine } from './dropNotNull.js';
+import { foreignKeysOf, sqliteForeignKeys } from './sqliteForeignKeys.js';
 
 const syntax = (dialect) => ({ backslashEscapes: dialect === 'mysql', brackets: dialect === 'sqlite', dollarQuotes: dialect === 'postgres' });
 
@@ -194,7 +195,8 @@ export class PlannedSchema {
             // `from`: where the database has the column, whatever the script calls it by now.
             columns: (await this._engine.getTableInfo(String(name))).map(c => ({ ...c, from: { table: String(name), column: c.name } })),
             indexes: await this._facade.listIndexes(String(name)),
-            foreignKeys: this.dialect === 'mysql' ? await this._engine.getForeignKeys(String(name)) : [],
+            foreignKeys: this.dialect === 'mysql' ? await this._engine.getForeignKeys(String(name))
+                : this.dialect === 'sqlite' ? sqliteForeignKeys(this._engine.db, String(name)) : [],
         };
         this._tables.set(key, table);
         return table;
@@ -268,6 +270,7 @@ export class PlannedSchema {
             if (from) table.columns = from.columns.map(c => ({ ...c }));
             return;
         }
+        if (this.dialect === 'sqlite') table.foreignKeys = foreignKeysOf(r.sql);
         for (const definition of split(r.group() || [], ',')) {
             if (!isWord(definition[0], ...NO_COLUMN)) { table.columns.push(columnFrom(r.on(definition))); continue; }
             const at = definition.findIndex((t, i) => isWord(t, 'PRIMARY') && isWord(definition[i + 1], 'KEY'));
@@ -388,7 +391,10 @@ export class PlannedSchema {
             index.columns = index.columns.map(c => (c === column.name ? name : c));
             index.keys = index.keys.map(k => (k.column === column.name ? { ...k, column: name } : k));
         }
-        for (const key of table.foreignKeys) if (key.column === column.name) key.column = name;
+        for (const key of table.foreignKeys) {
+            if (key.columns) key.columns = key.columns.map(c => (c === column.name ? name : c));
+            else if (key.column === column.name) key.column = name;
+        }
         column.name = name;
     }
 
@@ -407,7 +413,7 @@ export class PlannedSchema {
         return table ? table.columns.map(({ definition: _definition, from: _from, ...column }) => column) : [];
     }
 
-    /** Of MySQL only: elsewhere nobody asks. */
+    /** MySQL: { name, column }. SQLite: those that stand on their own in the table, { name, columns }. PostgreSQL: nobody asks. */
     async getForeignKeys(name) {
         await this._followed;
         return ((await this._table(name))?.foreignKeys || []).map(key => ({ ...key }));
