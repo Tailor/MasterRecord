@@ -2,6 +2,7 @@
 // Extensions/RelationalDatabaseFacadeExtensions.cs and Infrastructure/DatabaseFacade.cs.
 // See THIRD-PARTY-NOTICES.md.
 
+import { existsSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createDatabaseCreator } from './RelationalDatabaseCreator.js';
 import { createHistoryRepository } from './HistoryRepository.js';
@@ -772,6 +773,40 @@ class DatabaseFacade {
             driver.pragma(`${name} = ${set}`);
         }
         return driver.pragma(name, { simple: true }) ?? null;
+    }
+
+    /**
+     * Copy this context's SQLite database into a new file while it is in use (1.62.0).
+     *
+     *   await ctx.database.backup('/backups/cards.sqlite3');
+     *
+     * The copy is one moment of the database: every change that is committed when it begins, with those that are still in the
+     * `-wal` file, and nothing of a transaction that is open. Others go on reading and writing meanwhile. Copying the file
+     * itself promises none of that. The other engines have their own tools (pg_dump, mysqldump): throws there.
+     *
+     * @param {string} file the file to make; its folder must exist, the file must not
+     */
+    async backup(file) {
+        await this._ready();
+        if (this.__dbType() !== 'sqlite') throw new Error('masterrecord: backup() copies a SQLite file; this context uses another engine. Use pg_dump or mysqldump.');
+        if (typeof file !== 'string' || !file) throw new TypeError('masterrecord: backup(file) takes the path of the file to make.');
+        if (existsSync(file)) throw new Error(`masterrecord: backup() does not write over a file that exists: ${file}`);
+        const driver = this.context._SQLEngine.db;
+        // A connection of its own sees what is committed, not what this one is still writing.
+        const source = new driver.constructor(driver.name, { readonly: true, timeout: 5000 });
+        try {
+            // With a WAL, a reader keeps the moment it began at: the copy need not begin again after each write of another connection.
+            if (source.pragma('journal_mode', { simple: true }) === 'wal') {
+                source.exec('BEGIN');
+                source.pragma('schema_version');
+            }
+            await source.backup(file);
+        } catch (error) {
+            rmSync(file, { force: true });
+            throw error;
+        } finally {
+            source.close();
+        }
     }
 
     /** Migration ids recorded as applied, oldest first (EF: GetAppliedMigrations). */

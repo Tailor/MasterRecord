@@ -1214,6 +1214,7 @@ plans[0].plan;                                      // the plan, in the engine's
 
 await db.database.analyze('Post');                  // refresh the planner's statistics after a large load
 await db.database.pragma('journal_mode', 'WAL');    // SQLite only: read or set a pragma
+await db.database.backup('/backups/cards.sqlite3'); // SQLite only: a safe copy while the database is in use
 ```
 
 `masterrecord ensure-database AppContext` creates the database on PostgreSQL and MySQL when it is not there; `ensure-created` also makes the tables.
