@@ -394,8 +394,8 @@ class InsertManager {
      * @private
      */
     async _processImplicitManyToMany(propertyModel, entityProperty, property, currentModel, SQL) {
-        const joinDef = this._resolveEntityWithFallback(property, entityProperty.foreignTable);
-        const targetDef = this._resolveEntityWithFallback(property, entityProperty.targetTable);
+        const joinDef = this._resolveNamed(property, entityProperty.foreignTable, currentModel);
+        const targetDef = this._resolveNamed(property, entityProperty.targetTable, currentModel);
         if (!joinDef || !targetDef) {
             throw new RelationshipError(
                 `manyToMany '${property}': join entity '${entityProperty.foreignTable}' or target '${entityProperty.targetTable}' is not registered on the context.`,
@@ -437,8 +437,7 @@ class InsertManager {
     /** The entity a hasMany, hasOne or hasManyThrough holds rows of. */
     _resolveRelated(property, entityProperty, owner) {
         const targetName = entityProperty.foreignTable || property;
-        const prefix = owner.__context?.tablePrefix;
-        const resolved = (prefix && tools.getEntity(prefix + targetName, this._allEntities)) || this._resolveEntityWithFallback(property, targetName);
+        const resolved = this._resolveNamed(property, targetName, owner);
         if (!resolved) {
             throw new RelationshipError(
                 `Relationship entity for '${property}' could not be resolved. Expected '${targetName}'.`,
@@ -472,6 +471,12 @@ class InsertManager {
         if (this._onLinked) this._onLinked(child);
     }
 
+    /** As _resolveEntityWithFallback(), with the table prefix of the context first. */
+    _resolveNamed(property, targetName, row) {
+        const prefix = row.__context?.tablePrefix;
+        return (prefix && tools.getEntity(prefix + targetName, this._allEntities)) || this._resolveEntityWithFallback(property, targetName);
+    }
+
     _resolveEntityWithFallback(property, targetName) {
         // Try: exact match → capitalized → property name
         return tools.getEntity(targetName, this._allEntities)
@@ -501,7 +506,7 @@ class InsertManager {
     _takeParentKeys(currentModel) {
         const values = {};
         for (const relation of parentRelations(currentModel.__entity)) {
-            const key = takeParentKey(currentModel, relation, () => this._resolveEntityWithFallback(relation.field, relation.table));
+            const key = takeParentKey(currentModel, relation, () => this._resolveNamed(relation.field, relation.table, currentModel));
             if (relation.declared) values[relation.field] = undefined;          // its own column is what is written
             if (isKey(key)) values[relation.declared ? relation.column : relation.field] = key;
         }

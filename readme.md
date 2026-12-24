@@ -1092,6 +1092,8 @@ class AppContext extends context {
 }
 ```
 
+A set has the name of its table: `db.myapp_User`. Relations keep the names of the classes: `db.belongsTo('User')`.
+
 ### Transactions
 
 One `saveChanges()` is a transaction by itself. For more than one step, use `transaction(fn)`. It works the same on SQLite, PostgreSQL and MySQL:

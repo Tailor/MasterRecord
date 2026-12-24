@@ -1617,9 +1617,11 @@ class context {
         }
 
         validModel.__name = tableName;
+        // What the relations of other entities call it.
+        Object.defineProperty(validModel, '__modelName', { value: name !== undefined ? name : model.name, enumerable: false, configurable: true });
 
         // Merge context-level composite indexes with entity-defined indexes
-        this.#mergeCompositeIndexes(validModel, tableName);
+        this.#mergeCompositeIndexes(validModel, validModel.__modelName);
 
         // Check if model is registered in this specific instance
         const existingIndex = this.__entities.findIndex(e => e.__name === tableName);
@@ -1724,6 +1726,7 @@ class context {
             rootDef[k] = col;                                  // the physical column lives in the hierarchy table (migrations)
         }
         derivedDef.__name = table;
+        Object.defineProperty(derivedDef, '__modelName', { value: rootDef.__modelName, enumerable: false, configurable: true });
         derivedDef.__compositeIndexes = rootDef.__compositeIndexes;
         const value = opts.value || model.name;
         Object.defineProperty(derivedDef, '__tph', {
@@ -1799,10 +1802,10 @@ class context {
         const entries = Object.keys(joinDef).filter(k => !k.startsWith('__') && isBt(joinDef[k])).map(k => [k, joinDef[k]]);
         const toThisEntry = def.joinForeignKey
             ? entries.find(([, c]) => c.foreignKey === def.joinForeignKey)
-            : entries.find(([, c]) => c.foreignTable === ownerDef.__name);
+            : entries.find(([, c]) => tableOf(this, c.foreignTable) === ownerDef.__name);
         const toTargetEntry = def.joinOtherKey
             ? entries.find(([, c]) => c.foreignKey === def.joinOtherKey)
-            : entries.find(([, c]) => c.foreignTable !== ownerDef.__name);
+            : entries.find(([, c]) => tableOf(this, c.foreignTable) !== ownerDef.__name);
         if (!toThisEntry || !toTargetEntry) throw new Error(`masterrecord: join entity '${joinDef.__name}' must declare belongsTo() to both '${ownerDef.__name}' and the target entity.`);
         const targetSet = this._dbsetByName(toTargetEntry[1].foreignTable);
         if (!targetSet) throw new Error(`masterrecord: entity '${toTargetEntry[1].foreignTable}' is not registered on this context.`);
@@ -1963,16 +1966,17 @@ class context {
 
     /** Remove a named (or the unnamed) global query filter from an entity. */
     removeQueryFilter(modelName, name = '__default') {
-        const m = this.__queryFilters.get(modelName);
-        if (m) m.delete(name);
+        for (const key of new Set([modelName, this._withoutPrefix(modelName), `${this.tablePrefix || ''}${modelName}`])) this.__queryFilters.get(key)?.delete(name);
         return this;
     }
 
     /** @private [{ name, expr, args }] for an entity (empty if none). */
     _queryFiltersFor(modelName) {
-        const m = this.__queryFilters.get(modelName);
-        if (!m || m.size === 0) return [];
-        return Array.from(m, ([name, f]) => ({ name, expr: f.expr, args: f.args }));
+        const list = [];
+        for (const key of new Set([modelName, this._withoutPrefix(modelName)])) {
+            for (const [name, f] of this.__queryFilters.get(key) || []) list.push({ name, expr: f.expr, args: f.args });
+        }
+        return list;
     }
 
     // ---- Events / interceptors (EF SavingChanges, SavedChanges, SaveChangesFailed,
@@ -2049,6 +2053,12 @@ class context {
 
     // ---- Explicit / lazy loading of navigations (EF Entry(e).Reference(n).Load() /
     //      Collection(n).Load()) — engine-agnostic and parameterized -------------
+
+    /** The name of a model that has this table. */
+    _withoutPrefix(tableName) {
+        const prefix = this.tablePrefix || '';
+        return prefix && String(tableName).startsWith(prefix) ? String(tableName).slice(prefix.length) : tableName;
+    }
 
     /** Resolve a dbset by model/table name, honoring tablePrefix. */
     _dbsetByName(name) {
@@ -2468,9 +2478,11 @@ class context {
     /** EF `ChangeTracker.Entries([T])`: entries for all tracked entities (optionally one entity type). */
     entries(modelName) {
         const out = [];
+        const def = modelName ? this._dbsetByName(modelName)?.__entity : null;
         for (const e of this.__trackedEntitiesMap.values()) {
             if (!e || !e.__entity) continue;
-            if (modelName && e.__entity.__name !== modelName) continue;
+            if (modelName && e.__entity.__name !== (def ? def.__name : modelName)) continue;
+            if (def?.__tph?.isDerived && e.__entity.__tph?.typeName !== def.__tph.typeName) continue;
             out.push(this.entry(e));
         }
         return out;
@@ -2590,7 +2602,9 @@ class context {
             for (const col of columns) if (col.type !== type) col.type = type;
         };
 
-        if (entity.__name) parents.set(entity.__name.toLowerCase(), entity);
+        const types = entity.__tph ? [...entity.__tph.derived.values()].map(d => d.__tph.typeName) : [];
+        const names = new Set([entity.__name, entity.__modelName, ...types].filter(Boolean).map(name => name.toLowerCase()));
+        for (const name of names) parents.set(name, entity);
         for (const key of Object.keys(entity)) {
             const col = entity[key];
             if (!col || typeof col !== 'object') continue;
@@ -2604,7 +2618,7 @@ class context {
             if (parent) assign([col], primaryKeyType(parent));
         }
         // FK columns registered before this entity, and a self-reference.
-        if (entity.__name && waiting.has(entity.__name.toLowerCase())) assign(waiting.get(entity.__name.toLowerCase()), primaryKeyType(entity));
+        for (const name of names) if (waiting.has(name)) assign(waiting.get(name), primaryKeyType(entity));
     }
 
     /**
@@ -4445,7 +4459,7 @@ class context {
             throw new Error('bulkCreate requires a non-empty array of data');
         }
 
-        const EntityClass = this[entityName];
+        const EntityClass = this._dbsetByName(entityName);
         if (!EntityClass) {
             throw new Error(`Entity ${entityName} not found in context`);
         }
@@ -4495,7 +4509,7 @@ class context {
             throw new Error('bulkUpdate requires a non-empty array of updates');
         }
 
-        const EntityClass = this[entityName];
+        const EntityClass = this._dbsetByName(entityName);
         if (!EntityClass) {
             throw new Error(`Entity ${entityName} not found in context`);
         }
@@ -4510,12 +4524,12 @@ class context {
             for (const rows of updateBatches(updates)) {
                 if (rows.length === 1) {
                     const [[id, changes]] = rows;
-                    if (await this[entityName].where(`r => r.${pk} == $$`, id).executeUpdate(changes) === 0 && !skip) throw new Error(`${entityName} with id ${id} not found`);
+                    if (await this._dbsetByName(entityName).where(`r => r.${pk} == $$`, id).executeUpdate(changes) === 0 && !skip) throw new Error(`${entityName} with id ${id} not found`);
                     continue;
                 }
                 const ids = rows.map(([id]) => id);
-                if (await this[entityName].where(`r => r.${pk}.any($$)`, ids).__updateByKey(pk, rows) === ids.length || skip) continue;
-                const there = new Set((await this[entityName].where(`r => r.${pk}.any($$)`, ids).pluck(pk)).map(String));
+                if (await this._dbsetByName(entityName).where(`r => r.${pk}.any($$)`, ids).__updateByKey(pk, rows) === ids.length || skip) continue;
+                const there = new Set((await this._dbsetByName(entityName).where(`r => r.${pk}.any($$)`, ids).pluck(pk)).map(String));
                 const gone = ids.find(id => !there.has(String(id)));
                 if (gone !== undefined) throw new Error(`${entityName} with id ${gone} not found`);
             }
@@ -4541,7 +4555,7 @@ class context {
             throw new Error('bulkDelete requires a non-empty array of IDs');
         }
 
-        const EntityClass = this[entityName];
+        const EntityClass = this._dbsetByName(entityName);
         if (!EntityClass) {
             throw new Error(`Entity ${entityName} not found in context`);
         }
@@ -4953,7 +4967,7 @@ class context {
      */
     async update(entityName, primaryKey, changes) {
         // Get entity class
-        const EntityClass = this[entityName];
+        const EntityClass = this._dbsetByName(entityName);
         if (!EntityClass) {
             throw new EntityValidationError(
                 `Entity '${entityName}' not found in context`,
