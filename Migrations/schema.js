@@ -5,7 +5,7 @@ import MySQLEngine from '../mySQLEngine.js';
 import PostgresClient from '../postgresSyncConnect.js';
 import sqliteQuery from './migrationSQLiteQuery.js';
 import sqlquery from './migrationMySQLQuery.js';
-import postgresQuery from './migrationPostgresQuery.js';
+import postgresQuery, { takesDefaultOf } from './migrationPostgresQuery.js';
 import { CONFIG_OF, triggerName } from '../QueryLanguage/postgresSearch.js';
 import { hasDefaultOf } from './liveDefault.js';
 import { advanceSequence } from '../QueryLanguage/postgresSequence.js';
@@ -625,16 +625,18 @@ class schema{
     /** PostgreSQL: may a column be empty, and what is its default? Its type stays. */
     async _postgresFollow(tableName, column, live){
         const alter = `ALTER TABLE "${tableName}" ALTER COLUMN "${column.name}"`;
-        if(!hasDefaultOf(live, column)) await this.context._execute(`${alter} ${isDefaultOf(column) ? `SET${defaultClause(column, 'postgres')}` : 'DROP DEFAULT'}`);
+        const says = (what) => { if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:sync] ${tableName}.${column.name} ${what}`); };
+        // A column of another type than its class may not take the default of the class. alterColumn() gives it both.
+        const fits = takesDefaultOf(live.data_type, column.type);
+        if(!fits && isDefaultOf(column)) says(`is ${live.data_type} in the database: the default() of its class does not come`);
+        else if(!hasDefaultOf(live, column)) await this.context._execute(`${alter} ${isDefaultOf(column) ? `SET${defaultClause(column, 'postgres')}` : 'DROP DEFAULT'}`);
         const isNullable = String(live.is_nullable).toUpperCase() === 'YES';
         if(isNullable === column.nullable) return;
         if(column.nullable) return this.context._execute(`${alter} DROP NOT NULL`);
-        if(isDefaultOf(column)) await this.context._execute(fillEmpty(column, 'postgres'));
-        // Only when every row has a value. PostgreSQL says so, and that is no reason to stop.
-        try { await this.context._execute(`${alter} SET NOT NULL`); }
-        catch(e){
-            if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:sync] could not set NOT NULL on ${tableName}.${column.name}: ${e.message}`);
-        }
+        if(fits && isDefaultOf(column)) await this.context._execute(fillEmpty(column, 'postgres'));
+        // Only when every row has a value. Asked first: after an error PostgreSQL would refuse the rest of the migration.
+        else if((await this.context._SQLEngine.query(`SELECT 1 FROM "${tableName}" WHERE "${column.name}" IS NULL LIMIT 1`, [])).length) return says('may still be empty: there are rows without a value');
+        await this.context._execute(`${alter} SET NOT NULL`);
     }
 
     /** SQLite: a run of 1.60.1 or older that died while it made a table again. Its data is the real data. */
@@ -990,7 +992,8 @@ class schema{
             const sequence = `${tableName}_${column.name}_seq`;
             if(isNumbered && column.auto === false && live.dflt_value.includes(sequence)) await this.context._execute(`DROP SEQUENCE IF EXISTS "${sequence}" CASCADE`);
             await this.context._execute(builder.alterColumn(column, live?.data_type, live?.is_nullable === 'NO'));
-            if(live && !isNumbered && column.auto === true && !isDefaultOf(column)){
+            if(live?.is_identity && column.auto === false) await this.context._execute(`${alter} ALTER COLUMN "${column.name}" DROP IDENTITY`);
+            if(live && !isNumbered && !live.is_identity && column.auto === true && !isDefaultOf(column)){
                 await this.context._execute(`CREATE SEQUENCE IF NOT EXISTS "${sequence}" AS ${/^bigint$/i.test(type) ? 'BIGINT' : 'INTEGER'} OWNED BY "${tableName}"."${column.name}"`);
                 await this.context._execute(`${alter} ALTER COLUMN "${column.name}" SET DEFAULT nextval('"${sequence}"')`);
                 await this.context._execute(`SELECT setval('"${sequence}"', COALESCE(MAX("${column.name}"), 0) + 1, false) FROM "${tableName}"`);
@@ -1258,7 +1261,11 @@ class schema{
             ? await this._later(tableName, change => ['dropForeignKey', 'dropColumn'].includes(change.call) && small(change.name) === small(fk.column)) : null;
         if(goes || has){
             if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] addForeignKey skipped — ${goes ? `${goes.migration} changes that of ${tableName}.${column} again` : `${tableName}.${column} has it`}`);
-        } else await this._addForeignKeyNowOrDefer(key);
+        } else {
+            // Only a run of migrations calls finalize(): a parent that comes later in the same one is right there.
+            if(!this._inRun && !(await this.context._SQLEngine.tableExists(refTable))) throw new Error(`masterrecord: addForeignKey — ${tableName}.${column} cannot point at '${refTable}': there is no such table`);
+            await this._addForeignKeyNowOrDefer(key);
+        }
         if(!goes) await this._indexForeignKey({ tableName, column });
     }
 
@@ -1919,8 +1926,8 @@ class schema{
     /** Rows with ids of their own leave the sequence behind on PostgreSQL: the next row of the app would get an id that is there. */
     async _advanceSequences(tableName, rows){
         const given = new Set(rows.flatMap(row => Object.keys(row).filter(name => Number.isInteger(row[name]))));
-        for(const { name, dflt_value } of given.size ? await this.context._SQLEngine.getTableInfo(tableName) : []){
-            if(given.has(name) && /^nextval\(/i.test(dflt_value ?? '')) await this.context._execute(advanceSequence(tableName, name));
+        for(const { name, dflt_value, is_identity } of given.size ? await this.context._SQLEngine.getTableInfo(tableName) : []){
+            if(given.has(name) && (is_identity || /^nextval\(/i.test(dflt_value ?? ''))) await this.context._execute(advanceSequence(tableName, name));
         }
     }
 

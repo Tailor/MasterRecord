@@ -83,6 +83,21 @@ for (const eng of engines('parent-tables')) {
         assert.deepEqual(await keys(), ['root_id -> PtRoot, CASCADE']);
     });
 
+    test(`[${eng.name}] a snapshot of an older version does not say what the parent's list said: that is no change`, eng.opts, async (t) => {
+        const models = (stop) => ({
+            PtRoot: `class PtRoot { id(db){db.integer().primary().auto();} leaves(db){db.hasMany('PtLeaf','root_id')${stop ? '.stopCascadeOnDelete()' : ''};} }`,
+            PtLeaf: "class PtLeaf { id(db){db.integer().primary().auto();} Root(db){db.belongsTo('PtRoot','root_id').nullable();} }",
+        });
+        const p = await project(t, eng, ['PtLeaf', 'PtRoot'], models(true)), snapshot = path.join(p.folder, 'rowcontext_contextSnapShot.json');
+        await p.run(['enable-migrations', 'rowContext']);
+        await p.run(['add-migration', 'First', 'rowContext']);
+        await p.run(['update-database', 'rowContext']);
+        assert.match(p.snapshot(), /"__keptByParents"/);
+        fs.writeFileSync(snapshot, JSON.stringify(JSON.parse(p.snapshot()), (name, value) => (name === '__keptByParents' ? undefined : value), 2));
+        assert.match(await p.run(['add-migration', 'Nothing', 'rowContext']), /No changes/);
+        assert.deepEqual(await foreignKeys(eng, p.db, 'PtLeaf'), ['root_id -> PtRoot, SET NULL']);
+    });
+
     test(`[${eng.name}] a snapshot of an older version: only a key that points at no table is a change`, eng.opts, async (t) => {
         const p = await project(t, eng, ['PtLeaf', 'PtRoot'], {
             PtRoot: 'class PtRoot { id(db){db.integer().primary().auto();} }',

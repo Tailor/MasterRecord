@@ -11,7 +11,7 @@ import MigrationTemplate from './migrationTemplate.js';
 import { resolveMigrationsDirectory, toPosixPath } from './pathUtils.js';
 import { columnOf, hasOwnColumn } from './ddlClauses.js';
 import { wordsOf } from './dropNotNull.js';
-import { foreignKeysOfClass, withRulesOfParents } from './foreignKeys.js';
+import { foreignKeysOfClass, keptByParents, withKept } from './foreignKeys.js';
 
 // https://blog.tekspace.io/code-first-multiple-db-context-migration/
 
@@ -163,7 +163,7 @@ class Migrations{
                 Object.assign(columns.get(name), {
                     relationshipType: 'belongsTo', foreignKey: name, foreignTable: field.foreignTable, parentTable: field.parentTable, fkConstraint: field.fkConstraint,
                     // The rule of the relation, which may be nullable where the field is not.
-                    onDelete: field.onDelete || (field.cascadeOnDelete === false ? (field.nullable ? 'SET NULL' : 'RESTRICT') : undefined),
+                    onDelete: field.onDelete || (field.cascadeOnDelete === false || (entity.__keptByParents || []).includes(name) ? (field.nullable ? 'SET NULL' : 'RESTRICT') : undefined),
                 });
             }
         }
@@ -217,9 +217,10 @@ class Migrations{
             // MySQL begins or stops to number no column that a foreign key points at.
             return !!was && !!is && (isRetyped(was, is) || said(was.auto) !== said(is.auto));
         };
+        const oldKept = withKept(oldSchema, newSchema);
         for (const item of tables) {
             const before = this.#columnsOf(item.old), after = this.#columnsOf(item.new);
-            const [old, now] = [[oldSchema, item.old], [newSchema, item.new]].map(([all, entity]) => foreignKeysOfClass(all, entity));
+            const [old, now] = [[oldKept, item.old], [newSchema, item.new]].map(([all, entity]) => foreignKeysOfClass(all, entity));
             const at = (keys, column) => keys.filter(key => key.column === column);
             const says = (keys) => JSON.stringify(keys.map(({ refTable, onDelete }) => [small(refTable), onDelete]));
             item.keyChanges = [...before.keys()].filter(column => after.has(column)).map(column => ({ column, was: at(old, column), is: at(now, column) }))
@@ -517,8 +518,8 @@ class Migrations{
     }
 
     // remove hasMany and hasOne and hasManyThrough
-    cleanEntities(classes){
-        const newEntity = [], entities = withRulesOfParents(classes);
+    cleanEntities(entities){
+        const newEntity = [];
         for (let i = 0; i < entities.length; i++) {
             const entity = entities[i];
             const newObj = {}
@@ -541,6 +542,8 @@ class Migrations{
                     }
                 }
             }
+            const kept = keptByParents(entities, entity);
+            if (kept) newObj.__keptByParents = kept;
             newEntity.push(newObj);
         }
 

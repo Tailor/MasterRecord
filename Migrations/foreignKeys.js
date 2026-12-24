@@ -18,8 +18,9 @@ const keyOf = (entity) => {
     return field ? field.name || name : 'id';
 };
 
-/** Does the parent's hasMany() or hasOne() of the rows with this key say stopCascadeOnDelete()? A snapshot has no lists: see withRulesOfParents(). */
+/** Does the parent's hasMany() or hasOne() of the rows with this key say stopCascadeOnDelete()? A snapshot has no lists, but what keptByParents() found. */
 function parentStops(entities, parent, child, column) {
+    if (child && child.__keptByParents) return child.__keptByParents.includes(column);
     return Object.entries(parent || {}).some(([key, list]) => !key.startsWith('__') && !!list && list.cascadeOnDelete === false && ['hasMany', 'hasOne'].includes(list.type)
         && classOf(entities, list.foreignTable || key) === child && linkToOwner(parent, child, list)?.column === column);
 }
@@ -38,14 +39,18 @@ export function foreignKeyOf(entities, field, tableName) {
     return { tableName, column, refTable, refColumn: keyOf(parent), onDelete: field.onDelete || (!stops ? 'CASCADE' : field.nullable ? 'SET NULL' : 'RESTRICT'), name: `fk_${tableName}_${column}` };
 }
 
-/** The classes with what a parent says about the keys of its children at those keys, for a snapshot and the migrations made from it. */
-export function withRulesOfParents(entities) {
+/** The columns of a class whose rows stay when their parent goes, because the parent's list says so; undefined for a class without a relation. */
+export function keptByParents(entities, entity) {
     const all = (entities || []).filter(Boolean);
-    return entities.map((entity) => {
-        const stopped = Object.entries(entity || {}).filter(([key, field]) => !key.startsWith('__') && field && field.relationshipType === 'belongsTo' && field.cascadeOnDelete !== false
-            && parentStops(all, all.find(e => e.__name === parentTableOf(field)), entity, columnOf(field)));
-        return stopped.length ? { ...entity, ...Object.fromEntries(stopped.map(([key, field]) => [key, { ...field, cascadeOnDelete: false }])) } : entity;
-    });
+    const relations = Object.entries(entity).filter(([key, field]) => !key.startsWith('__') && field && field.relationshipType === 'belongsTo').map(([, field]) => field);
+    if (!relations.length) return undefined;
+    return relations.filter(field => parentStops(all, all.find(e => e.__name === parentTableOf(field)), entity, columnOf(field))).map(columnOf);
+}
+
+/** A snapshot of before 1.61.0 does not say what the parents' lists said. Then it is what they say now: nobody changed it. */
+export function withKept(old, now) {
+    const kept = new Map((now || []).map(entity => [entity.__name, entity.__keptByParents]));
+    return (old || []).map(entity => (entity.__keptByParents || !kept.get(entity.__name) ? entity : { ...entity, __keptByParents: kept.get(entity.__name) }));
 }
 
 /** Those of a class, each once. */

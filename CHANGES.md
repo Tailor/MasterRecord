@@ -48,6 +48,7 @@ Tested on SQLite, PostgreSQL 16 and MySQL 8.4: each repair has a test that fails
 | A class that is no longer in the context | nothing was said | `add-migration` names it and writes the `dropTable()` in a comment |
 | A migration of a [script](docs/MIGRATIONS_GUIDE.md#migration-commands) that fails in a shell which goes on after an error | was recorded as applied, with only a part of it done | is taken back as a whole on SQLite and PostgreSQL, is not recorded, and none after it runs |
 | A new database whose `update-database` stopped halfway | a rename in a later migration failed the next time: you had to begin again | goes on from where it stopped |
+| `script --idempotent` on PostgreSQL, of a migration with a `SELECT` of its own | failed when it ran: `query has no destination for result data` | works |
 | `alterColumn()` between a number or a boolean and `json()`, or with a default that has no form in the new type, on PostgreSQL | failed | works |
 | `alterColumn()` of a primary key on MySQL | failed: `Multiple primary key defined` | works |
 | `alterColumn()` with only a name and a type | made the column required and took its default away on MySQL, and took the column from the class on SQLite | changes the type and nothing else |
@@ -59,7 +60,7 @@ Tested on SQLite, PostgreSQL 16 and MySQL 8.4: each repair has a test that fails
 | A new database, when a column with a `check()` goes and another one of that name comes with a type that the rule does not fit | failed on PostgreSQL | works |
 | A default for `text()`, `json()` and the date types, on MySQL | failed | works. An object or a list is a default too |
 | `decimal()` on MySQL | kept no decimals: 12.5 was 13 | ten of them. `decimal(12, 2)` says how many, on PostgreSQL and MySQL |
-| [`syncTable()`](docs/MIGRATIONS_GUIDE.md#a-table-that-is-there-already-synctable), and `createTable()` of a table that exists | lost defaults and computed columns on MySQL, set no default on PostgreSQL, and on SQLite made new columns without a type or default and dropped columns that the class does not have | the table follows its class, and nothing is dropped |
+| [`syncTable()`](docs/MIGRATIONS_GUIDE.md#a-table-that-is-there-already-synctable), and `createTable()` of a table that exists | lost defaults and computed columns on MySQL, set no default on PostgreSQL, and on SQLite made new columns without a type or default and dropped columns that the class does not have | the table follows its class, and no column is dropped. A default that the class does not have goes |
 
 **Look at these before you update**
 - **Run `add-migration` once right after the update, before you change a class.** It now finds lengths, composite indexes, foreign keys and classes that are gone, also from changes that you made earlier, and puts them in a migration of their own. Read it, and run it like any other. "No changes detected" means that there was none.
@@ -69,6 +70,7 @@ Tested on SQLite, PostgreSQL 16 and MySQL 8.4: each repair has a test that fails
 - **A script has a transaction around each migration** on SQLite and PostgreSQL. For a tool that has one of its own, use `--no-transactions`.
 - **New `decimal()` columns on MySQL are `DECIMAL(38,10)`**, so their text has ten decimals: `'12.5000000000'`. Columns that are there stay as they are.
 - `alterColumn()` on SQLite no longer takes what you leave out from the class.
+- **A `binary()` column that becomes a text one, on PostgreSQL,** gets the text that its bytes are. Before, it got their hexadecimal form (`\x6869`). Bytes that are no text stop the migration, and nothing has changed.
 
 ## v1.60.3 — generated migrations that change a rule, a default, a computed value, a type or what is unique
 

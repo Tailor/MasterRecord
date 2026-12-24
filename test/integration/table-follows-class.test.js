@@ -55,3 +55,19 @@ for (const eng of engines('table-follows')) for (const [name, [before, after, ro
         assert.deepEqual(statements, [], 'the second time there is nothing to change');
     });
 }
+
+for (const eng of engines('table-drifted').filter(e => e.name === 'postgres')) test('[postgres] a column of another type than its class stays as it is, and the rest follows', eng.opts, async () => {
+    const { db, migration } = await eng.open([item({
+        n: (d) => { d.integer().nullable().default(0); }, on: (d) => { d.boolean().default(false).notNullable(); }, s: (d) => { d.string(20).nullable().default('x'); }, must: (d) => { d.string(20).notNullable(); },
+    })]);
+    await db.execute('DROP TABLE "SyItem"');
+    await db.execute('CREATE TABLE "SyItem" (id serial PRIMARY KEY, n boolean, "on" integer, s varchar(20), must varchar(20))');
+    await db.execute('INSERT INTO "SyItem" (n) VALUES (true)');
+    // In a transaction, as a migration is: no statement of it may fail.
+    await db.transaction(async () => { migration.context = db; await migration.syncTable(db.__entities[0]); });
+    const live = Object.fromEntries((await db._SQLEngine.getTableInfo('SyItem')).map(c => [c.name, [c.data_type, c.dflt_value, c.is_nullable]]));
+    assert.deepEqual([live.n, live.on, live.s, live.must], [['boolean', null, 'YES'], ['integer', null, 'YES'], ['character varying', "'x'::character varying", 'YES'], ['character varying', null, 'YES']]);
+    await db.execute('UPDATE "SyItem" SET must = \'m\', "on" = 1');
+    await migration.syncTable(db.__entities[0]);
+    assert.deepEqual((await db._SQLEngine.getTableInfo('SyItem')).filter(c => c.is_nullable === 'NO').map(c => c.name), ['id', 'on', 'must']);
+});

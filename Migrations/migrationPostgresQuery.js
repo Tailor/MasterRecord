@@ -2,6 +2,15 @@ import { stringLength, decimalSize, defaultClause, fillEmpty, computedClause, ch
 import { triggerName, vectorOf } from "../QueryLanguage/postgresSearch.js";
 // Version 1.0.0 - PostgreSQL migration query builder
 
+/** What kind of values a type has: 'number', 'text', or its own name. */
+const kindOf = (type) => (/^(smallint|integer|bigint|numeric|decimal|real|double|float)/i.test(type) ? 'number' : /^(character|varchar|text)/i.test(type) ? 'text' : String(type).toLowerCase().replace(/^jsonb$/, 'json'));
+
+/** May a column that has the type `live` in the database take the default of a class that says `type`? A text takes any. */
+export function takesDefaultOf(live, type) {
+    const kind = kindOf(live);
+    return kind === 'text' || kind === kindOf(new migrationPostgresQuery().typeManager(type));
+}
+
 class migrationPostgresQuery {
 
     #tempTableName = "_temp_alter_column_update"
@@ -135,18 +144,16 @@ class migrationPostgresQuery {
      * @param {string} to - The new one, as typeManager() has it
      */
     castOf(value, from, to){
-        const kind = (type) => (/^(smallint|integer|bigint|numeric|decimal|real|double|float)/i.test(type) ? 'number' : /^(character|varchar|text)/i.test(type) ? 'text' : String(type).toLowerCase());
-        const [old, now] = [kind(from), kind(to)];
-        const isJson = (one) => one === 'json' || one === 'jsonb';
+        const [old, now] = [kindOf(from), kindOf(to)];
         if(old === now) return now === 'text' ? value : `${value}::${to}`;
         if(old === 'bytea') return `convert_from(${value}, 'UTF8')${now === 'text' ? '' : `::${to}`}`;
         if(now === 'bytea') return `convert_to(${value}::text, 'UTF8')`;
         if(now === 'text') return value;
         if(old === 'boolean' && now === 'number') return `${value}::integer::${to}`;
         if(old === 'number' && now === 'boolean') return `(${value} <> 0)`;
-        if(isJson(now) && !isJson(old) && old !== 'text') return `to_json(${value})::${to}`;
+        if(now === 'json' && old !== 'text') return `to_json(${value})::${to}`;
         // The value in it, not its text: "5" is 5.
-        if(isJson(old) && !isJson(now)) return `(${value} #>> '{}')::${to}`;
+        if(old === 'json') return `(${value} #>> '{}')::${to}`;
         // No value of one is a value of the other, but a column can have none.
         if(old === 'uuid' || now === 'uuid') return `${value}::text::${to}`;
         return `${value}::${to}`;

@@ -93,6 +93,14 @@ export function statementText(sql, params, dialect) {
     return inPlace ? `${out};` : `${out}; -- params: ${tools.preview(params)}`;
 }
 
+/** Statements as a DO block of PostgreSQL has them: it takes no SELECT whose rows go nowhere, but PERFORM is the same. */
+export function inBlock(sql) {
+    const tokens = tokensOf(sql, 'postgres');
+    if (tokens.some(t => t.kind === 'word' && /^atomic$/i.test(t.value))) return sql;      // the body of a function
+    const selects = tokens.filter((t, i) => (i === 0 || isPunct(tokens[i - 1], ';')) && t.kind === 'word' && /^select$/i.test(t.value));
+    return selects.reduceRight((text, { start, end }) => `${text.slice(0, start)}PERFORM${text.slice(end)}`, sql);
+}
+
 /** Reads a statement word by word. */
 class Reader {
     constructor(sql, tokens, dialect) { this.sql = sql; this.tokens = tokens; this.dialect = dialect; this.at = 0; }

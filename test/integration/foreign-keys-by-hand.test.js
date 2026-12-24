@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { context, engines } from './tables.js';
 import { runner, runScript } from './migrationRunner.js';
+import schema from '../../Migrations/schema.js';
 
 const id = { name: 'id', type: 'integer', primary: true, auto: true, nullable: false };
 const number = (name, more = {}) => ({ name, type: 'integer', nullable: true, ...more });
@@ -26,7 +27,7 @@ for (const eng of engines('foreign-keys')) {
         t.after(drop);
         const page = (book) => db.execute(`INSERT INTO ${q('FkPage')} (book_id) VALUES (${book})`);
         return {
-            db, drop, page,
+            db, drop, page, config,
             /** 'none', or what happens to the page when its book goes */
             rule: async () => {
                 try { await page(99); await db.execute(`DELETE FROM ${q('FkPage')} WHERE book_id = 99`); return 'none'; } catch { /* there is a foreign key */ }
@@ -90,6 +91,16 @@ for (const eng of engines('foreign-keys')) {
         const fails = async (up, message) => { await p.drop(); await assert.rejects(runner(p.db, [tables, up]).migrate(), (error) => message.test(`${error.message} ${error.cause?.message}`)); };
         await fails(async function up() { await this.addForeignKey({ tableName: 'FkPage', column: 'book_id' }); }, /addForeignKey requires \{ tableName, column, refTable \}/);
         await fails(async function up() { await this.addForeignKey({ ...link, refTable: 'FkShelf' }); }, /FkShelf/);
+
+        // Outside a run nothing comes after it that could still make the table.
+        await p.drop();
+        await runner(p.db, [tables]).migrate();
+        class FkScript extends context { constructor() { super(); this.env(p.config); } }
+        const script = new (class extends schema {})(FkScript);
+        await script._ensureReady();
+        await assert.rejects(script.addForeignKey({ ...link, refTable: 'FkShelf' }), /there is no such table/);
+        await script.addForeignKey(link);
+        await assert.rejects(p.page(99), /foreign key/i);
     });
 
     test(`[${eng.name}] a relation that is added has its foreign key and its index`, eng.opts, async (t) => {

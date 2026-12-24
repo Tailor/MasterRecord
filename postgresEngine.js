@@ -527,7 +527,8 @@ class postgresEngine {
                     column_default AS dflt_value,
                     is_nullable AS is_nullable,
                     data_type AS data_type,
-                    CASE WHEN is_generated = 'ALWAYS' THEN 3 ELSE 0 END AS hidden
+                    CASE WHEN is_generated = 'ALWAYS' THEN 3 ELSE 0 END AS hidden,
+                    is_identity = 'YES' AS is_identity
                 FROM information_schema.columns
                 WHERE table_schema = ANY(current_schemas(false))
                   AND table_name = $1
