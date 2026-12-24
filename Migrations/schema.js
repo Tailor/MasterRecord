@@ -1038,8 +1038,9 @@ class schema{
         // In a new database createTable() makes the table as its class is today. So it has the rule already, or has
         // another one of that name, or the column has a type by now that this rule does not fit.
         const isIt = (other) => !!other && !!checkName && other.toLowerCase() === checkName.toLowerCase();
-        const goes = this._madeHere(tableName) || rules.some(r => isIt(r.name))
-            ? await this._later(tableName, change => change.call === 'dropCheck' && (checkName ? isIt(change.checkName) : !change.checkName && change.check === rule.check)) : null;
+        const goes = (this._madeHere(tableName) || rules.some(r => isIt(r.name))
+            ? await this._later(tableName, change => change.call === 'dropCheck' && (checkName ? isIt(change.checkName) : !change.checkName && change.check === rule.check)) : null)
+            || await this._ruleGoesWith(tableName, [...(rule.name ? [rule.name.toLowerCase()] : []), ...wordsOf(rule.check)]);
         if(goes || hasCheck(rules, { check, checkName }, columns, this._guardDialect())){
             if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] addCheck skipped — ${goes ? `${goes.migration} drops this rule of ${tableName} later` : `${tableName} has this rule`}: ${checkName || check}`);
             return;
@@ -1050,6 +1051,18 @@ class schema{
             create: withCheck(sql, name, checkClause({ check, checkName }, (n) => `[${n}]`)),
             copy: live.filter(c => !c.hidden).map(c => ({ column: c.name, value: `[${c.name}]` })),
         }));
+    }
+
+    /**
+     * The later dropColumn() that takes a rule about these columns with it, when the table has another column of that
+     * name already: createTable() made it as the class is today. Null when the rule stays.
+     */
+    async _ruleGoesWith(tableName, names){
+        for(const name of names.filter(one => this._madeHere(tableName)?.has(one))){
+            const next = await this._later(tableName, change => ['dropColumn', 'renameColumn'].includes(change.call) && change.name.toLowerCase() === name);
+            if(next?.call === 'dropColumn') return next;
+        }
+        return null;
     }
 
     /**

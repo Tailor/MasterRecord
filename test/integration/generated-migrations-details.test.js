@@ -78,6 +78,14 @@ describe('generated migrations that change a detail', { concurrency: true }, () 
             await anew(p, [['code', 'id', 'n', 'title'], []]);
         });
 
+        test('a new database, when a column with a rule goes and another one of that name comes', async (t) => {
+            const steps = [item(''), item("code(db){db.integer().nullable().check('code > 0');}"), item(''), item('code(db){db.uuid().nullable();}')];
+            const p = await start(t, eng, steps[0]);
+            await p.migrations(...steps);
+            await anew(p, [['code', 'id', 'n', 'title'], []]);
+            await p.insert({ title: 'new', n: 1, code: '11111111-1111-4111-8111-111111111111' });
+        });
+
         test('a new database, when an index comes after the column has been a longer text', async (t) => {
             const steps = [item(CODE(20)), item('code(db){db.text().nullable();}'), item(CODE(30)), item(CODE(30, '.index()'))];
             const p = await start(t, eng, steps[0]);
