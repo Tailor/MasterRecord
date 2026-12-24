@@ -79,6 +79,7 @@ export default class JoinQuery extends QueryChain {
             this.__skip = main.__skip;
             return;
         }
+        main.__notWithRaw('join');
         const s = main.__queryObject.script;
         if(main.__picks || s.orderBy || s.orderByDesc || s.take || s.skip || s.select || s.distinct){
             throw new Error('masterrecord: in a join, orderBy(), take(), skip(), pick(), select() and distinct() go after join(); before it they would be ignored.');
@@ -134,6 +135,7 @@ export default class JoinQuery extends QueryChain {
         if(!isQuery(other)){
             throw new Error(`masterrecord: ${method}() takes a dbset or query, e.g. .${method}(ctx.Board, 'c => c.board_id', 'b => b.id').`);
         }
+        other.__notWithRaw(method);
         const leftAlias = aliasOf(leftKey, method);
         const rightAlias = aliasOf(rightKey, method);
         // The main table takes its name from the first join when it has no where() yet.

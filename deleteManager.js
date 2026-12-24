@@ -145,9 +145,21 @@ class DeleteManager {
             const relation = entity.__entity[property];
             if (!this._isRelationshipType(relation.type) || relation.cascadeOnDelete === false) continue;
             for (const item of this._loadedChildren(entity, property)) {
-                if (relation.type !== RELATIONSHIP_TYPES.HAS_MANY_THROUGH || this._isLink(entity, property, item)) await this.cascadeDelete(item);
+                const isChild = relation.type === RELATIONSHIP_TYPES.HAS_MANY_THROUGH ? this._isLink(entity, property, item) : !this._hasOtherParent(entity, relation, item);
+                if (isChild) await this.cascadeDelete(item);
             }
         }
+    }
+
+    /**
+     * Was this child given to another parent, or to none, since it was loaded?
+     * Then it is that parent's, and stays.
+     * @private
+     */
+    _hasOtherParent(entity, relation, child) {
+        const link = linkToOwner(entity.__entity, child.__entity, relation);
+        const key = link ? tools.foreignKeyValue(child, link.field) : undefined;
+        return key !== undefined && String(key) !== String(tools.dataValue(entity, tools.getPrimaryKeyObject(entity.__entity)));
     }
 
     /**

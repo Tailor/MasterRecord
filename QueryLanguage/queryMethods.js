@@ -15,6 +15,7 @@ import { operationOf, upsertSql, SET_OPS } from './setterOps.js';
 import FieldTransformer from '../Entity/fieldTransformer.js';
 import { storedValue, comparedValue } from '../Entity/storedValue.js';
 import { toObject } from '../Entity/plainObject.js';
+import { reload } from '../Entity/reloadRow.js';
 import insertManager from '../insertManager.js';
 import { isObject, relationOfColumn } from '../parentLinks.js';
 
@@ -271,6 +272,23 @@ class queryMethods extends QueryChain {
 
     __copy(){ return new queryMethods(this.__entity, this.__context, this); }
 
+    /** raw() sends its SQL as it is. What else the query asks for would be left out without a word, so it is refused. */
+    __run(){
+        const q = super.__run();
+        const s = q.__queryObject.script;
+        if (s.raw && (s.where || s.and.length || s.search)) {
+            throw new Error('masterrecord: raw() sends your SQL as it is, without the conditions of the query. Write them in the SQL.');
+        }
+        if (s.raw && (s.orderBy || s.orderByDesc || (s.thenBy && s.thenBy.length) || hasTake(s) || s.skip)) {
+            throw new Error('masterrecord: raw() sends your SQL as it is, without orderBy(), take() or skip(). Write them in the SQL.');
+        }
+        return q;
+    }
+
+    __notWithRaw(name){
+        if (this.__queryObject.script.raw) throw new Error(`masterrecord: ${name}() cannot be combined with raw().`);
+    }
+
     /** Whether `other`, made from this query, has the same rows: clauses only add conditions, so none was added. */
     __sameRows(other){
         const a = this.__queryObject.script, b = other.__queryObject.script;
@@ -487,6 +505,7 @@ class queryMethods extends QueryChain {
         }
         const column = (def.relationshipType === 'belongsTo' && def.foreignKey) ? def.foreignKey : (def.name || field);
         const q = this.__runOnRows();
+        q.__notWithRaw(fn.toLowerCase());
         q.__addQueryFilters();
         q.__nameTable();
         const engine = await q.__ready();
@@ -909,14 +928,14 @@ class queryMethods extends QueryChain {
      */
     async executeDelete(){
         const q = this.__runWrite('executeDelete');
-        return q.__runExecute(eng => eng.executeDelete(q.__queryObject.script, q.__entity));
+        return q.__runExecute(eng => eng.executeDelete(q.__queryObject.script, q.__entity), true);
     }
 
     /** The copy that a set-based write runs. It refuses what the statement would leave out: that would reach more rows than written. */
     __runWrite(name){
         const q = this.__run();
         const s = q.__queryObject.script;
-        if (s.raw) throw new Error(`masterrecord: ${name}() cannot be combined with raw().`);
+        q.__notWithRaw(name);
         if (q.__includes.length) throw new Error(`masterrecord: ${name}() does not support include() — filter on the table's own columns.`);
         if (hasTake(s) || s.skip) {
             throw new Error(`masterrecord: ${name}() writes every row the conditions match and cannot be limited with take() or skip(). Read the keys of those rows first and name them: .where('r => r.id.any($$)', ids).${name}(...).`);
@@ -930,12 +949,13 @@ class queryMethods extends QueryChain {
         return q;
     }
 
-    async __runExecute(fn){
+    async __runExecute(fn, deletes = false){
         const ctx = this.__context;
         const engine = await this.__ready();
         const run = async () => {
             const affected = await fn(engine);
-            ctx._tableChanged(this.__entity.__name);
+            if (deletes) ctx._rowsDeleted(this.__entity.__name);
+            else ctx._tableChanged(this.__entity.__name);
             return affected;
         };
         // Inside a user transaction (this context's, or the one another context
@@ -1083,6 +1103,7 @@ class queryMethods extends QueryChain {
     /** Terminal for groupBy(): project aggregates per group (see groupBy()). */
     async aggregate(spec, opts = {}){
         const q = this.__run();
+        q.__notWithRaw('groupBy');
         const groups = q.__groupBy;
         if (!groups || !groups.length) throw new Error('masterrecord: aggregate() must follow groupBy().');
         if (!spec || typeof spec !== 'object' || !Object.keys(spec).length) throw new Error('masterrecord: aggregate({ alias: "count" | [fn, column] }) requires at least one aggregate.');
@@ -1457,12 +1478,12 @@ class queryMethods extends QueryChain {
         return toCountNumber(raw);
     }
 
-    /** The name of the entity's primary key column, or null. */
-    __primaryKeyName() {
-        for (const fieldName in this.__entity) {
-            if (this.__entity[fieldName]?.primary === true) return fieldName;
-        }
-        return null;
+    /** Sort by the primary key, by every column of a composite one. */
+    __orderByKey(descending) {
+        tools.primaryKeys(this.__entity).forEach((key, i) => {
+            if (i === 0) this.__addOrder(descending ? 'orderByDescending' : 'orderBy', `e => e.${key}`);
+            else (this.__queryObject.script.thenBy ||= []).push({ field: key, dir: descending ? 'DESC' : 'ASC' });
+        });
     }
 
     /** Whether the query says what order it wants: a sort, or a full-text search (best match first). */
@@ -1476,8 +1497,7 @@ class queryMethods extends QueryChain {
      */
     async first() {
         const q = this.__run();
-        const primaryKey = q.__primaryKeyName();
-        if (primaryKey && !q.__hasOrder()) q.__addOrder('orderBy', `e => e.${primaryKey}`);
+        if (!q.__hasOrder()) q.__orderByKey(false);
         q.__queryObject.script.take = 1;
         return q.__single();
     }
@@ -1487,6 +1507,7 @@ class queryMethods extends QueryChain {
      */
     async last() {
         const q = this.__run();
+        q.__notWithRaw('last');
         const s = q.__queryObject.script;
         if (s.search && !(s.orderBy || s.orderByDesc || (s.thenBy && s.thenBy.length))) {
             throw new Error('masterrecord: last() after search() needs an orderBy(): a search has no last row of its own.');
@@ -1497,8 +1518,7 @@ class queryMethods extends QueryChain {
             s.orderByDesc = ascending;
             s.thenBy = (s.thenBy || []).map((key) => ({ ...key, dir: key.dir === 'DESC' ? 'ASC' : 'DESC' }));
         } else {
-            const primaryKey = q.__primaryKeyName();
-            if (primaryKey) q.__addOrder('orderByDescending', `e => e.${primaryKey}`);
+            q.__orderByKey(true);
         }
         s.take = 1;
         return q.__single();
@@ -1512,6 +1532,7 @@ class queryMethods extends QueryChain {
     }
 
     async __exists() {
+        if (this.__queryObject.script.take === 0) return false;
         this.__queryObject.script.take = 1;
         return (await this.__single()) !== null;
     }
@@ -1568,6 +1589,7 @@ class queryMethods extends QueryChain {
      * filters apply. `sub` is a copy of its own (see __values).
      */
     __subquerySql(sub, methodName, dbType){
+        sub.__notWithRaw('any');
         sub.__addQueryFilters();
         sub.__nameTable();
         const script = sub.__queryObject.script;
@@ -1590,6 +1612,8 @@ class queryMethods extends QueryChain {
         const { query, params } = engine.buildQuery(script, sub.__entity, sub.__context);
         if(dbType === 'postgres') return moveParameters(query, params, this.__queryObject.parameters);
         for(const v of params){ this.__queryObject.parameters.addParam(v, dbType); }
+        // MySQL refuses a LIMIT in the subquery of an IN itself, not in a table inside it.
+        if(dbType === 'mysql' && (hasTake(script) || script.skip)) return `SELECT * FROM (${onOneLine(query)}) AS limited_`;
         return onOneLine(query);
     }
 
@@ -2093,6 +2117,7 @@ class queryMethods extends QueryChain {
             }
 
             // Mark entity for deletion — dirty, so register it in the dirty index.
+            this.__context.__noteRemoved(this);
             this.__state = 'delete';
             if (typeof this.__context.__markDirty === 'function') {
                 this.__context.__markDirty(this);
@@ -2105,62 +2130,7 @@ class queryMethods extends QueryChain {
         };
 
         // Reload entity from database
-        newEntity.reload = async function() {
-            if (!this.__context) {
-                throw new Error('Cannot reload: entity is not attached to a context');
-            }
-
-            // Get primary key
-            let primaryKey = null;
-            for (const fieldName in this.__entity) {
-                if (this.__entity[fieldName]?.primary === true) {
-                    primaryKey = fieldName;
-                    break;
-                }
-            }
-
-            const primaryKeyValue = this[primaryKey];
-
-            if (!primaryKeyValue) {
-                throw new Error('Cannot reload: entity has no primary key value');
-            }
-
-            // Fetch fresh from database
-            const EntityClass = this.__context[this.__name];
-            // No tracking: reading the values for THIS instance must not release it
-            // or track a second copy.
-            const fresh = await EntityClass.asNoTracking().findById(primaryKeyValue);
-            if (!fresh) {
-                throw new Error(
-                    `Cannot reload: ${this.__name} with ${primaryKey}=${primaryKeyValue} not found`
-                );
-            }
-
-            // Copy all field values from fresh entity to this entity
-            for (const fieldName in this.__entity) {
-                if (fieldName.startsWith('__')) continue;
-
-                const fieldDef = this.__entity[fieldName];
-                const isRelationship = fieldDef?.type === 'hasMany' ||
-                                       fieldDef?.type === 'hasOne' ||
-                                       fieldDef?.relationshipType === 'belongsTo';
-
-                // Only reload scalar fields
-                if (!isRelationship) {
-                    tools.setSlot(this, "_" + fieldName, tools.getSlot(fresh, "_" + fieldName));
-                }
-            }
-
-            // Reset dirty fields and state
-            this.__dirtyFields = [];
-            this.__state = 'track';
-            // Reload resets ORIGINAL values to the database state (EF Reload())
-            // so the next concurrency check compares against the current row.
-            if (typeof this.__context._refreshOriginalValues === 'function') {
-                this.__context._refreshOriginalValues(this);
-            }
-            return this;
-        };
+        newEntity.reload = reload;
 
         // Clone entity for duplication
         newEntity.clone = function() {
@@ -2255,6 +2225,7 @@ class queryMethods extends QueryChain {
     }
 
     remove(entityValue){
+        this.__context.__noteRemoved(entityValue);
         entityValue.__state = "delete";
         if (entityValue.__noTracking) entityValue.__noTracking = false;
         entityValue.__entity = this.__entity;

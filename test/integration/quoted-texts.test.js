@@ -5,12 +5,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { engines } from './tables.js';
 
-class Word {
+class QtWord {
     id(db) { db.integer().primary().auto(); }
     name(db) { db.string(); }
     n(db) { db.integer(); }
 }
-class Use {
+class QtUse {
     id(db) { db.integer().primary().auto(); }
     word_id(db) { db.integer(); }
     kind(db) { db.string(); }
@@ -19,11 +19,11 @@ class Use {
 const NAMES = ['a.b', 'x', "it's", 'US$', 'C:\\temp', '$$', 'p.name.any(1)', 'say "hi"', 'tab\there', '50%', '?', '$1', 'a, b', 'null', 'true', 'a  b'];
 
 async function seeded(eng) {
-    const { db } = await eng.open([Word, Use]);
-    await db.Word.insert(NAMES.map((name, i) => ({ name, n: i + 1 })));
-    await db.Use.insert(NAMES.map((_, i) => ({ word_id: i + 1, kind: 'k' })));
+    const { db } = await eng.open([QtWord, QtUse]);
+    await db.QtWord.insert(NAMES.map((name, i) => ({ name, n: i + 1 })));
+    await db.QtUse.insert(NAMES.map((_, i) => ({ word_id: i + 1, kind: 'k' })));
     db.clearChangeTracker();
-    const names = async (text, ...args) => (await db.Word.where(text, ...args).orderBy((p) => p.id).toList()).map((w) => w.name);
+    const names = async (text, ...args) => (await db.QtWord.where(text, ...args).orderBy((p) => p.id).toList()).map((w) => w.name);
     return { db, names };
 }
 
@@ -71,11 +71,11 @@ for (const eng of engines('quoted-texts')) {
 
     test(`[${eng.name}] a quoted text in a subquery and in a join is left as it is`, eng.opts, async () => {
         const { db } = await seeded(eng);
-        const uses = async (words) => (await db.Use.where((u) => u.kind == $$ && u.word_id.any($$), 'k', words.select((w) => w.id)).orderBy((u) => u.id).toList()).map((u) => u.word_id);
-        assert.deepEqual(await uses(db.Word.where((w) => w.name == '$1' || w.name == $$, 'x')), [2, 12]);
-        assert.deepEqual(await uses(db.Word.where((w) => w.name == 'a  b')), [16]);
+        const uses = async (words) => (await db.QtUse.where((u) => u.kind == $$ && u.word_id.any($$), 'k', words.select((w) => w.id)).orderBy((u) => u.id).toList()).map((u) => u.word_id);
+        assert.deepEqual(await uses(db.QtWord.where((w) => w.name == '$1' || w.name == $$, 'x')), [2, 12]);
+        assert.deepEqual(await uses(db.QtWord.where((w) => w.name == 'a  b')), [16]);
 
-        const joined = await db.Use.where((u) => u.kind == $$, 'k').join(db.Word.where((w) => w.name == '$1'), (u) => u.word_id, (w) => w.id)
+        const joined = await db.QtUse.where((u) => u.kind == $$, 'k').join(db.QtWord.where((w) => w.name == '$1'), (u) => u.word_id, (w) => w.id)
             .where((u) => u.word_id == $$, 12).pick((u) => u.word_id).toList();
         assert.deepEqual(joined, [{ word_id: 12 }]);
     });

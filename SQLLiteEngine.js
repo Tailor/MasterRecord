@@ -868,7 +868,7 @@ class SQLLiteEngine {
 						persistedValue = (model.__entity[fieldName] && model.__entity[fieldName].relationshipType === "belongsTo") ? tools.foreignKeyValue(model, fieldName) : model[fieldName];
 				}
 				if(tools.isMissingValue(entityDef, persistedValue)){
-					throw `Entity ${model.__entity.__name} column ${fieldName} is a required Field`;
+					throw new Error(`Entity ${model.__entity.__name} column ${fieldName} is a required Field`);
 				}
 			}
 
@@ -983,7 +983,7 @@ class SQLLiteEngine {
                     persistedValue = (model.__entity[fieldName] && model.__entity[fieldName].relationshipType === "belongsTo") ? tools.foreignKeyValue(model, fieldName) : model[fieldName];
                 }
                 if(tools.isMissingValue(entityDef, persistedValue)){
-                    throw `Entity ${model.__entity.__name} column ${fieldName} is a required Field`;
+                    throw new Error(`Entity ${model.__entity.__name} column ${fieldName} is a required Field`);
                 }
             }
 

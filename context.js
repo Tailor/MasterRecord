@@ -24,7 +24,7 @@ import SQLLiteEngine from './SQLLiteEngine.js';
 import MySQLEngine from './mySQLEngine.js';
 import insertManager from './insertManager.js';
 import { carriedRows, insertWaves, joinNewParents } from './insertOrder.js';
-import { fieldsToWrite, forgetParents, linkToOwner, relationOfColumn } from './parentLinks.js';
+import { fieldsToWrite, forgetParents, linkToOwner, parentRelations, relationOfColumn } from './parentLinks.js';
 import { editsSinceSent, forgetSent } from './Entity/sentValues.js';
 import deleteManager from './deleteManager.js';
 import EntityTrackerModel from './Entity/entityTrackerModel.js';
@@ -373,6 +373,16 @@ class EntityValidationError extends ContextError {
     }
 }
 
+const ownedNames = new WeakMap();   // entity definition -> the names of its owned() fields
+function ownedFields(def) {
+    let names = ownedNames.get(def);
+    if (!names) {
+        names = Object.keys(def).filter(k => !k.startsWith('__') && def[k] && typeof def[k] === 'object' && def[k].owned);
+        ownedNames.set(def, names);
+    }
+    return names;
+}
+
 /**
  * MasterRecord Database Context
  *
@@ -406,6 +416,7 @@ class context {
     // writes whenever the two disagreed (a stale/colliding id in one but not the
     // other). All mutations go through __track / __untrack / __clearTracked.
     __trackedEntitiesMap = new Map();  // __ID -> entity; the authority
+    __neverSaved = new WeakSet();      // removed after add() or new(), before a save
     // Identity index beside the map: "<table>\0<primary key>" -> the tracked
     // instance of that row a query's read replaces, or which has pending changes.
     // __identityCopies holds the row's clean copy while an instance with pending
@@ -2325,7 +2336,7 @@ class context {
             const f = def[key];
             if (key.startsWith('__') || !f || typeof f !== 'object' || Array.isArray(f)) continue;
             if (f.type === 'hasOne' || f.type === 'hasMany' || f.type === 'hasManyThrough') continue;
-            if (f.virtual === true || f.computedSql) continue;
+            if (f.virtual === true || f.computedSql || f.lifecycle === true) continue;
             if (!includePrimary && f.primary === true) continue;
             out.push(key);
         }
@@ -2357,6 +2368,7 @@ class context {
                 if (!allowed.includes(s)) throw new Error(`masterrecord: entry.state must be one of ${allowed.join(', ')}`);
                 if (s === 'detached') { ctx.__untrack([entity]); return; }
                 entity.__context = ctx;
+                if (s === 'delete') ctx.__noteRemoved(entity);
                 entity.__state = s;
                 if (s === 'track') {
                     entity.__dirtyFields = [];
@@ -2426,7 +2438,7 @@ class context {
     /** EF `ChangeTracker.HasChanges()`: are there pending inserts/updates/deletes? */
     hasChanges() {
         for (const e of this.__dirtyEntities) {
-            if (e && e.__state && e.__state !== 'track') return true;
+            if (e && e.__state && e.__state !== 'track' && !this.__isNeverSaved(e)) return true;
         }
         return false;
     }
@@ -3883,7 +3895,8 @@ class context {
         const collectChangeSet = () => {
             const cs = [];
             for (const e of this.__dirtyEntities) {
-                if (e && e.__state && e.__state !== 'track') { if (!isTheirs(e)) cs.push(e); }
+                if (e && this.__isNeverSaved(e)) this.__untrack([e]);
+                else if (e && e.__state && e.__state !== 'track') { if (!isTheirs(e)) cs.push(e); }
                 else this.__dirtyEntities.delete(e);
             }
             return cs;
@@ -3925,6 +3938,7 @@ class context {
         // across the per-state batch processors — which is how a delete (never
         // reset to 'track') used to be stranded forever.
         const affectedTables = new Set();
+        const deletedFrom = new Set();
         const unit = {
             /** Row -> the change this save writes. */
             rows: new Map(),
@@ -3975,6 +3989,7 @@ class context {
             for (const tableName of affectedTables) {
                 this._tableChanged(tableName);
             }
+            for (const [entity, { wasDelete }] of unit.rows) if (wasDelete) this._rowsDeleted(entity.__name, deletedFrom);
 
             this._reconcileFlushed(unit.rows);
             if (this._hasListeners('savedChanges')) {
@@ -4021,6 +4036,7 @@ class context {
     _reconcileFlushed(rows) {
         const detach = [];
         for (const [entity, { generation, wasDelete }] of rows) {
+            this.__neverSaved.delete(entity);
             forgetParents(entity);
             const edits = editsSinceSent(entity);
             forgetSent(entity);
@@ -4044,6 +4060,8 @@ class context {
                 // original-value snapshot (EF does the same after SaveChanges),
                 // so the next concurrency check compares against these values.
                 this._refreshOriginalValues(entity);
+                // A change inside an owned value calls no setter that would track the row again.
+                if (ownedFields(entity.__entity).length > 0) continue;
             }
             detach.push(entity);
         }
@@ -4106,8 +4124,9 @@ class context {
         return field ? storedValue(value, def[field], def.__name, field, this.isPostgres) : value;
     }
 
-    /** What `__originalValues` keeps of a value that was just written: of a concurrency token the stored form, as a read gives it. */
+    /** What `__originalValues` keeps of a value that was just written: of a concurrency token the stored form, as a read gives it, of an owned value its text. */
     _originalForm(def, field, value) {
+        if (def[field].owned && value !== null && typeof value === 'object') return JSON.stringify(value);
         return def[field].concurrencyToken === true ? this._storedForm(def, field, value) : value;
     }
 
@@ -4123,10 +4142,7 @@ class context {
         const asJson = (v) => (v === undefined || v === null) ? null : (typeof v === 'string' ? v : JSON.stringify(v));
         for (const e of this.__trackedEntitiesMap.values()) {
             if (!e || !e.__entity || e.__noTracking || e.__state === 'insert' || e.__state === 'delete' || isTheirs(e)) continue;
-            const def = e.__entity;
-            for (const k of Object.keys(def)) {
-                const f = def[k];
-                if (k.startsWith('__') || !f || typeof f !== 'object' || !f.owned) continue;
+            for (const k of ownedFields(e.__entity)) {
                 if (Array.isArray(e.__dirtyFields) && e.__dirtyFields.includes(k)) continue;
                 const originals = e.__originalValues;
                 if (!originals || !(k in originals)) continue;
@@ -4365,6 +4381,17 @@ class context {
         changed.get(this._queryCache).add(tableName);
     }
 
+    /** Rows of a table were deleted, and by the database the rows that point at them, or their keys: those tables changed too. */
+    _rowsDeleted(tableName, seen = new Set()) {
+        if (seen.has(tableName)) return;
+        seen.add(tableName);
+        this._tableChanged(tableName);
+        const isIt = (name) => name === tableName || `${this.tablePrefix || ''}${name}` === tableName || tools.capitalizeFirstLetter(String(name)) === tableName;
+        for (const def of this.__entities) {
+            if (parentRelations(def).some(r => isIt(r.table))) this._rowsDeleted(def.__name, seen);
+        }
+    }
+
     /** Names the database this context reads (the file, or the server's database and schemas) in the cache of the process, or in one that several processes share. */
     _databaseId() {
         const engine = this._SQLEngine;
@@ -4506,11 +4533,19 @@ class context {
         // + entity.delete() per id — N SELECTs and N transactions, despite the
         // docstring). Bypasses the change tracker like EF's ExecuteDelete.
         await this._ensureReady();
-        const tableName = EntityClass.__entity.__name;
-        const pk = tools.getPrimaryKeyObject(EntityClass.__entity) || 'id';
+        const def = EntityClass.__entity;
+        const tableName = def.__name;
+        if (tools.isCompositeKey(def)) {
+            throw new Error(`bulkDelete() finds a row by one key, and ${entityName} has ${tools.primaryKeys(def).join(' and ')}. Use ${entityName}.where(...).executeDelete().`);
+        }
+        const pk = tools.getPrimaryKeyObject(def) || 'id';
+        // Only rows this entity can see: of its own type, and those its query filters let through.
+        if (def.__tph?.isDerived || this._queryFiltersFor(tableName).length > 0 || (def.__tph && this._queryFiltersFor(def.__tph.typeName).length > 0)) {
+            return EntityClass.where(`r => r.${pk}.any($$)`, ids).executeDelete();
+        }
         const run = async () => {
-            const result = await this._SQLEngine.bulkDelete(tableName, ids.map(id => this._storedForm(EntityClass.__entity, pk, id)), pk);
-            this._tableChanged(tableName);
+            const result = await this._SQLEngine.bulkDelete(tableName, ids.map(id => this._storedForm(def, pk, id)), pk);
+            this._rowsDeleted(tableName);
             return (typeof this._SQLEngine.affectedRows === 'function') ? this._SQLEngine.affectedRows(result) : ids.length;
         };
         return this._unitOfWork(run);
@@ -4843,17 +4878,8 @@ class context {
             // Mark all fields as potentially modified
             entity.__dirtyFields = entity.__dirtyFields || [];
 
-            // If no dirty fields yet, mark all non-metadata fields as dirty
-            if (entity.__dirtyFields.length === 0) {
-                // Security: Use Object.keys() instead of for...in to avoid prototype pollution
-                for (const fieldName of Object.keys(entity.__entity)) {
-                    if (!fieldName.startsWith('__') &&
-                        entity.__entity[fieldName].type !== 'hasMany' &&
-                        entity.__entity[fieldName].type !== 'hasOne') {
-                        entity.__dirtyFields.push(fieldName);
-                    }
-                }
-            }
+            // If no dirty fields yet, mark every column that can be written as dirty
+            if (entity.__dirtyFields.length === 0) entity.__dirtyFields = this._scalarFields(entity);
         }
 
         // Ensure context reference
@@ -4997,6 +5023,19 @@ class context {
             if (isInScope(scope)) scope.others.delete(model);
             else if (isNew) scope.others.add(model);
         }
+    }
+
+    /**
+     * A row is about to be removed. When it was only added and not saved yet,
+     * there is nothing to delete: the next save leaves it out, unless a save
+     * that is running now still inserts it (see _reconcileFlushed).
+     */
+    __noteRemoved(model) {
+        if (model.__state === 'insert') this.__neverSaved.add(model);
+    }
+
+    __isNeverSaved(model) {
+        return model.__state === 'delete' && this.__neverSaved.has(model);
     }
 
     /**

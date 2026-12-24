@@ -9,18 +9,18 @@ import { engines } from './tables.js';
 const AS_JSON = { toDatabase: (v) => (v == null ? v : JSON.stringify(v)), fromDatabase: (v) => (v == null ? v : JSON.parse(v)) };
 const DAY = new Date('2026-07-01T08:00:00Z');
 
-class Dated { id(db) { db.integer().primary().auto(); } title(db) { db.string(); } token(db) { db.datetime().concurrencyToken(); } }
-class Texted { id(db) { db.integer().primary().auto(); } title(db) { db.string(); } token(db) { db.text().concurrencyToken(); } }
-class Listed { id(db) { db.integer().primary().auto(); } title(db) { db.string(); } token(db) { db.text().transform(AS_JSON).concurrencyToken(); } }
+class TfDated { id(db) { db.integer().primary().auto(); } title(db) { db.string(); } token(db) { db.datetime().concurrencyToken(); } }
+class TfTexted { id(db) { db.integer().primary().auto(); } title(db) { db.string(); } token(db) { db.text().concurrencyToken(); } }
+class TfListed { id(db) { db.integer().primary().auto(); } title(db) { db.string(); } token(db) { db.text().transform(AS_JSON).concurrencyToken(); } }
 
 for (const eng of engines('token-forms')) {
     for (const [what, set, first, second] of [
-        ['a Date', 'Dated', DAY, new Date(+DAY + 5000)],
-        ['a number in a column of text', 'Texted', 5, 6],
-        ['a list behind a transformer', 'Listed', ['a'], ['b', 'c']],
+        ['a Date', 'TfDated', DAY, new Date(+DAY + 5000)],
+        ['a number in a column of text', 'TfTexted', 5, 6],
+        ['a list behind a transformer', 'TfListed', ['a'], ['b', 'c']],
     ]) {
         test(`[${eng.name}] a token given as ${what} is no clash with itself`, eng.opts, async () => {
-            const { db, Context } = await eng.open([Dated, Texted, Listed]);
+            const { db, Context } = await eng.open([TfDated, TfTexted, TfListed]);
             const row = db[set].new();
             row.title = 'one'; row.token = first;
             await db.saveChanges();
