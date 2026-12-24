@@ -164,7 +164,7 @@ The version in brackets is the one a method came in, from 1.33 on.
 | `db.computed('expr', { stored: true })` | `HasComputedColumnSql` | `GENERATED ALWAYS AS (expr) STORED\|VIRTUAL`; never written, read back after insert |
 | `db.check('qty >= 0', 'CK_name')` | `HasCheckConstraint` | Column CHECK constraint |
 | `db.owned(Address)` / `db.owned()` | `OwnsOne().ToJson()` / `ComplexProperty` | JSON column, hydrated class on read, nested mutations detected at save |
-| `db.manyToMany('Tag', { through?, foreignKey?, otherKey? })` | `HasMany().WithMany()` (skip navigation) | Implicit join entity (`PostTag`) synthesized by the context |
+| `db.manyToMany('Tag', { through?, foreignKey?, otherKey? })` | `HasMany().WithMany()` (skip navigation) | Implicit join entity (`PostTag`) synthesized by the context. Deleting a post deletes its links, never the tags (1.59.0; before, the tags went too when they were loaded) |
 | `ctx.dbset(Cat, { extends: Animal, discriminator?, value? })` | TPH (`HasDiscriminator().HasValue()`) | One table + discriminator; `ctx.Cat` filtered by type; `ctx.Animal` materializes derived types |
 | `(await post.tags).add(tag)` / `.remove(tag)`; `entry(e).collection(nav).add/remove/load`; `entry(e).reference(nav).load` | `Collection(n).Add/Remove/Load`, `Reference(n).Load` | Tracked; persisted by `saveChanges()` |
 

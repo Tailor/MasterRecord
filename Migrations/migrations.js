@@ -734,6 +734,15 @@ class Migrations{
             item.newIndexes.forEach((indexInfo) => MT.createIndex("down", indexInfo));
             item.newCompositeIndexes.forEach((indexInfo) => MT.createCompositeIndex("down", indexInfo));
 
+            // Going forward too, for an index over a column that goes: MySQL takes it along with
+            // its last column, and refuses to leave a unique one with fewer when the values repeat. Also
+            // for one whose name a new index takes. The others stay until the new ones are there.
+            const newNames = new Set([...item.newIndexes, ...item.newCompositeIndexes].map(indexInfo => indexInfo.indexName));
+            const goesFirst = (indexInfo) => newNames.has(indexInfo.indexName)
+                || (indexInfo.columns || [indexInfo.columnName]).some(column => item.deletedColumns.includes(column));
+            item.deletedIndexes.filter(goesFirst).forEach((indexInfo) => MT.dropIndex("up", indexInfo));
+            item.deletedCompositeIndexes.filter(goesFirst).forEach((indexInfo) => MT.dropCompositeIndex("up", indexInfo));
+
             // Add new columns. Bake the FULL column spec into the generated
             // migration (self-contained) instead of `table.<col>`, which was
             // re-derived from a live snapshot↔entities diff at apply time and
@@ -768,17 +777,13 @@ class Migrations{
                 MT.createIndex("up", indexInfo);
             });
 
-            item.deletedIndexes.forEach(function (indexInfo, _index) {
-                MT.dropIndex("up", indexInfo);
-            });
+            item.deletedIndexes.filter(indexInfo => !goesFirst(indexInfo)).forEach((indexInfo) => MT.dropIndex("up", indexInfo));
 
             item.newCompositeIndexes.forEach(function (indexInfo, _index) {
                 MT.createCompositeIndex("up", indexInfo);
             });
 
-            item.deletedCompositeIndexes.forEach(function (indexInfo, _index) {
-                MT.dropCompositeIndex("up", indexInfo);
-            });
+            item.deletedCompositeIndexes.filter(indexInfo => !goesFirst(indexInfo)).forEach((indexInfo) => MT.dropCompositeIndex("up", indexInfo));
 
             // ... and one that up() dropped comes back once its columns are there again.
             item.deletedIndexes.forEach((indexInfo) => MT.dropIndex("down", indexInfo));

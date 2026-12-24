@@ -135,14 +135,31 @@ class DeleteManager {
      * Delete the children that were loaded with a row. The others are the
      * database's: its foreign keys say what becomes of them. The same goes for
      * the children of a relation with stopCascadeOnDelete().
+     *
+     * manyToMany() and hasManyThrough() hold the rows this one is linked to, and
+     * those are not its children: only the links are, and the database takes them.
      * @private
      */
     async _deleteLoadedChildren(entity) {
         for (const property of Object.keys(entity.__entity)) {
             const relation = entity.__entity[property];
             if (!this._isRelationshipType(relation.type) || relation.cascadeOnDelete === false) continue;
-            for (const item of this._loadedChildren(entity, property)) await this.cascadeDelete(item);
+            for (const item of this._loadedChildren(entity, property)) {
+                if (relation.type !== RELATIONSHIP_TYPES.HAS_MANY_THROUGH || this._isLink(entity, property, item)) await this.cascadeDelete(item);
+            }
         }
+    }
+
+    /**
+     * Is this a row of the join entity? A hasManyThrough() that was saved with
+     * its join rows (`team.people = [{ person_id: 1 }]`) still holds those.
+     * @private
+     */
+    _isLink(entity, property, item) {
+        const relation = entity.__entity[property];
+        if (relation.implicitJoin) return false;
+        const table = relation.foreignTable || property;
+        return item.__entity.__name === table || item.__entity.__name === (entity.__context?.tablePrefix || '') + table;
     }
 
     /**
