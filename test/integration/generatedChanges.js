@@ -50,7 +50,12 @@ export async function start(t, eng, models) {
         async script(name) {
             const file = path.join(p.dir, name);
             await p.run(['script', 'rowContext', '-o', file]);
-            for (const statement of statementsOf(eng, file)) await db.execute(statement);
+            try { for (const statement of statementsOf(eng, file)) await db.execute(statement); }
+            catch (error) {
+                // psql closes its connection after an error, and what the script had begun is undone.
+                if (eng.name === 'postgres') await db.execute('ROLLBACK');
+                throw error;
+            }
         },
         /** Change the source of one migration. */
         edit(at, change) {

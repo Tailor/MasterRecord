@@ -740,9 +740,10 @@ class schema{
         const name = columnOf(column);
         const now = await this._columnsNow(tableName, [name], [column.computedSql]);
         if(now.gone) return now.skip('alterColumn');
-        // In a new database it is as today already. What it was in between may not go with the other columns, or with its indexes.
+        // In a new database it is as today already. What it was in between may not go with the other columns, or with its
+        // indexes. But a later change of only the type needs it: that one says nothing of the rest.
         const made = this._madeHere(tableName)?.get(now.name(name).toLowerCase());
-        const next = made && await this._later(tableName, change => ['alterColumn', 'dropColumn'].includes(change.call) && [name, now.name(name)].some(one => one.toLowerCase() === change.name.toLowerCase()));
+        const next = made && await this._later(tableName, change => ['alterColumn', 'dropColumn'].includes(change.call) && !change.onlyType && [name, now.name(name)].some(one => one.toLowerCase() === change.name.toLowerCase()));
         if(next){
             if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] alterColumn skipped — ${next.migration} changes ${tableName}.${name} again`);
             return;

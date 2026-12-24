@@ -132,6 +132,16 @@ for (const eng of engines('later-dropped')) {
         assert.deepEqual([filled, await indexes()], [['idx_sgdoc_fts(title)'], ['idx_sgdoc_fts(title)']]);
     });
 
+    test(`[${eng.name}] a later change of only the type keeps what an earlier one said, in a new database too`, eng.opts, async (t) => {
+        const { db, insert } = await open(t);
+        await runner(db, [first(['title', 'label'], ['term']),
+            async function up() { await this.alterColumn({ tableName: 'SgDoc', name: 'title', type: 'string', typeSize: 40, nullable: true, default: 'x' }); },
+            async function up() { await this.alterColumn({ tableName: 'SgDoc', name: 'title', type: 'string', typeSize: 60 }); },
+        ]).migrate();
+        await insert({ label: 'a' });
+        assert.deepEqual((await db.query(`SELECT title FROM ${q('SgDoc')}`)).map(r => r.title), ['x']);
+    });
+
     if (eng.name === 'postgres') test(`[${eng.name}] alterColumn() takes the default away, but not the number of a key`, eng.opts, async (t) => {
         const { db, insert } = await open(t);
         await runner(db, [first(['title', 'label'], ['term']),
