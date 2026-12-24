@@ -213,7 +213,7 @@ class InsertManager {
         for (const row of rows) {
             const def = row.__entity;
             const columns = generatedColumns(def).filter(k => def[k].computedSql || (!putComputed && isUnset(tools.dataValue(row, k))));
-            const keys = tools.primaryKeys(def).map(k => tools.dataValue(row, k));
+            const keys = tools.primaryKeys(def).map(k => tools.keyValue(row, k));
             const dbset = row.__context && def.__name ? row.__context[def.__name] : null;
             if (columns.length === 0 || keys.length === 0 || keys.some(isUnset) || !dbset || typeof dbset.asNoTracking !== 'function') continue;
             if (!byEntity.has(def)) byEntity.set(def, []);
@@ -222,21 +222,26 @@ class InsertManager {
         for (const [def, list] of byEntity) {
             const names = tools.primaryKeys(def);
             if (!names.every(k => this._isValidIdentifier(k))) continue;
-            const size = names.length === 1 ? 500 : 1;
+            // Every part of the key is asked for by itself: of a key with two parts that can be more rows than these, so fewer at once.
+            const size = names.length === 1 ? 500 : 50;
+            const together = (values) => JSON.stringify(values.map(String));
             for (let i = 0; i < list.length; i += size) {
                 const part = list.slice(i, i + size);
                 let q = part[0].row.__context[def.__name].asNoTracking().ignoreQueryFilters();
-                if (part.length > 1) q = q.where(`r => r.${names[0]}.any($$)`, part.map(p => p.keys[0]));
-                else names.forEach((k, at) => { q = q.where(`r => r.${k} == $$`, part[0].keys[at]); });
-                const stored = new Map((await q.toObjectList()).map(r => [String(r[names[0]]), r]));
+                names.forEach((k, at) => {
+                    const values = [...new Set(part.map(p => p.keys[at]))];
+                    q = values.length > 1 ? q.where(`r => r.${k}.any($$)`, values) : q.where(`r => r.${k} == $$`, values[0]);
+                });
+                const found = await q.toObjectList();
+                const stored = new Map(found.map(r => [together(names.map(k => r[k] ?? r[def[k].foreignKey])), r]));
                 for (const { row, columns, keys } of part) {
-                    const found = stored.get(String(keys[0]));
-                    if (!found) continue;
+                    const values = part.length === 1 ? found[0] : stored.get(together(keys));
+                    if (!values) continue;
                     for (const col of columns) {
-                        if (found[col] === undefined) continue;
-                        if (putComputed) { putComputed(row, col, found[col]); continue; }
+                        if (values[col] === undefined) continue;
+                        if (putComputed) { putComputed(row, col, values[col]); continue; }
                         if (!def[col].computedSql && !isUnset(tools.dataValue(row, col))) continue;    // given while the default was read
-                        row[col] = found[col];
+                        row[col] = values[col];
                         noteGiven(row, col);
                     }
                 }

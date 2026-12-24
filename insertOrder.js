@@ -241,26 +241,58 @@ export function tableOf(context, name) {
     return def ? def.__name : name;
 }
 
+const graphs = new WeakMap();      // context -> its tables, worked out once
+
+/**
+ * Which tables point at which: `children` of a table, and how `deep` it stands below those that point at nothing.
+ * Tables that point at each other, directly or through others, stand equally deep.
+ */
+export function tableGraph(context) {
+    const defs = [...context.__entities, ...(context.__derivedEntities || [])];
+    const known = graphs.get(context);
+    if (known && known.defs.length === defs.length && known.defs.every((def, i) => def === defs[i])) return known;
+    const parents = new Map();
+    const children = new Map();
+    const put = (map, table, other) => { if (!map.has(table)) map.set(table, new Set()); map.get(table).add(other); };
+    for (const def of defs) {
+        for (const relation of relationsOf(def).parents) {
+            const parent = tableOf(context, relation.table);
+            put(parents, def.__name, parent);
+            put(children, parent, def.__name);
+        }
+    }
+    const reached = new Map();
+    const above = (table) => {
+        if (!reached.has(table)) {
+            const seen = new Set();
+            const next = [table];
+            while (next.length > 0) for (const parent of parents.get(next.pop()) || []) if (!seen.has(parent)) { seen.add(parent); next.push(parent); }
+            reached.set(table, seen);
+        }
+        return reached.get(table);
+    };
+    const depths = new Map();
+    const deep = (table) => {
+        if (!depths.has(table)) {
+            const circle = new Set([table, ...[...above(table)].filter(other => above(other).has(table))]);
+            const outside = [...circle].flatMap(member => [...(parents.get(member) || [])]).filter(parent => !circle.has(parent));
+            const depth = Math.max(0, ...outside.map(parent => 1 + deep(parent)));
+            for (const member of circle) depths.set(member, depth);
+        }
+        return depths.get(table);
+    };
+    const graph = { defs, children, deep };
+    graphs.set(context, graph);
+    return graph;
+}
+
 /**
  * Rows to delete, in rounds: a row before the one it points at. The other way
  * round the database takes it along, or refuses, and its own DELETE finds no row.
+ * Between tables that point at each other the order in which the rows were removed counts.
  */
 export function deleteWaves(context, rows) {
-    const parentTables = new Map();
-    for (const def of [...context.__entities, ...(context.__derivedEntities || [])]) {
-        if (!parentTables.has(def.__name)) parentTables.set(def.__name, new Set());
-        for (const relation of relationsOf(def).parents) parentTables.get(def.__name).add(tableOf(context, relation.table));
-    }
-    const depths = new Map();
-    const depth = (table, below) => {
-        if (depths.has(table)) return depths.get(table);
-        let deepest = 0;
-        for (const parent of parentTables.get(table) || []) {
-            if (parent !== table && !below.includes(parent)) deepest = Math.max(deepest, 1 + depth(parent, [...below, table]));
-        }
-        depths.set(table, deepest);
-        return deepest;
-    };
+    const { deep } = tableGraph(context);
     const keyOf = (row) => `${row.__entity.__name}:${tools.dataValue(row, tools.getPrimaryKeyObject(row.__entity))}`;
     const byKey = new Map(rows.map(row => [keyOf(row), row]));
     const inTable = new Map();      // definition -> its relations to its own table
@@ -278,7 +310,7 @@ export function deleteWaves(context, rows) {
     };
     const waves = new Map();
     for (const row of rows) {
-        const place = `${String(depth(row.__entity.__name, [])).padStart(6, '0')}:${String(above(row)).padStart(6, '0')}`;
+        const place = `${String(deep(row.__entity.__name)).padStart(6, '0')}:${String(above(row)).padStart(6, '0')}`;
         if (!waves.has(place)) waves.set(place, []);
         waves.get(place).push(row);
     }

@@ -61,6 +61,34 @@ for (const eng of engines('row-lifecycle')) {
         assert.equal(await db.RlMember.count(), 2);
     });
 
+    test(`[${eng.name}] a row that was not read is deleted by its key, when it is there`, eng.opts, async () => {
+        const { db, Context } = await open(eng);
+        await db.RlTag.insert([{ label: 'a' }, { label: 'b' }, { label: 'c' }, { label: 'd' }]);
+        db.clearChangeTracker();
+        const made = db.RlTag.new();
+        made.id = 1;
+        db.RlTag.remove(made);
+        assert.equal(db.hasChanges(), true);
+        await db.saveChanges();
+        const added = { id: 2 };
+        db.RlTag.add(added);
+        db.RlTag.remove(added);
+        const gone = { id: 99 };
+        db.RlTag.add(gone);
+        db.RlTag.remove(gone);
+        await db.saveChanges();
+        const other = db.RlTag.new();
+        other.id = 3;
+        await other.delete();
+        assert.deepEqual(await new Context().RlTag.pluck('label'), ['d']);
+
+        // A row that was read has to be there.
+        const read = await db.RlTag.first();
+        await new Context().RlTag.where((t) => t.id == 4).executeDelete();
+        db.RlTag.remove(read);
+        await assert.rejects(db.saveChanges(), { name: 'ConcurrencyError' });
+    });
+
     test(`[${eng.name}] a row that is removed while its INSERT runs is deleted by the next save`, eng.opts, async () => {
         const { db } = await open(eng);
         const made = db.RlMember.new();

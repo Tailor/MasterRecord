@@ -76,5 +76,13 @@ for (const eng of engines('generated-values')) {
         db.on('command', ({ sql }) => { if (/^\s*SELECT/i.test(sql)) reads.push(sql); });
         await db.saveChanges();
         assert.equal(reads.length, 1);
+
+        // A key of two parts: the other rows that share a part with these are not mixed up with them.
+        const seats = [];
+        for (let row = 1; row <= 6; row++) for (let place = 1; place <= 7; place++) seats.push(Object.assign(db.GvSeat.new(), { row, place, row_no: row * 100 }));
+        reads.length = 0;
+        await db.saveChanges();
+        assert.deepEqual(seats.map((s) => s.sum), seats.map((s) => s.row * 100 + s.place));
+        assert.equal(reads.length, 1);
     });
 }

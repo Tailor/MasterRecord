@@ -14,9 +14,9 @@ Tested on SQLite, PostgreSQL 16 and MySQL 8.4: each repair has a test that fails
 | A child that was given to another parent, when the old parent is removed | removed too, when it was loaded | stays |
 | `bulkDelete()` of a class with a query filter or a type column | also removed rows that the class does not see | keeps to them |
 | A clause beside `raw()`, such as `where()` | left out without a word: `sum()` was that of the whole table | an error |
-| A row that is removed before it was ever saved | was written | is left out |
+| A row that is removed before it was ever saved | an error: there was no such row | is left out. When you gave it a key, the row of that key is deleted, if there is one |
 | `reload()` | kept old foreign keys, and did not find a row that a query filter hides | reads them all |
-| A value of another kind than its column: a number for a `string()`, a `Date` for a `bigint()` or a `concurrencyToken()` | was stored and compared in another form on each database | has the form of the column, in a save and in a condition |
+| A value of another kind than its column: a number for a `string()`, a `Date` for a `bigint()` or a `concurrencyToken()` | was stored and compared in another form on each database | has the form of the column, in a save and in a condition. A date column on SQLite and MySQL is a text, and keeps the form that you give it |
 | A text in the lambda itself with a quote, a point, a bracket or `$$` in it | could change what the condition means, or fail | means what it means in JavaScript |
 | A lambda whose parameter is called `user`, `order` or `group` | failed | works |
 | `min()` and `max()` of a text, booleans in `groupBy()`, averages on MySQL, sums larger than an integer on PostgreSQL | a number or `NaN`, 0 and 1, four decimals, an error | the text, `true` and `false`, every decimal, the sum |
@@ -67,9 +67,13 @@ Tested on SQLite, PostgreSQL 16 and MySQL 8.4: each repair has a test that fails
 - **What it cannot find is a change whose migration has run already.** So a `belongsTo()` that came to a table earlier can still lack its foreign key and index. [How to repair that](docs/MIGRATIONS_GUIDE.md#what-older-versions-left-out).
 - **A clause beside `raw()` is an error.** Put the condition into the SQL.
 - **A number that you compare with a text column is compared as text** on every database, as PostgreSQL already did.
+- **SQLite files that an older version wrote** hold a number in a text or date column with `.0` at its end: `'1700000000001.0'`. New rows do not have it, and a condition with `==` does not find the old ones.
+  For each such column that you give whole numbers: ``UPDATE "Post" SET "at" = CAST(CAST("at" AS INTEGER) AS TEXT) WHERE "at" = CAST(CAST("at" AS INTEGER) AS TEXT) || '.0'``. It changes nothing the second time.
 - **A script has a transaction around each migration** on SQLite and PostgreSQL. For a tool that has one of its own, use `--no-transactions`.
 - **New `decimal()` columns on MySQL are `DECIMAL(38,10)`**, so their text has ten decimals: `'12.5000000000'`. Columns that are there stay as they are.
 - `alterColumn()` on SQLite no longer takes what you leave out from the class.
+- `raw().last()` is an error: it gave the first row of the SQL. `take(0).exists()` and `take(0).any()` are `false`.
+- A changed row of a class with a `computed()` column costs one more query for each save, not for each row. A tree of rows in one table is removed level by level, with one `DELETE` for each.
 - **A `binary()` column that becomes a text one, on PostgreSQL,** gets the text that its bytes are. Before, it got their hexadecimal form (`\x6869`). Bytes that are no text stop the migration, and nothing has changed.
 
 ## v1.60.3 — generated migrations that change a rule, a default, a computed value, a type or what is unique

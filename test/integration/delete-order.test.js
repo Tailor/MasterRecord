@@ -19,6 +19,10 @@ class DoFolder { id(db) { db.integer().primary().auto(); } name(db) { db.string(
 class DoCustomer { id(db) { db.integer().primary().auto(); } name(db) { db.string(); } }
 class DoOrder { id(db) { db.integer().primary().auto(); } DoCustomer(db) { db.belongsTo('DoCustomer').onDelete('restrict'); } }
 
+class DoOrg { id(db) { db.integer().primary().auto(); } name(db) { db.string(); } Lead(db) { db.belongsTo('DoPerson', 'lead_id').nullable(); } }
+class DoPerson { id(db) { db.integer().primary().auto(); } name(db) { db.string(); } DoOrg(db) { db.belongsTo('DoOrg'); } }
+class DoBadge { id(db) { db.integer().primary().auto(); } DoOrg(db) { db.belongsTo('DoOrg'); } }
+
 const all = [DoBoard, DoTag, DoCard, DoNote, DoFolder, DoCustomer, DoOrder];
 
 for (const eng of engines('delete-order')) {
@@ -44,6 +48,19 @@ for (const eng of engines('delete-order')) {
         db.removeRange(loaded.cards);
         await db.saveChanges();
         assert.equal(await db.DoCard.count(), 0);
+    });
+
+    test(`[${eng.name}] rows of tables that point at each other go in the order they were removed in`, eng.opts, async () => {
+        const { db } = await eng.open([DoOrg, DoPerson, DoBadge]);
+        for (const order of [['badge', 'person', 'org'], ['person', 'badge', 'org'], ['person', 'org', 'badge']]) {
+            const org = await db.DoOrg.insert({ name: 'o' });
+            const person = await db.DoPerson.insert({ name: 'p', DoOrg: org.id });
+            const badge = await db.DoBadge.insert({ DoOrg: org.id });
+            const row = { org: await db.DoOrg.findById(org.id), person: await db.DoPerson.findById(person.id), badge: await db.DoBadge.findById(badge.id) };
+            for (const name of order) db.remove(row[name]);
+            await db.saveChanges();
+            assert.deepEqual([await db.DoOrg.count(), await db.DoPerson.count(), await db.DoBadge.count()], [0, 0, 0], order.join());
+        }
     });
 
     test(`[${eng.name}] a link that is taken away from a row that is removed`, eng.opts, async () => {

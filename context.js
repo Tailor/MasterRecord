@@ -23,8 +23,8 @@ import DatabaseFacade from './Migrations/DatabaseFacade.js';
 import SQLLiteEngine from './SQLLiteEngine.js';
 import MySQLEngine from './mySQLEngine.js';
 import insertManager from './insertManager.js';
-import { carriedRows, deleteWaves, insertWaves, joinNewParents, tableOf } from './insertOrder.js';
-import { fieldsToWrite, forgetParents, linkToOwner, parentRelations, relationOfColumn } from './parentLinks.js';
+import { carriedRows, deleteWaves, insertWaves, joinNewParents, tableGraph, tableOf } from './insertOrder.js';
+import { fieldsToWrite, forgetParents, linkToOwner, relationOfColumn } from './parentLinks.js';
 import { editsSinceSent, forgetSent } from './Entity/sentValues.js';
 import deleteManager from './deleteManager.js';
 import EntityTrackerModel from './Entity/entityTrackerModel.js';
@@ -417,6 +417,9 @@ class context {
     // other). All mutations go through __track / __untrack / __clearTracked.
     __trackedEntitiesMap = new Map();  // __ID -> entity; the authority
     __neverSaved = new WeakSet();      // removed after add() or new(), before a save
+    __savedWithOwned = new Set();      // a WeakRef to each saved row that has owned values (see _watchOwned)
+    __watched = new WeakMap();         // such a row -> its WeakRef
+    __holderOfOwned = new WeakMap();   // an owned value -> its row, which lives as long as the value
     // Identity index beside the map: "<table>\0<primary key>" -> the tracked
     // instance of that row a query's read replaces, or which has pending changes.
     // __identityCopies holds the row's clean copy while an instance with pending
@@ -2472,7 +2475,7 @@ class context {
     /** EF `ChangeTracker.HasChanges()`: are there pending inserts/updates/deletes? */
     hasChanges() {
         for (const e of this.__dirtyEntities) {
-            if (e && e.__state && e.__state !== 'track' && !this.__isNeverSaved(e)) return true;
+            if (e && e.__state && e.__state !== 'track' && !this.__hasNothingToDelete(e)) return true;
         }
         return false;
     }
@@ -3378,7 +3381,8 @@ class context {
         } else {
             // One DELETE for the rows of a table, WHERE key IN (…). Rows with a
             // concurrency token or a composite key need one each: it carries
-            // the token, and one column cannot name the row.
+            // the token, and one column cannot name the row. So does a row that
+            // was never read or saved here: it need not be there.
             const deleted = new Set();
             const remove = (entity, done) => new deleteManager(this._SQLEngine, this.__entities, done).init(entity);   // asserts rows-affected
             let sets = [];
@@ -3397,7 +3401,7 @@ class context {
             for (const wave of deleteWaves(this, entities)) {
                 const byTable = new Map();
                 for (const entity of wave) {
-                    if (this._concurrencyTokenColumns(entity).length > 0 || tools.isCompositeKey(entity.__entity)) {
+                    if (this._concurrencyTokenColumns(entity).length > 0 || tools.isCompositeKey(entity.__entity) || this.__isNeverSaved(entity)) {
                         await removeSets();
                         await remove(entity, deleted);
                         continue;
@@ -3929,7 +3933,7 @@ class context {
         const collectChangeSet = () => {
             const cs = [];
             for (const e of this.__dirtyEntities) {
-                if (e && this.__isNeverSaved(e)) this.__untrack([e]);
+                if (e && this.__hasNothingToDelete(e)) this.__untrack([e]);
                 else if (e && e.__state && e.__state !== 'track') { if (!isTheirs(e)) cs.push(e); }
                 else this.__dirtyEntities.delete(e);
             }
@@ -4097,12 +4101,24 @@ class context {
                 // original-value snapshot (EF does the same after SaveChanges),
                 // so the next concurrency check compares against these values.
                 this._refreshOriginalValues(entity);
-                // A change inside an owned value calls no setter that would track the row again.
-                if (ownedFields(entity.__entity).length > 0) continue;
             }
             detach.push(entity);
         }
         this.__untrack(detach);
+        for (const entity of detach) if (entity.__state === 'track') this._watchOwned(entity);
+    }
+
+    /**
+     * A change inside an owned value (`row.address.city = 'Paris'`) calls no setter that would track the row again. So a
+     * row that was saved is compared before each save for as long as the app holds it or such a value of it, and no longer.
+     */
+    _watchOwned(entity) {
+        const owned = ownedFields(entity.__entity).map(field => tools.dataValue(entity, field)).filter(value => value !== null && typeof value === 'object');
+        if (owned.length === 0) return;
+        for (const value of owned) this.__holderOfOwned.set(value, entity);
+        const ref = new WeakRef(entity);
+        this.__watched.set(entity, ref);
+        this.__savedWithOwned.add(ref);
     }
 
     // ---- Optimistic concurrency helpers (EF Core concurrency tokens) ---------
@@ -4177,8 +4193,8 @@ class context {
      */
     _detectOwnedChanges(isTheirs = () => false) {
         const asJson = (v) => (v === undefined || v === null) ? null : (typeof v === 'string' ? v : JSON.stringify(v));
-        for (const e of this.__trackedEntitiesMap.values()) {
-            if (!e || !e.__entity || e.__noTracking || e.__state === 'insert' || e.__state === 'delete' || isTheirs(e)) continue;
+        const compare = (e) => {
+            if (!e || !e.__entity || e.__noTracking || e.__state === 'insert' || e.__state === 'delete' || isTheirs(e)) return;
             for (const k of ownedFields(e.__entity)) {
                 if (Array.isArray(e.__dirtyFields) && e.__dirtyFields.includes(k)) continue;
                 const originals = e.__originalValues;
@@ -4186,6 +4202,12 @@ class context {
                 const cur = tools.dataValue(e, k);
                 if (asJson(cur) !== asJson(originals[k])) e[k] = cur;   // tracked setter → dirty + enqueued
             }
+        };
+        for (const e of this.__trackedEntitiesMap.values()) compare(e);
+        for (const ref of [...this.__savedWithOwned]) {
+            const e = ref.deref();
+            if (!e) this.__savedWithOwned.delete(ref);
+            else if (e.__context === this && !this.__trackedEntitiesMap.has(e.__ID)) compare(e);
         }
     }
 
@@ -4237,6 +4259,7 @@ class context {
     _assertAffected(result, entity, verb) {
         const eng = this._SQLEngine;
         const affected = (eng && typeof eng.affectedRows === 'function') ? eng.affectedRows(result) : 1;
+        if (affected === 0 && verb === 'delete' && this.__isNeverSaved(entity)) return;     // nobody said that the row is there
         if (affected === 0) {
             const name = entity && entity.__entity ? entity.__entity.__name : 'entity';
             const pk = entity && entity.__entity ? tools.getPrimaryKeyObject(entity.__entity) : null;
@@ -4273,6 +4296,7 @@ class context {
             if (e.__ID != null) this.__trackedEntitiesMap.delete(e.__ID);
             this.__dirtyEntities.delete(e);   // keep the dirty index in lockstep
             this.__unindexIdentity(e);        // and the identity index
+            this.__savedWithOwned.delete(this.__watched.get(e));
         }
     }
 
@@ -4420,11 +4444,14 @@ class context {
 
     /** Rows of a table were deleted, and by the database the rows that point at them, or their keys: those tables changed too. */
     _rowsDeleted(tableName, seen = new Set()) {
-        if (seen.has(tableName)) return;
-        seen.add(tableName);
-        this._tableChanged(tableName);
-        for (const def of [...this.__entities, ...(this.__derivedEntities || [])]) {
-            if (parentRelations(def).some(r => tableOf(this, r.table) === tableName)) this._rowsDeleted(def.__name, seen);
+        const { children } = tableGraph(this);
+        const next = [tableName];
+        while (next.length > 0) {
+            const table = next.pop();
+            if (seen.has(table)) continue;
+            seen.add(table);
+            this._tableChanged(table);
+            next.push(...(children.get(table) || []));
         }
     }
 
@@ -5063,15 +5090,26 @@ class context {
 
     /**
      * A row is about to be removed. When it was only added and not saved yet,
-     * there is nothing to delete: the next save leaves it out, unless a save
-     * that is running now still inserts it (see _reconcileFlushed).
+     * the next save leaves it out, unless a save that is running now still
+     * inserts it (see _reconcileFlushed), or it has a key (__hasNothingToDelete).
      */
     __noteRemoved(model) {
         if (model.__state === 'insert') this.__neverSaved.add(model);
+        else if (model.__state !== 'delete') this.__neverSaved.delete(model);
     }
 
     __isNeverSaved(model) {
         return model.__state === 'delete' && this.__neverSaved.has(model);
+    }
+
+    /**
+     * Without a key no row can be meant. With one it is the row of that key, as in
+     * `const t = db.Team.new(); t.id = 1; db.Team.remove(t)`: it is deleted when it is there.
+     */
+    __hasNothingToDelete(model) {
+        if (!this.__isNeverSaved(model)) return false;
+        const keys = tools.primaryKeys(model.__entity).map(k => tools.keyValue(model, k));
+        return keys.length === 0 || keys.some(key => key === undefined || key === null || typeof key === 'function');
     }
 
     /**
@@ -5118,6 +5156,7 @@ class context {
      */
     __clearTracked() {
         this.__trackedEntitiesMap.clear();  // sole registry; the list view follows
+        this.__savedWithOwned.clear();
         this.__dirtyEntities.clear();
         this.__identityIndex.clear();
         this.__identityCopies.clear();
