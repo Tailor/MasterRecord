@@ -5,6 +5,7 @@
  *   - on MySQL a new database could not be made when a later migration adds an index
  *     to a table of an earlier one: the table came with it, and was given it twice;
  *   - a removed belongsTo() left its column in the table, on every engine;
+ *   - a relation added later had ON DELETE CASCADE, whatever the class says;
  *   - with the key declared as a column too, removing both failed on SQLite and MySQL:
  *     the foreign key still needed the column;
  *   - on MySQL a string() that became a text() failed when its index went in the same migration;
@@ -65,6 +66,11 @@ const CASES = {
         before: book(`${KEY.replace(';', '.index();')} Author(db){db.belongsTo('GrAuthor','author_id').nullable().stopCascadeOnDelete();}`, [{ columns: ['author_id', 'title'], unique: true, name: 'ux_author_title' }]), after: book(''),
         was: { columns: ['author_id', 'id', 'title'], indexes: ['idx_grbook_author_id(author_id)', 'ux_author_title(author_id,title) unique'], keys: ['author_id -> GrAuthor, SET NULL'] },
         is: { columns: ['id', 'title'], indexes: [], keys: [] },
+    },
+    'a relation comes with a rule of its own': {
+        before: book(''), after: book(`${AUTHOR.replace(';', `.onDelete('restrict');`)} Editor(db){db.belongsTo('GrAuthor','editor_id').nullable().stopCascadeOnDelete();} Reader(db){db.belongsTo('GrAuthor','reader_id').nullable().excludeForeignKeyFromMigrations();}`),
+        was: { columns: ['id', 'title'], indexes: [], keys: [] },
+        is: { columns: ['author_id', 'editor_id', 'id', 'reader_id', 'title'], indexes: [], keys: ['author_id -> GrAuthor, RESTRICT', 'editor_id -> GrAuthor, SET NULL'] },
     },
     'a relation and its own column come': {
         before: book(''), after: book(`${KEY} ${AUTHOR}`),

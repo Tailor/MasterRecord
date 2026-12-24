@@ -22,6 +22,7 @@ Tested on SQLite, PostgreSQL 16 and MySQL 8.4: up, down, the script and a new da
 - When only the relation goes and its column stays, so does the foreign key, as before. The migration says so. On MySQL and PostgreSQL drop it with `dropForeignKey()`.
 - Migrations that are there already do not change. A column that one of them left behind is still in the table: `await this.dropColumn({ tableName: 'Book', name: 'author_id' })` removes it.
 - `masterrecord script` for SQLite: dropping the column of a relation needs SQLite 3.53, which comes with `better-sqlite3` 13. `update-database` works with every version.
+- A foreign key that an older migration added to an existing table has `ON DELETE CASCADE`, also where the class says `onDelete('restrict')` or `stopCascadeOnDelete()`. On MySQL and PostgreSQL make it again with `dropForeignKey()` and `addForeignKey()`.
 - A migration that failed because of `string()` to `text()` or `belongsTo().index()` has to be generated again: `remove-migration`, then `add-migration`.
 
 ## v1.60.0 — the newest packages
