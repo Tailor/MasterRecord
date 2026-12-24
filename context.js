@@ -23,7 +23,7 @@ import DatabaseFacade from './Migrations/DatabaseFacade.js';
 import SQLLiteEngine from './SQLLiteEngine.js';
 import MySQLEngine from './mySQLEngine.js';
 import insertManager from './insertManager.js';
-import { carriedRows, insertWaves, joinNewParents } from './insertOrder.js';
+import { carriedRows, deleteWaves, insertWaves, joinNewParents, tableOf } from './insertOrder.js';
 import { fieldsToWrite, forgetParents, linkToOwner, parentRelations, relationOfColumn } from './parentLinks.js';
 import { editsSinceSent, forgetSent } from './Entity/sentValues.js';
 import deleteManager from './deleteManager.js';
@@ -3138,7 +3138,7 @@ class context {
         entities.forEach(unit.sending);
         if (entities.length === 1) {
             // Single insert - use existing insertManager (already sets ID)
-            const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link);
+            const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link, unit.undo);
             await insert.init(entities[0]);
         } else {
             // Batch insert. Two write paths used to disagree: the single-insert
@@ -3168,7 +3168,7 @@ class context {
 
             // Children-bearing entities: full single path (row + children).
             for (const entity of relationalEntities) {
-                const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link);
+                const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link, unit.undo);
                 await insert.init(entity);
             }
 
@@ -3176,7 +3176,7 @@ class context {
             if (flatEntities.length > 0) {
                 await this._bulkWithFallback('Bulk insert',
                     async () => {
-                        const manager = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link);
+                        const manager = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link, unit.undo);
                         const preparedModels = [];
                         for (const entity of flatEntities) {
                             preparedModels.push(await manager.prepareInsertModel(entity));
@@ -3191,16 +3191,14 @@ class context {
 
                             if (result && result.id) {
                                 const primaryKey = tools.getPrimaryKeyObject(entity.__entity);
-                                if (entity.__entity[primaryKey]?.auto === true) {
-                                    entity[primaryKey] = result.id;
-                                }
+                                if (entity.__entity[primaryKey]?.auto === true) manager.takeGeneratedKey(entity, primaryKey, result.id);
                             }
                         }
                     },
                     async () => {
                         // Fallback to individual inserts
                         for (const entity of flatEntities) {
-                            const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link);
+                            const insert = new insertManager(this._SQLEngine, this._isModelValid, this.__entities, unit.link, unit.undo);
                             await insert.init(entity);
                         }
                     }
@@ -3275,9 +3273,13 @@ class context {
             // entity so its value matches the row and the next save's WHERE
             // uses the new version.
             if (rowVersionColumn) {
-                const cur = Number(this._backingValue(currentModel, rowVersionColumn) || 0);
-                if (tools.hasSlot(currentModel, '_' + rowVersionColumn)) tools.setSlot(currentModel, '_' + rowVersionColumn, cur + 1);
-                else currentModel[rowVersionColumn] = cur + 1;
+                const before = this._backingValue(currentModel, rowVersionColumn);
+                const put = (version) => {
+                    if (tools.hasSlot(currentModel, '_' + rowVersionColumn)) tools.setSlot(currentModel, '_' + rowVersionColumn, version);
+                    else currentModel[rowVersionColumn] = version;
+                };
+                put(Number(before || 0) + 1);
+                unit.undo.push(() => put(before));
             }
         }
 
@@ -3292,6 +3294,25 @@ class context {
         // here. Keeping it in one place, applied uniformly to inserts, updates
         // and deletes, is what prevents state-specific gaps (a delete never
         // becomes 'track', so a per-processor reset here would strand it).
+    }
+
+    /** Delete rows of one table with one statement. */
+    async _deleteSet(rows) {
+        const def = rows[0].__entity;
+        const primaryKey = tools.getPrimaryKeyObject(def);
+        const ids = rows.map(e => this._storedForm(e.__entity, primaryKey, e[primaryKey]));
+        const eng = this._SQLEngine;
+        const result = await eng.bulkDelete(def.__name, ids, primaryKey);
+        const affected = typeof eng.affectedRows === 'function' ? eng.affectedRows(result) : ids.length;
+        if (affected !== ids.length) {
+            // Some rows were already gone: EF treats this as a
+            // concurrency conflict (expected N, affected M).
+            throw new ConcurrencyError(
+                `Bulk delete of ${def.__name} expected to affect ${ids.length} row(s) but affected ${affected}. ` +
+                `One or more rows were modified or deleted by another operation since they were loaded.`,
+                rows, { entity: def.__name, expected: ids.length, affected, verb: 'delete' }
+            );
+        }
     }
 
     /**
@@ -3313,68 +3334,39 @@ class context {
             const deleteObject = new deleteManager(this._SQLEngine, this.__entities);
             await deleteObject.init(entities[0]);
         } else {
-            // Batch delete - group by (table, primaryKey) for efficiency. The
-            // primary-key column is part of the grouping key so a context with
-            // entities that have different PK column names still produces one
-            // bulkDelete call per (table, PK) pair.
-            const deletesByTable = new Map();  // Map<`${table}::${pk}`, { tableName, primaryKey, ids: [] }>
-
-            for (const entity of entities) {
-                const tableName = entity.__entity.__name;
-                const primaryKey = tools.getPrimaryKeyObject(entity.__entity);
-                const id = entity[primaryKey];
-                const groupKey = `${tableName}::${primaryKey}`;
-
-                if (!deletesByTable.has(groupKey)) {
-                    deletesByTable.set(groupKey, { tableName, primaryKey, ids: [] });
-                }
-                deletesByTable.get(groupKey).ids.push(id);
-            }
-
-            // Entities with concurrency tokens need a per-row DELETE so each
-            // can carry its own token WHERE + rows-affected check; the rest go
-            // through the set-based WHERE IN with a total-rows-affected check.
-            // (composite-key entities too: a WHERE IN on one column cannot address them)
-            const tokenEntities = entities.filter(e => this._concurrencyTokenColumns(e).length > 0 || tools.isCompositeKey(e.__entity));
-            const tokenSet = new Set(tokenEntities);
-            for (const entity of tokenEntities) {
-                const deleteObject = new deleteManager(this._SQLEngine, this.__entities);
-                await deleteObject.init(entity);   // deleteManager asserts rows-affected
-            }
-            for (const [key, group] of deletesByTable) {
-                group.ids = entities
-                    .filter(e => !tokenSet.has(e) && `${e.__entity.__name}::${tools.getPrimaryKeyObject(e.__entity)}` === key)
-                    .map(e => this._storedForm(e.__entity, tools.getPrimaryKeyObject(e.__entity), e[tools.getPrimaryKeyObject(e.__entity)]));
-                if (group.ids.length === 0) deletesByTable.delete(key);
-            }
-
-            await this._bulkWithFallback('Bulk delete',
-                async () => {
-                    for (const { tableName, primaryKey, ids } of deletesByTable.values()) {
-                        const result = await this._SQLEngine.bulkDelete(tableName, ids, primaryKey);
-                        const eng = this._SQLEngine;
-                        const affected = (eng && typeof eng.affectedRows === 'function') ? eng.affectedRows(result) : ids.length;
-                        if (affected !== ids.length) {
-                            // Some rows were already gone: EF treats this as a
-                            // concurrency conflict (expected N, affected M).
-                            const missing = entities.filter(e => !tokenSet.has(e) && e.__entity.__name === tableName);
-                            throw new ConcurrencyError(
-                                `Bulk delete of ${tableName} expected to affect ${ids.length} row(s) but affected ${affected}. ` +
-                                `One or more rows were modified or deleted by another operation since they were loaded.`,
-                                missing, { entity: tableName, expected: ids.length, affected, verb: 'delete' }
-                            );
-                        }
+            // One DELETE for the rows of a table, WHERE key IN (…). Rows with a
+            // concurrency token or a composite key need one each: it carries
+            // the token, and one column cannot name the row.
+            const deleted = new Set();
+            const remove = (entity, done) => new deleteManager(this._SQLEngine, this.__entities, done).init(entity);   // asserts rows-affected
+            let sets = [];
+            const removeSets = async () => {
+                const now = sets;
+                sets = [];
+                if (now.length === 0) return;
+                await this._bulkWithFallback('Bulk delete', async () => {
+                    for (const rows of now) await this._deleteSet(rows);
+                }, async () => {
+                    const done = new Set(deleted);
+                    for (const entity of now.flat()) await remove(entity, done);
+                });
+                for (const entity of now.flat()) deleted.add(entity);
+            };
+            for (const wave of deleteWaves(this, entities)) {
+                const byTable = new Map();
+                for (const entity of wave) {
+                    if (this._concurrencyTokenColumns(entity).length > 0 || tools.isCompositeKey(entity.__entity)) {
+                        await removeSets();
+                        await remove(entity, deleted);
+                        continue;
                     }
-                },
-                async () => {
-                    // Fallback to individual deletes (each asserts rows-affected)
-                    for (const entity of entities) {
-                        if (tokenSet.has(entity)) continue;
-                        const deleteObject = new deleteManager(this._SQLEngine, this.__entities);
-                        await deleteObject.init(entity);
-                    }
+                    const table = `${entity.__entity.__name}::${tools.getPrimaryKeyObject(entity.__entity)}`;
+                    if (!byTable.has(table)) byTable.set(table, []);
+                    byTable.get(table).push(entity);
                 }
-            );
+                sets.push(...byTable.values());
+            }
+            await removeSets();
         }
 
         // Execute afterDelete hooks
@@ -3952,6 +3944,8 @@ class context {
             sending: (e) => { const row = unit.rows.get(e); if (row) row.generation = e.__version || 0; },
             /** Saved rows that a new row carries (`parent.Kids = [savedChild]`): they are updated in this save. */
             linked: [],
+            /** What takes the generated keys and the new versions off the rows again when the save fails. */
+            undo: [],
             link: (e) => {
                 unit.linked.push(e);
                 if (!unit.rows.has(e)) { changeSet.push(e); unit.capture(e); }
@@ -3998,6 +3992,7 @@ class context {
             return true;
         } catch (error) {
             this.__clearErrorHandler();
+            for (const takeBack of unit.undo.reverse()) takeBack();
             // The transaction rolled back, so nothing was committed. Leave the
             // change set tracked and dirty so a retry can persist it — never
             // silently drop a pending write (the caller sees the rejection).
@@ -4386,9 +4381,8 @@ class context {
         if (seen.has(tableName)) return;
         seen.add(tableName);
         this._tableChanged(tableName);
-        const isIt = (name) => name === tableName || `${this.tablePrefix || ''}${name}` === tableName || tools.capitalizeFirstLetter(String(name)) === tableName;
-        for (const def of this.__entities) {
-            if (parentRelations(def).some(r => isIt(r.table))) this._rowsDeleted(def.__name, seen);
+        for (const def of [...this.__entities, ...(this.__derivedEntities || [])]) {
+            if (parentRelations(def).some(r => tableOf(this, r.table) === tableName)) this._rowsDeleted(def.__name, seen);
         }
     }
 

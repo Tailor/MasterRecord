@@ -59,8 +59,9 @@ class InsertManager {
      * @param {object} errorModel - Validation error collector
      * @param {Array<object>} allEntities - All registered entity definitions
      */
-    constructor(sqlEngine, errorModel, allEntities, onLinked = null) {
+    constructor(sqlEngine, errorModel, allEntities, onLinked = null, undo = []) {
         this._onLinked = onLinked;      // called with each saved row that got a new row as its parent
+        this._undo = undo;              // gets what takes back the changes on the rows here, for a save that fails
         this._SQLEngine = sqlEngine;
         this._errorModel = errorModel;
         this._allEntities = allEntities;
@@ -95,7 +96,7 @@ class InsertManager {
 
         // use returned insert id directly; avoid redundant post-insert SELECT
         if (primaryKey && currentModel.__entity[primaryKey].auto === true) {
-            currentModel[primaryKey] = SQL.id;
+            this.takeGeneratedKey(currentModel, primaryKey, SQL.id);
         }
 
         // Database-generated values — computed columns (EF HasComputedColumnSql)
@@ -128,6 +129,20 @@ class InsertManager {
                 await this._processArrayRelationship(propertyModel, entityProperty, property, currentModel, SQL, RELATIONSHIP_TYPES.HAS_MANY_THROUGH);
             }
         }
+    }
+
+    /**
+     * The row gets the key the database gave it. When the save fails there is no
+     * such row, and the next one to be inserted may get that key: it is taken off again.
+     */
+    takeGeneratedKey(row, primaryKey, key) {
+        const given = isKey(tools.dataValue(row, primaryKey));
+        row[primaryKey] = key;
+        if (given) return;
+        this._undo.push(() => {
+            if (tools.hasAccessor(row, primaryKey)) tools.deleteSlot(row, '_' + primaryKey);
+            else delete row[primaryKey];
+        });
     }
 
     /**
@@ -272,6 +287,10 @@ class InsertManager {
                             .single();
                         if (trackedChild) {
                             currentModel[property] = trackedChild;
+                            this._undo.push(() => {
+                                currentModel.__context.detach(trackedChild);
+                                currentModel[property] = propertyModel;
+                            });
                         }
                     }
                 }

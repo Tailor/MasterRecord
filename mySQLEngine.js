@@ -256,10 +256,14 @@ class MySQLEngine {
             const result = await this._runWithParams(query, allParams);
 
             // MySQL returns the FIRST auto-increment id of the statement;
-            // ids are contiguous within a single multi-value INSERT.
+            // ids are contiguous within a single multi-value INSERT. For rows
+            // that came with their keys it returns the last of those.
             const firstId = result.insertId;
             for (let i = 0; i < group.length; i++) {
-                results[group[i].index] = { id: firstId + i };
+                const row = entities[group[i].index];
+                const given = tools.dataValue(row, tools.getPrimaryKeyObject(row.__entity));
+                const hasKey = given !== undefined && given !== null && given !== '' && typeof given !== 'function' && Number(given) !== 0;     // 0 asks for one
+                results[group[i].index] = { id: hasKey ? (Number.isSafeInteger(Number(given)) ? Number(given) : given) : firstId + i };
             }
         }
 

@@ -14,12 +14,14 @@ const RELATIONSHIP_TYPES = {
  * @class DeleteManager
  */
 class DeleteManager {
-    constructor(sqlEngine, entities) {
+    /** @param {Set<object>} [deleted] - the rows this save has deleted already: none is deleted twice */
+    constructor(sqlEngine, entities, deleted = new Set()) {
         if (!sqlEngine) {
             throw new Error('DeleteManager requires a valid SQL engine');
         }
         this._SQLEngine = sqlEngine;
         this._allEntities = entities || [];
+        this._deleted = deleted;
     }
 
     /**
@@ -72,6 +74,7 @@ class DeleteManager {
         if (!entity.__entity) {
             throw new Error('Entity missing __entity metadata');
         }
+        if (this._deleted.has(entity)) return;
 
         await this._deleteLoadedChildren(entity);
 
@@ -97,6 +100,7 @@ class DeleteManager {
         if (ctx && typeof ctx._assertAffected === 'function') {
             ctx._assertAffected(result, entity, 'delete');
         }
+        this._deleted.add(entity);
         this._releaseKeptChildren(entity);
     }
 
