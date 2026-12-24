@@ -861,10 +861,7 @@ class postgresEngine {
         // thenBy / thenByDescending (EF ThenBy)
         const thenBy = Array.isArray(query.thenBy) ? query.thenBy : [];
         if (thenBy.length) {
-            const extra = thenBy.map(t => {
-                if (entity && !entity[t.field]) throw new Error(`Invalid ORDER BY field: ${t.field} not found in ${entity.__name || 'entity'}`);
-                return `${entityStr}.${this._q(t.field)} ${t.dir === 'DESC' ? 'DESC' : 'ASC'}`;
-            });
+            const extra = thenBy.map(t => `${entityStr}.${this._q(t.field)} ${t.dir === 'DESC' ? 'DESC' : 'ASC'}`);
             out = out ? `${out}, ${extra.join(', ')}` : `ORDER BY ${extra.join(', ')}`;
         }
         return out;

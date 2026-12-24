@@ -195,7 +195,7 @@ export default class JoinQuery extends QueryChain {
         return this.__with(j => {
             j.__picks = readPicks(specs).map(p => {
                 const column = j.__resolve(p, 'pick');
-                checkPart(p.part, column.part.query.__entity[p.field], p.field);
+                checkPart(p.part, column.part.query.__fieldOf(p.field), p.field);
                 return { name: p.name, ...column, text: p.part };
             });
         });
@@ -332,12 +332,12 @@ export default class JoinQuery extends QueryChain {
         const picks = this.__picks || this.__columnsOf(this.__parts[0]);
         const select = picks.map(p => `${pickSql(`${aliasSql(p.alias)}.${this.__q(p.column)}`, p.text, this.__dbType())} AS ${this.__q(p.name)}`).join(', ');
         const { sql, params } = this.__build(select);
-        const rows = await this.__rows(this.__finish(sql), params, picks.filter(p => p.part.query.__entity[p.field].type === 'bigint').map(p => p.name));
+        const rows = await this.__rows(this.__finish(sql), params, picks.filter(p => p.part.query.__fieldOf(p.field).type === 'bigint').map(p => p.name));
         return rows.map(r => {
             const o = {};
             for(const p of picks){
-                const entity = p.part.query.__entity;
-                o[p.name] = pickValue(r[p.name], p.text, entity[p.field], entity.__name, p.field);
+                const { query } = p.part;
+                o[p.name] = pickValue(r[p.name], p.text, query.__fieldOf(p.field), query.__entity.__name, p.field);
             }
             return o;
         });

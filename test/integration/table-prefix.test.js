@@ -25,8 +25,6 @@ const options = {
     },
     setup: (ctx) => {
         ctx.queryFilter('TpPlayer', 'here', 'p => p.gone == false');
-        // This is about names in queries and saves: the tables come without foreign keys.
-        for (const entity of ctx.__entities) for (const column of Object.values(entity)) if (column?.relationshipType === 'belongsTo') column.fkConstraint = false;
     },
 };
 

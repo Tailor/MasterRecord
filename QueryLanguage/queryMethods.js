@@ -477,6 +477,11 @@ class queryMethods extends QueryChain {
         return { size, bytes };
     }
 
+    /** What the class says about a column: at the field of that name, or at the relation that keeps its key in it. */
+    __fieldOf(name){
+        return this.__entity[name] || this.__entity[relationOfColumn(this.__entity, name)?.field];
+    }
+
     /** The table's name and alias, for a query without any clause that named it. */
     __nameTable(){
         if (this.__queryObject.script.entityMap.length === 0) this.__queryObject.skipClause(this.__entity.__name);
@@ -499,7 +504,7 @@ class queryMethods extends QueryChain {
             field = single[3];
         }
         if (!field || typeof field !== 'string') throw new TypeError(`masterrecord: ${fn === 'SUM_LENGTH' ? 'sumLength' : fn.toLowerCase()}(field) requires a column name.`);
-        const def = this.__entity[field];
+        const def = this.__fieldOf(field);
         if (!def || typeof def !== 'object' || def.type === 'hasOne' || def.type === 'hasMany' || def.type === 'hasManyThrough') {
             throw new Error(`masterrecord: ${fn === 'SUM_LENGTH' ? 'sumLength' : fn.toLowerCase()}('${field}') — '${field}' is not a column of ${this.__entity.__name}.`);
         }
@@ -555,10 +560,8 @@ class queryMethods extends QueryChain {
         const m = text.match(/=>\s*\w+\.(\w+)\s*;?\s*$/) || (/^\w+$/.test(text) ? [null, text] : null);
         if (!m) throw new TypeError(`masterrecord: thenBy expects a column lambda like 'u => u.name' or a column name, got ${JSON.stringify(fieldOrLambda)}`);
         const field = m[1];
-        if (!this.__entity[field] || typeof this.__entity[field] !== 'object') {
-            throw new Error(`masterrecord: thenBy — '${field}' is not a column of ${this.__entity.__name}.`);
-        }
-        return this.__with(q => { (q.__queryObject.script.thenBy ||= []).push({ field, dir }); });
+        const { column } = this.__columnNameFrom(field, 'thenBy');
+        return this.__with(q => { (q.__queryObject.script.thenBy ||= []).push({ field: column, dir }); });
     }
 
     /**
@@ -633,7 +636,7 @@ class queryMethods extends QueryChain {
     /** { f, column } for a field name that is a real column of this entity, else a named error. */
     __writableColumn(col, method){
         const def = this.__entity;
-        const f = def[col];
+        const f = this.__fieldOf(col);
         if (!f || typeof f !== 'object' || f.type === 'hasOne' || f.type === 'hasMany' || f.type === 'hasManyThrough' || f.lifecycle === true) {
             throw new Error(`masterrecord: ${method} — '${col}' is not a column of ${def.__name}.`);
         }
@@ -1132,7 +1135,7 @@ class queryMethods extends QueryChain {
             const [op, given] = Array.isArray(cond) ? cond : ['==', cond];
             const ops = { '==': '=', '=': '=', '!=': '<>', '<>': '<>', '>': '>', '>=': '>=', '<': '<', '<=': '<=' };
             if (!ops[op]) throw new Error(`masterrecord: having operator '${op}' not supported (==, !=, >, >=, <, <=).`);
-            const def = q.__entity[agg.column];
+            const def = q.__fieldOf(agg.column);
             // A count, sum or average is a number, whatever the value was given as; a minimum or maximum is what the column holds.
             const isNumber = (agg.fn !== 'MIN' && agg.fn !== 'MAX') || def?.type === 'boolean';
             const value = !isNumber ? comparedValue(given, def, q.__context.isPostgres)
@@ -1151,8 +1154,8 @@ class queryMethods extends QueryChain {
         const rows = await q.__context._execWithRetry(() => engine.getGrouped(q.__queryObject, q.__entity, groups, aggs, having, orderBy));
         return (rows || []).map(r => {
             const o = {};
-            for (const g of groups) o[g.field] = FieldTransformer.materialize(r[g.column], q.__entity[g.field]);
-            for (const a of aggs) o[a.alias] = aggregateValue(r[a.alias], a.fn, q.__entity[a.column]);
+            for (const g of groups) o[g.field] = FieldTransformer.materialize(r[g.column], q.__fieldOf(g.field));
+            for (const a of aggs) o[a.alias] = aggregateValue(r[a.alias], a.fn, q.__fieldOf(a.column));
             return o;
         });
     }
@@ -1160,7 +1163,7 @@ class queryMethods extends QueryChain {
     /** { field, column } for a lambda ('o => o.status') or bare column name; validates it is a scalar column. */
     __columnNameFrom(query, method){
         const field = /=>/.test(String(query)) ? readColumn(query, method).field : this.__navNameFrom(query);
-        const def = field ? this.__entity[field] : null;
+        const def = field ? this.__fieldOf(field) : null;
         if (!def || typeof def !== 'object' || def.type === 'hasOne' || def.type === 'hasMany' || def.type === 'hasManyThrough') {
             throw new Error(`masterrecord: ${method}('${field}') — '${field}' is not a column of ${this.__entity.__name}.`);
         }
@@ -1184,7 +1187,7 @@ class queryMethods extends QueryChain {
     pick(...specs){
         const picks = readPicks(specs).map(p => {
             const { column } = this.__columnNameFrom(p.field, 'pick');
-            checkPart(p.part, this.__entity[p.field], p.field);
+            checkPart(p.part, this.__fieldOf(p.field), p.field);
             return { ...p, column };
         });
         return this.__with(q => { q.__picks = picks; });
@@ -1202,8 +1205,8 @@ class queryMethods extends QueryChain {
         const alias = engine.getEntity(this.__entity.__name, script.entityMap);
         script.pick = this.__picks.map(p => `${pickSql(`${alias}.${quote(p.column)}`, p.part, db)} AS ${quote(p.name)}`).join(', ');
         const { query, params } = engine.buildQuery(script, this.__entity, ctx);
-        const rows = await ctx._execWithRetry(() => engine.selectRows(query, params, this.__picks.filter(p => this.__entity[p.field].type === 'bigint').map(p => p.name)));
-        return rows.map(r => Object.fromEntries(this.__picks.map(p => [p.name, pickValue(r[p.name], p.part, this.__entity[p.field], this.__entity.__name, p.field)])));
+        const rows = await ctx._execWithRetry(() => engine.selectRows(query, params, this.__picks.filter(p => this.__fieldOf(p.field).type === 'bigint').map(p => p.name)));
+        return rows.map(r => Object.fromEntries(this.__picks.map(p => [p.name, pickValue(r[p.name], p.part, this.__fieldOf(p.field), this.__entity.__name, p.field)])));
     }
 
     /** LEFT JOIN: like join(), keeping rows with no match (the joined columns are null). */
@@ -1558,17 +1561,20 @@ class queryMethods extends QueryChain {
             throw new Error('pluck() requires a field name string');
         }
 
-        if (!this.__entity[fieldName]) {
+        const def = this.__fieldOf(fieldName);
+        if (!def) {
             throw new Error(`Field '${fieldName}' does not exist on ${this.__entity.__name}`);
         }
+        // Of a relation it is the key, whichever of its two names is given.
+        const column = def.relationshipType === 'belongsTo' && def.foreignKey ? def.foreignKey : fieldName;
 
         // SQL projection (SELECT <field> only) with no tracking — pluck is a
         // read of one column, not a full-entity load.
         const q = this.__run();
         q.__noTracking = true;
-        q.__addSelect(`r => r.${fieldName}`);
+        q.__addSelect(`r => r.${column}`);
         const rows = await q.__toList();
-        return rows.map(entity => entity[fieldName]);
+        return rows.map(entity => entity[column]);
     }
 
     /**
@@ -1794,7 +1800,7 @@ class queryMethods extends QueryChain {
         const m = /\.([A-Za-z_]\w*)\s*(?:[=!]==?|[<>]=?)\s*$/.exec(before)
             || /\.([A-Za-z_]\w*)\.(?:any|like|ilike)\([^()]*$/.exec(before)
             || /^\$\$?\s*(?:[=!]==?|[<>]=?)\s*[A-Za-z_$][\w$]*\.([A-Za-z_]\w*)/.exec(str.slice(at));
-        return m ? this.__entity[m[1]] || this.__entity[relationOfColumn(this.__entity, m[1])?.field] : undefined;
+        return m ? this.__fieldOf(m[1]) : undefined;
     }
 
     // Convenience method: Find record by primary key ID

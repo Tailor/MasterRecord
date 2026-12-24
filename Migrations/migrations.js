@@ -11,7 +11,7 @@ import MigrationTemplate from './migrationTemplate.js';
 import { resolveMigrationsDirectory, toPosixPath } from './pathUtils.js';
 import { columnOf, hasOwnColumn } from './ddlClauses.js';
 import { wordsOf } from './dropNotNull.js';
-import { foreignKeysOfClass } from './foreignKeys.js';
+import { foreignKeysOfClass, withRulesOfParents } from './foreignKeys.js';
 
 // https://blog.tekspace.io/code-first-multiple-db-context-migration/
 
@@ -161,7 +161,7 @@ class Migrations{
             if (!columns.has(name)) columns.set(name, { ...(hasOwnColumn(entity, key) ? entity[name] : field), name });
             if (field.relationshipType === 'belongsTo') {
                 Object.assign(columns.get(name), {
-                    relationshipType: 'belongsTo', foreignKey: name, foreignTable: field.foreignTable, fkConstraint: field.fkConstraint,
+                    relationshipType: 'belongsTo', foreignKey: name, foreignTable: field.foreignTable, parentTable: field.parentTable, fkConstraint: field.fkConstraint,
                     // The rule of the relation, which may be nullable where the field is not.
                     onDelete: field.onDelete || (field.cascadeOnDelete === false ? (field.nullable ? 'SET NULL' : 'RESTRICT') : undefined),
                 });
@@ -221,7 +221,7 @@ class Migrations{
             const before = this.#columnsOf(item.old), after = this.#columnsOf(item.new);
             const [old, now] = [[oldSchema, item.old], [newSchema, item.new]].map(([all, entity]) => foreignKeysOfClass(all, entity));
             const at = (keys, column) => keys.filter(key => key.column === column);
-            const says = (keys) => JSON.stringify(keys.map(({ refTable, onDelete }) => [refTable, onDelete]));
+            const says = (keys) => JSON.stringify(keys.map(({ refTable, onDelete }) => [small(refTable), onDelete]));
             item.keyChanges = [...before.keys()].filter(column => after.has(column)).map(column => ({ column, was: at(old, column), is: at(now, column) }))
                 .filter(({ column, was, is }) => (was.length || is.length) && (says(was) !== says(is) || retyped(item.name, column) || is.some(key => retyped(key.refTable, key.refColumn))));
             item.keys = { was: old, is: now };
@@ -471,7 +471,7 @@ class Migrations{
      * again: the snapshot does not say where the last migration was generated.
      */
     #findNewSeedData(tables, newSeedData, oldSeedData) {
-        const written = ({ __rollback, ...record }) => JSON.stringify(record);
+        const written = ({ __rollback, __seedMeta, ...record }) => JSON.stringify(record);
         tables.forEach(function(item) {
             const known = ((oldSeedData || {})[item.name] || []).map(written);
             const seeds = (newSeedData[item.name] || []).filter(record => {
@@ -517,8 +517,8 @@ class Migrations{
     }
 
     // remove hasMany and hasOne and hasManyThrough
-    cleanEntities(entities){
-        const newEntity = [];
+    cleanEntities(classes){
+        const newEntity = [], entities = withRulesOfParents(classes);
         for (let i = 0; i < entities.length; i++) {
             const entity = entities[i];
             const newObj = {}
@@ -716,7 +716,7 @@ class Migrations{
     // needed for DDL and aren't serializable.
     #columnLiteral(def, tableName){
         const spec = { tableName, name: def.name, type: def.type };
-        for (const k of ['nullable', 'default', 'defaultSql', 'computedSql', 'computedStored', 'check', 'checkName', 'unique', 'auto', 'primary', 'typeSize', 'relationshipType', 'foreignKey', 'foreignTable', 'onDelete', 'fkConstraint']) {
+        for (const k of ['nullable', 'default', 'defaultSql', 'computedSql', 'computedStored', 'check', 'checkName', 'unique', 'auto', 'primary', 'typeSize', 'relationshipType', 'foreignKey', 'foreignTable', 'parentTable', 'onDelete', 'fkConstraint']) {
             if (def[k] !== undefined && def[k] !== null) spec[k] = def[k];
         }
         return spec;

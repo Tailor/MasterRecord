@@ -2582,7 +2582,9 @@ class context {
     // parent's primary-key type onto the FK column, now if the parent is registered
     // and otherwise when it is. Without this, FKs to a string/uuid/bigint PK end up
     // declared INTEGER, which SQLite tolerates (dynamic typing) but Postgres and
-    // MySQL reject.
+    // MySQL reject. The column gets the parent's table too when that is called
+    // otherwise than the relation says (a tablePrefix, a derived type, `belongsTo('run')`):
+    // its foreign key points there.
     //
     // Runs once per registered entity and touches only that entity's columns, so
     // building a context stays linear in its tables. It used to walk every entity
@@ -2599,9 +2601,12 @@ class context {
             }
             return null;
         };
-        const assign = (columns, type) => {
-            if (!type) return;
-            for (const col of columns) if (col.type !== type) col.type = type;
+        const assign = (columns, parent) => {
+            const type = primaryKeyType(parent);
+            for (const col of columns) {
+                if (type && col.type !== type) col.type = type;
+                if (parent.__name === col.foreignTable) delete col.parentTable; else col.parentTable = parent.__name;
+            }
         };
 
         const types = entity.__tph ? [...entity.__tph.derived.values()].map(d => d.__tph.typeName) : [];
@@ -2617,10 +2622,10 @@ class context {
             if (!waiting.has(parentName)) waiting.set(parentName, []);
             waiting.get(parentName).push(col);
             const parent = parents.get(parentName);
-            if (parent) assign([col], primaryKeyType(parent));
+            if (parent) assign([col], parent);
         }
         // FK columns registered before this entity, and a self-reference.
-        for (const name of names) if (waiting.has(name)) assign(waiting.get(name), primaryKeyType(entity));
+        for (const name of names) if (waiting.has(name)) assign(waiting.get(name), entity);
     }
 
     /**

@@ -6,16 +6,19 @@ import { tokenize, syntaxOf, tableDefinitions, isTableClause } from './dropNotNu
 import { clausesOf } from './checks.js';
 import { linkToOwner } from '../parentLinks.js';
 
-/** The class of a table by the name that a relation gives it: with a tablePrefix the table has a longer one. */
-const classOf = (entities, name) => entities.find(e => e.__name === name)
-    || entities.filter(e => String(e.__name).endsWith(name)).sort((a, b) => a.__name.length - b.__name.length)[0];
+/** The table that the foreign key of a belongsTo() points at. The context names it when the relation has another name for it. */
+export const parentTableOf = (field) => field.parentTable || field.foreignTable;
+
+/** The class that a relation means: by its table, by its own name when the table has a prefix, or as a type kept in the table of another. */
+const classOf = (entities, name) => entities.find(e => e.__name === name) || entities.find(e => e.__modelName === name)
+    || entities.find(e => e.__tph && [...e.__tph.derived.values()].some(type => type.__tph.typeName === name));
 
 const keyOf = (entity) => {
     const [name, field] = Object.entries(entity || {}).find(([, f]) => f && typeof f === 'object' && f.primary === true) || [];
     return field ? field.name || name : 'id';
 };
 
-/** Does the parent's hasMany() or hasOne() of the rows with this key say stopCascadeOnDelete()? */
+/** Does the parent's hasMany() or hasOne() of the rows with this key say stopCascadeOnDelete()? A snapshot has no lists: see withRulesOfParents(). */
 function parentStops(entities, parent, child, column) {
     return Object.entries(parent || {}).some(([key, list]) => !key.startsWith('__') && !!list && list.cascadeOnDelete === false && ['hasMany', 'hasOne'].includes(list.type)
         && classOf(entities, list.foreignTable || key) === child && linkToOwner(parent, child, list)?.column === column);
@@ -29,10 +32,20 @@ function parentStops(entities, parent, child, column) {
 export function foreignKeyOf(entities, field, tableName) {
     if (!field || typeof field !== 'object' || field.relationshipType !== 'belongsTo' || !field.foreignTable || field.fkConstraint === false) return null;
     const all = (entities || []).filter(Boolean);
-    const column = columnOf(field), refTable = field.foreignTable;
+    const column = columnOf(field), refTable = parentTableOf(field);
     const parent = all.find(e => e.__name === refTable);
     const stops = field.cascadeOnDelete === false || parentStops(all, parent, all.find(e => e.__name === tableName), column);
     return { tableName, column, refTable, refColumn: keyOf(parent), onDelete: field.onDelete || (!stops ? 'CASCADE' : field.nullable ? 'SET NULL' : 'RESTRICT'), name: `fk_${tableName}_${column}` };
+}
+
+/** The classes with what a parent says about the keys of its children at those keys, for a snapshot and the migrations made from it. */
+export function withRulesOfParents(entities) {
+    const all = (entities || []).filter(Boolean);
+    return entities.map((entity) => {
+        const stopped = Object.entries(entity || {}).filter(([key, field]) => !key.startsWith('__') && field && field.relationshipType === 'belongsTo' && field.cascadeOnDelete !== false
+            && parentStops(all, all.find(e => e.__name === parentTableOf(field)), entity, columnOf(field)));
+        return stopped.length ? { ...entity, ...Object.fromEntries(stopped.map(([key, field]) => [key, { ...field, cascadeOnDelete: false }])) } : entity;
+    });
 }
 
 /** Those of a class, each once. */

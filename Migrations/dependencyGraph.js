@@ -1,3 +1,5 @@
+import { parentTableOf } from './foreignKeys.js';
+
 /**
  * Dependency graph for topological sorting of seed data
  * Uses Kahn's algorithm to order tables by foreign key dependencies
@@ -37,7 +39,7 @@ class DependencyGraph {
                     field.relationshipType === 'belongsTo' &&
                     field.foreignTable) {
 
-                    const foreignTable = field.foreignTable;
+                    const foreignTable = parentTableOf(field);
                     // Rows that point at their own table say nothing about the order of tables.
                     if (foreignTable === tableName) return;
 

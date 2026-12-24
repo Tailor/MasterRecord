@@ -568,7 +568,8 @@ class schema{
     async _prepareOwnSchema(tableName){
         const schemaName = this.context.isPostgres && this.context._SQLEngine.ownSchema;
         if(!schemaName) return;
-        await this.context._SQLEngine.query(`CREATE SCHEMA IF NOT EXISTS "${schemaName}"`);
+        // Asked first: CREATE SCHEMA IF NOT EXISTS needs the right to make schemas, also for one that is there.
+        await this.context._SQLEngine.query(`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = '${schemaName}') THEN CREATE SCHEMA "${schemaName}"; END IF; END $$`);
         if(process.env.MR_SILENT_MIGRATIONS === 'true') return;
         const found = await this.context._SQLEngine.query("SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = $1", [tableName]);
         if(found.length){
