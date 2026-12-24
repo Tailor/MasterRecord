@@ -408,6 +408,13 @@ class schema{
         }
 
         if(this.context.isMySQL){
+            // MySQL keeps a unique index over the columns that stay, and refuses the drop
+            // when their values repeat. PostgreSQL and SQLite take such an index along.
+            if (this.context.database && typeof this.context.database.listIndexes === 'function') {
+                for (const index of await this._mysqlIndexes(table.tableName)) {
+                    if (index.unique && index.columns.length > 1 && index.columns.includes(table.name)) await this.dropIndex({ tableName: table.tableName, indexName: index.name });
+                }
+            }
             var queryBuilder = new sqlquery();
             var query = queryBuilder.dropColumn(table);
             await this.context._execute(query);
@@ -1116,7 +1123,7 @@ class schema{
                 await this.context._execute(query);
             }
 
-            if(this.context.isMySQL){
+            if(this.context.isMySQL && await this._mysqlIndexCanGo(indexInfo)){
                                 var queryBuilder = new sqlquery();
                 var query = queryBuilder.dropIndex(indexInfo);
                 await this.context._execute(query);
@@ -1128,6 +1135,35 @@ class schema{
                 await this.context._execute(query);
             }
         }
+    }
+
+    /** The indexes of a MySQL table. The server may keep its name in small letters. */
+    async _mysqlIndexes(tableName){
+        const name = String(tableName).toLowerCase();
+        return (await this.context.database.listIndexes()).filter(index => index.table.toLowerCase() === name);
+    }
+
+    /**
+     * MySQL has no DROP INDEX IF EXISTS: false when the index is gone, as after
+     * a dropColumn() of its only column. And it refuses to drop the last index that a
+     * foreign key can use, so that key first gets one of its own, named as MySQL would.
+     */
+    async _mysqlIndexCanGo(indexInfo){
+        const { tableName, columnName } = indexInfo;
+        const name = indexInfo.indexName === true ? `idx_${tableName}_${columnName}` : indexInfo.indexName;
+        const indexes = await this._mysqlIndexes(tableName);
+        const index = indexes.find(i => i.name.toLowerCase() === name.toLowerCase());
+        if(!index){
+            if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] dropIndex skipped — ${tableName} has no index ${name}`);
+            return false;
+        }
+        for(const key of await this.context._SQLEngine.getForeignKeys(tableName)){
+            const serves = (i) => i.keys[0].column === key.column && i.keys[0].prefixLength === null;
+            if(serves(index) && !indexes.some(i => i !== index && serves(i))){
+                await this.createIndex({ tableName, columnName: key.column, indexName: key.name });
+            }
+        }
+        return true;
     }
 
     /**
@@ -1175,7 +1211,7 @@ class schema{
                 await this.context._execute(query);
             }
 
-            if(this.context.isMySQL){
+            if(this.context.isMySQL && await this._mysqlIndexCanGo(indexInfo)){
                                 var queryBuilder = new sqlquery();
                 var query = queryBuilder.dropCompositeIndex(indexInfo);
                 await this.context._execute(query);
