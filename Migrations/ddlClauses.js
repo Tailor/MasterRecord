@@ -12,10 +12,14 @@
 import { types } from 'node:util';
 import { isoText } from '../Entity/dates.js';
 
-/** A seed value as the inside of a quoted SQL text; a Date in the form a save stores it. */
+/** A seed value as the inside of a quoted SQL text; a Date in the form a save stores it, an object or a list as JSON. */
 export function seedText(value) {
-    return String(types.isDate(value) ? isoText(value, 'a seed') : value).replace(/'/g, "''");
+    const text = types.isDate(value) ? isoText(value, 'a seed') : typeof value === 'object' && !ArrayBuffer.isView(value) ? JSON.stringify(value) : value;
+    return String(text).replace(/'/g, "''");
 }
+
+/** MySQL reads a backslash in a text as the beginning of a character such as \\n: one that is meant is written twice. */
+export const mysqlText = (value) => seedText(value).replace(/\\/g, '\\\\');
 
 // Defaults that may appear bare; any other expression is parenthesized
 // (SQLite and MySQL require it, Postgres accepts it). MySQL additionally

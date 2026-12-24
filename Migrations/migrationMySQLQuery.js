@@ -1,4 +1,4 @@
-import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause, hasOwnColumn, seedText } from "./ddlClauses.js";
+import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause, hasOwnColumn, mysqlText } from "./ddlClauses.js";
 
 // verison 0.0.4
 /** The length of a db.string(n) column: a whole number from 1 to 65535, else 255. */
@@ -67,7 +67,7 @@ class migrationMySQLQuery {
                 defaultValue = ` DEFAULT ${def}`;
             }
             else{
-                const esc = String(def).replace(/'/g, "''");
+                const esc = mysqlText(def);
                 defaultValue = ` DEFAULT '${esc}'`;
             }
         }
@@ -395,7 +395,7 @@ class migrationMySQLQuery {
                 return val;
             }
             // Escape strings
-            const escaped = seedText(val);
+            const escaped = mysqlText(val);
             return `'${escaped}'`;
         });
 
@@ -432,7 +432,7 @@ class migrationMySQLQuery {
                 if(typeof val === 'number'){
                     return val;
                 }
-                const escaped = seedText(val);
+                const escaped = mysqlText(val);
                 return `'${escaped}'`;
             });
             return `(${values.join(', ')})`;
@@ -462,7 +462,7 @@ class migrationMySQLQuery {
                 if(typeof val === 'number'){
                     return `\`${col}\` = ${val}`;
                 }
-                const escaped = seedText(val);
+                const escaped = mysqlText(val);
                 return `\`${col}\` = '${escaped}'`;
             })
             .join(', ');
@@ -479,7 +479,7 @@ class migrationMySQLQuery {
                 if(typeof val === 'number'){
                     return `\`${col}\` = ${val}`;
                 }
-                const escaped = seedText(val);
+                const escaped = mysqlText(val);
                 return `\`${col}\` = '${escaped}'`;
             })
             .join(' AND ');
@@ -506,7 +506,7 @@ class migrationMySQLQuery {
                 if(typeof val === 'number'){
                     return `\`${col}\` = ${val}`;
                 }
-                const escaped = seedText(val);
+                const escaped = mysqlText(val);
                 return `\`${col}\` = '${escaped}'`;
             })
             .join(' AND ');

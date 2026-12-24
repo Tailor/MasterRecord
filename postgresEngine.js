@@ -15,6 +15,7 @@ import { isInside } from './transactionFlow.js';
 import pg from 'pg';
 import { filterSql, ownParams, isRanked } from './QueryLanguage/filterSql.js';
 import { searchSql } from './QueryLanguage/postgresSearch.js';
+import { advanceSequence } from './QueryLanguage/postgresSequence.js';
 
 const { Pool } = pg;
 
@@ -257,13 +258,10 @@ class postgresEngine {
      * After rows were written with ids set by hand, move the column's
      * sequence (serial or identity) past the highest id, so the next row
      * without an id does not collide. SQLite and MySQL do this themselves.
+     * Never back: the ids up to where it is may be in rows of a transaction that is still open.
      */
     async _advanceSequence(tableName, column) {
-        await this._runWithParams(
-            `SELECT setval(seq, GREATEST((SELECT COALESCE(MAX(${this._q(column)}), 0) FROM ${this._q(tableName)}), 1), (SELECT COUNT(*) > 0 FROM ${this._q(tableName)})) `
-            + `FROM (SELECT pg_get_serial_sequence($1, $2) AS seq) s WHERE seq IS NOT NULL`,
-            [this._q(tableName), column]
-        );
+        await this._runWithParams(advanceSequence(tableName, column), []);
     }
 
     /**

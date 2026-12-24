@@ -144,7 +144,7 @@ function defaultText(r) {
 }
 
 /** One column definition as getTableInfo() of every engine would list it. */
-function columnFrom(r) {
+function columnFrom(r, table) {
     const name = r.name();
     const body = r.rest();
     let end = body.findIndex(t => isWord(t, ...AFTER_TYPE));
@@ -159,7 +159,7 @@ function columnFrom(r) {
     return {
         name, type, data_type: type.toLowerCase(),
         notnull: required ? 1 : 0, is_nullable: required || key ? 'NO' : 'YES',
-        dflt_value: at < 0 ? null : defaultText(reader), pk: key ? 1 : 0,
+        dflt_value: at >= 0 ? defaultText(reader) : /^(BIG|SMALL)?SERIAL$/i.test(type) ? `nextval('"${table}_${name}_seq"'::regclass)` : null, pk: key ? 1 : 0,
         hidden: !computed ? 0 : body.some(t => isWord(t, 'STORED')) ? 3 : 2,     // as PRAGMA table_xinfo says it
         definition: r.text(body),
     };
@@ -342,7 +342,7 @@ export class PlannedSchema {
         if (this.dialect === 'sqlite') table.foreignKeys = foreignKeysOf(r.sql);
         const definitions = split(r.group() || [], ',');
         for (const definition of definitions) {
-            if (!isWord(definition[0], ...NO_COLUMN)) { table.columns.push(columnFrom(r.on(definition))); continue; }
+            if (!isWord(definition[0], ...NO_COLUMN)) { table.columns.push(columnFrom(r.on(definition), table.name)); continue; }
             const at = definition.findIndex((t, i) => isWord(t, 'PRIMARY') && isWord(definition[i + 1], 'KEY'));
             if (at < 0) continue;
             const key = r.on(definition.slice(at + 2));
@@ -488,7 +488,7 @@ export class PlannedSchema {
             if (!r.take('COLUMN') && isWord(r.next, ...NO_COLUMN)) return;
             r.take('IF', 'NOT', 'EXISTS');
             const definition = r.rest();
-            const column = columnFrom(r);
+            const column = columnFrom(r, table.name);
             if (column.name && !this._column(table, column.name)) { table.columns.push(column); this._addClauses(table, r.sql, definition); }
         } else if (r.take('DROP')) {
             if (r.take('FOREIGN', 'KEY') || r.take('CONSTRAINT') || (this.dialect === 'mysql' && r.take('CHECK'))) {

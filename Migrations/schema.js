@@ -7,6 +7,7 @@ import sqliteQuery from './migrationSQLiteQuery.js';
 import sqlquery from './migrationMySQLQuery.js';
 import postgresQuery from './migrationPostgresQuery.js';
 import { CONFIG_OF, triggerName } from '../QueryLanguage/postgresSearch.js';
+import { advanceSequence } from '../QueryLanguage/postgresSequence.js';
 import { _poolKey } from '../context.js';
 import { wordsOf, mysqlColumnLine, mysqlDefinitionWithType, normalizeDropNotNullSpec, sqliteDropNotNull, mysqlDropNotNull, postgresDropNotNull } from './dropNotNull.js';
 import { checkClause, columnOf, fieldOf, hasOwnColumn, sqliteCannotAdd } from './ddlClauses.js';
@@ -2040,6 +2041,15 @@ class schema{
                 const idempotentQuery = query + ' ON CONFLICT DO NOTHING';
                 await this.context._execute(idempotentQuery);
             }
+            await this._advanceSequences(tableName, items);
+        }
+    }
+
+    /** Rows with ids of their own leave the sequence behind on PostgreSQL: the next row of the app would get an id that is there. */
+    async _advanceSequences(tableName, rows){
+        const given = new Set(rows.flatMap(row => Object.keys(row).filter(name => Number.isInteger(row[name]))));
+        for(const { name, dflt_value } of given.size ? await this.context._SQLEngine.getTableInfo(tableName) : []){
+            if(given.has(name) && /^nextval\(/i.test(dflt_value ?? '')) await this.context._execute(advanceSequence(tableName, name));
         }
     }
 
@@ -2091,9 +2101,9 @@ class schema{
                 const idempotentQuery = query + ' ON CONFLICT DO NOTHING';
                 await this.context._execute(idempotentQuery);
             }
+            await this._advanceSequences(tableName, rows);
         }
     }
-    
 }
 
 
