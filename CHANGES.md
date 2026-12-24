@@ -9,14 +9,14 @@ Tested on SQLite, PostgreSQL 16 and MySQL 8.4: up, down, the script and a new da
 | | Before | Now |
 |---|---|---|
 | A new database, when one migration changes a column and a later one drops it, on MySQL and PostgreSQL | `update-database` failed: there is no such column | works. The change is skipped, and the log says which migration drops the column |
-| A new database, when a migration renames a column | failed on every database: the table has the new name already | works, also when an earlier migration changes the column or gives it an index under its old name |
+| A new database, when a migration renames a column | failed on every database: the table has the new name already | works, also when an earlier migration adds the column, changes it or gives it an index under its old name |
 | A `check()` that changes | the migration ran and the table kept the old rule, on every database | the new rule takes its place, and `down()` puts the old one back |
 | A `computed()` whose expression changes | only MySQL followed. SQLite and PostgreSQL kept the old one | every database follows, and works the values out again |
 | A `check()` or `computed()` that comes to a column that is there, or goes from it | `add-migration` found no changes | it writes them |
 | A `unique()` column that gets another type, on MySQL | one more unique index each time: `email`, `email_2` | the one it has |
 | `down()` of a migration that gives a column another type, on SQLite | the column kept the new type | it gets the old one back |
 
-**New: `addCheck()` and `dropCheck()`** change the rules of a table that exists, on every database. `add-migration` writes them. A rule without a name is found by what it says: its columns, values and comparisons.
+**New: `addCheck()` and `dropCheck()`** change the rules of a table that exists, on every database. `add-migration` writes them. A rule without a name is found by what it says: its columns, values and comparisons, and their order.
 
 ```js
 await this.dropCheck({ tableName: 'Order', name: 'qty', check: 'qty > 0' });

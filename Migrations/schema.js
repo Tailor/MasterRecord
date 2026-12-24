@@ -324,15 +324,19 @@ class schema{
                 }
                 return;
             }
-            const now = await this._columnsNow(table.tableName, [dbColumn], [table.computedSql, table.check]);
-            const later = now.name(dbColumn);
-            if (later !== dbColumn && existingCols.some(c => c && c.name === later)) {
-                if (process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] addColumn skipped — ${table.tableName}.${dbColumn} is there as ${later}`);
-                return;
+            // Only for a table that this run made: on any other the column has to come, whatever happens to it later.
+            if (this._madeHere(table.tableName)) {
+                const now = await this._columnsNow(table.tableName, [dbColumn], [table.computedSql, table.check]);
+                const later = now.name(dbColumn);
+                // SQL that names it needs it. Then renameColumn() puts it in the place of the one that is there.
+                if (later !== dbColumn && !(await this._ahead.names([dbColumn, later], now.renamedBy(dbColumn)))) {
+                    if (process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] addColumn skipped — ${table.tableName}.${dbColumn} is there as ${later}`);
+                    return;
+                }
+                // One that goes itself comes and goes as it did; not when what it is worked out from never comes.
+                if (now.gone && now.gone.text) return now.skip('addColumn');
+                table = { ...table, computedSql: now.text(table.computedSql), check: now.text(table.check) };
             }
-            // One that goes itself comes and goes as it did; not when what it is worked out from never comes.
-            if (now.gone && now.gone.text) return now.skip('addColumn');
-            table = { ...table, computedSql: now.text(table.computedSql), check: now.text(table.check) };
         }
 
         // A new belongsTo column gets a FOREIGN KEY constraint (unless the
@@ -389,6 +393,7 @@ class schema{
                 `full column spec inline) or apply it against a database whose snapshot matches.`
             );
         }
+        this._madeHere(table.tableName)?.delete(table.name.toLowerCase());
         // Works with or without init(table): the drop needs only the table and
         // column names, so a schema used from a script does the same as one the
         // migration runner drives (it used to log "Must call the addTable
@@ -539,6 +544,8 @@ class schema{
 
                 // Create composite indexes
                 for(const index of compositeIndexes) await this.createCompositeIndex(index);
+
+                if(this._ahead) this._ahead.made.set(tableName.toLowerCase(), new Set((await this.context._SQLEngine.getTableInfo(tableName)).map(c => c.name.toLowerCase())));
             }
         }else{
             console.log("Table that you're trying to create is undefined. Please check if there are any changes that need to be made");
@@ -826,6 +833,7 @@ class schema{
     async dropTable(table){
         await this._readyFor('dropTable');
         if(table){
+            if(this._ahead) this._ahead.made.delete(String(table.__name).toLowerCase());
             if(this.context.isSQLite){
                                 var queryBuilder = new sqliteQuery();
                 var query = queryBuilder.dropTable(table.__name);
@@ -873,6 +881,13 @@ class schema{
         const name = columnOf(column);
         const now = await this._columnsNow(tableName, [name], [column.computedSql]);
         if(now.gone) return now.skip('alterColumn');
+        // In a new database it has the expression of today already. One of before may not go with the types that the other columns have by now.
+        const next = column.computedSql && this._madeHere(tableName)?.has(name.toLowerCase())
+            ? await this._later(tableName, change => ['alterColumn', 'dropColumn'].includes(change.call) && change.name.toLowerCase() === name.toLowerCase()) : null;
+        if(next){
+            if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] alterColumn skipped — ${next.migration} changes ${tableName}.${name} again`);
+            return;
+        }
         column = { ...column, name: now.name(name), ...(column.foreignKey ? { foreignKey: now.name(name) } : {}), ...(column.computedSql ? { computedSql: now.text(column.computedSql) } : {}) };
 
         if(this.context.isSQLite) await this._sqliteAlterColumn(tableName, column);
@@ -976,13 +991,13 @@ class schema{
         const name = rule.name && now.name(rule.name), check = now.text(rule.check);
         const columns = (await this.context._SQLEngine.getTableInfo(tableName)).map(c => c.name);
         const rules = columns.length ? await this._checksOf(tableName) : [];
-        // A new database has it: createTable() makes the table as its class is today. One with a name it
-        // has as a later migration makes it, which drops it first and so comes out the same.
+        // In a new database createTable() makes the table as its class is today. So it has the rule already, or has
+        // another one of that name, or the column has a type by now that this rule does not fit.
         const isIt = (other) => !!other && !!checkName && other.toLowerCase() === checkName.toLowerCase();
-        const later = this._changedLater && rules.some(r => isIt(r.name))
-            ? (await this._changedLater()).find(change => isIt(change.checkName) && change.tableName.toLowerCase() === tableName.toLowerCase()) : null;
-        if(later || hasCheck(rules, { check, checkName }, columns, this._guardDialect())){
-            if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] addCheck skipped — ${tableName} has this rule: ${checkName || check}${later ? `, as ${later.migration} changes it` : ''}`);
+        const goes = this._madeHere(tableName) || rules.some(r => isIt(r.name))
+            ? await this._later(tableName, change => change.call === 'dropCheck' && (checkName ? isIt(change.checkName) : !change.checkName && change.check === rule.check)) : null;
+        if(goes || hasCheck(rules, { check, checkName }, columns, this._guardDialect())){
+            if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] addCheck skipped — ${goes ? `${goes.migration} drops this rule of ${tableName} later` : `${tableName} has this rule`}: ${checkName || check}`);
             return;
         }
         if(!this.context.isSQLite) return this.context._execute((this.context.isMySQL ? new sqlquery() : new postgresQuery()).addCheck({ tableName, check, checkName }));
@@ -1036,6 +1051,7 @@ class schema{
                 throw new Error(`masterrecord: renameColumn requires { tableName, name, newName }, got ${JSON.stringify(table)}`);
             }
             if(await this._isRenamed(table)) return;
+            this._madeHere(table.tableName)?.delete(table.name.toLowerCase());
             if(this.context.isSQLite){
                                 var queryBuilder = new sqliteQuery();
                 var query = queryBuilder.renameColumn(table);
@@ -1056,18 +1072,51 @@ class schema{
         }
     }
 
+    /** The columns of a table that this run made which are still as createTable() made them, in small letters; null for any other table. */
+    _madeHere(tableName){
+        return (this._ahead && this._ahead.made.get(String(tableName).toLowerCase())) || null;
+    }
+
+    /** The first call of a later migration about this table that fits; null outside the migration runner. */
+    async _later(tableName, fits){
+        const changes = this._ahead ? await this._ahead.changes() : [];
+        return changes.find(change => change.tableName.toLowerCase() === tableName.toLowerCase() && fits(change)) || null;
+    }
+
     /**
      * Has the table this column under its new name already, or did it never come because a later
-     * migration drops it? So it is in a new database: see _columnsNow().
+     * migration drops it? So it is in a new database: see _columnsNow(). Both can be there too, when
+     * the column under its old name came by addColumn(): then the other one, which is empty, makes place.
      */
     async _isRenamed({ tableName, name, newName }){
-        if(!this._changedLater) return false;
-        const has = new Set((await this.context._SQLEngine.getTableInfo(tableName)).map(c => String(c.name).toLowerCase()));
-        if(!has.size || has.has(name.toLowerCase())) return false;
+        if(!this._ahead) return false;
+        const small = (word) => String(word).toLowerCase();
+        const columns = await this.context._SQLEngine.getTableInfo(tableName);
+        const has = new Set(columns.map(c => small(c.name)));
+        if(!has.size) return false;
+        const log = (what) => { if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] renameColumn ${what}`); };
+        if(has.has(small(name))){
+            const made = this._madeHere(tableName);
+            if(!made || !made.has(small(newName)) || !has.has(small(newName)) || small(name) === small(newName)) return false;
+            // createTable() made both: `name` is another column, which comes later. Only values can be in the wrong one, when a migration of this run put rows in.
+            if(made.has(small(name))){
+                log(`skipped — ${tableName}.${name} is there as ${newName}`);
+                const [from, to] = [name, newName].map(one => columns.find(c => small(c.name) === small(one)));
+                if(!from.hidden && !to.hidden){
+                    const [table, old, now] = [tableName, from.name, to.name].map(this.context.isMySQL ? word => `\`${word}\`` : word => `"${word}"`);
+                    const value = this.context.isPostgres && from.data_type !== to.data_type ? `CAST(CAST(${old} AS text) AS ${to.data_type})` : old;
+                    await this.context._execute(`UPDATE ${table} SET ${now} = ${value}, ${old} = NULL WHERE ${old} IS NOT NULL`);
+                }
+                return true;
+            }
+            log(`— ${tableName}.${newName} is there from createTable(), and makes place for ${name}`);
+            await this.dropColumn({ tableName, name: newName });
+            return false;
+        }
         const now = await this._columnsNow(tableName, [newName]);
         if(now.gone) { now.skip('renameColumn'); return true; }
-        if(!has.has(now.name(newName).toLowerCase())) return false;
-        if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] renameColumn skipped — ${tableName}.${name} is there as ${now.name(newName)}`);
+        if(!has.has(small(now.name(newName)))) return false;
+        log(`skipped — ${tableName}.${name} is there as ${now.name(newName)}`);
         return true;
     }
 
@@ -1079,6 +1128,11 @@ class schema{
         }
         const builder = this.context.isSQLite ? new sqliteQuery() : this.context.isMySQL ? new sqlquery() : new postgresQuery();
         await this.context._execute(builder.renameTable(spec));
+        const made = this._madeHere(spec.tableName);
+        if(made){
+            this._ahead.made.delete(spec.tableName.toLowerCase());
+            this._ahead.made.set(spec.newName.toLowerCase(), made);
+        }
     }
 
     // ---- Foreign keys (EF always creates FK constraints for relationships) ----
@@ -1303,6 +1357,9 @@ class schema{
      *   name(n), text(sql)   the same with the names the table has now
      *   gone                 set when one of them goes later: then the call has nothing to do
      *   skip(op)             says so in the log
+     *   renamedBy(n)         the migration that gives it that name
+     * The later name can belong to another column until then, which a migration drops or renames
+     * first. Then it is not the one that is meant, and the call does what it says.
      * Any other column that is missing is a wrong name, and the database says so. Only the
      * migration runner knows what comes later.
      */
@@ -1311,27 +1368,34 @@ class schema{
         const called = new Map();
         const now = {
             gone: null,
-            name: (name) => called.get(small(name)) ?? name,
-            text: (sql) => withNames(sql, called, this._guardDialect()),
+            name: (name) => called.get(small(name))?.name ?? name,
+            renamedBy: (name) => called.get(small(name))?.migration,
+            text: (sql) => withNames(sql, new Map([...called].map(([from, to]) => [from, to.name])), this._guardDialect()),
             skip: (op) => { if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] ${op} skipped — ${tableName} has no column ${now.gone.name}: ${now.gone.migration} drops it later`); },
         };
-        if(!this._changedLater) return now;
+        if(!this._ahead) return now;
         const has = new Set((await this.context._SQLEngine.getTableInfo(tableName)).map(c => small(c.name || c.COLUMN_NAME)));
         const inText = new Set(texts.filter(Boolean).flatMap(sql => [...wordsOf(sql)]).filter(word => !has.has(word)));
         const missing = [...new Set(names.map(small))].filter(name => !has.has(name));
         if(!has.size || !(missing.length || inText.size)) return now;
-        const changes = (await this._changedLater()).filter(change => change.name && small(change.tableName) === small(tableName));
+        const ofTable = (changes) => changes.filter(change => ['dropColumn', 'renameColumn'].includes(change.call) && small(change.tableName) === small(tableName));
+        const here = ofTable(await this._ahead.here()), later = ofTable(await this._ahead.changes());
+        const made = this._madeHere(tableName);
         const gone = [];
         let wrong = false;
         for(const name of new Set([...missing, ...inText])){
-            let at = name, drop = null;
-            for(const change of changes){
-                if(small(change.name) !== small(at)) continue;
-                if(change.newName) at = change.newName;
-                else if(!has.has(small(at))) { drop = change; break; }
+            // `freed`: names that another column gives up before. In this migration that may be still to come.
+            const freed = new Set(here.map(change => small(change.name)));
+            let at = name, renamed = null, drop = null, other = false;
+            for(const change of later){
+                if(small(change.name) !== small(at)) { freed.add(small(change.name)); continue; }
+                if(!change.newName) { drop = change; break; }
+                if(freed.has(small(change.newName))) { other = true; break; }
+                at = change.newName;
+                renamed = change;
             }
             if(drop) gone.push({ name, migration: drop.migration, text: !missing.includes(name) });
-            else if(has.has(small(at))) called.set(name, at);
+            else if(!other && renamed && has.has(small(at)) && (!made || made.has(small(at)))) called.set(name, { name: at, migration: renamed.migration });
             else if(missing.includes(name)) wrong = true;
         }
         if(!wrong) now.gone = gone.find(column => column.text) || gone[0] || null;
@@ -1350,6 +1414,14 @@ class schema{
             Object.assign(changed, { columnName: now.name(columnName), ...(indexInfo.indexName === true ? { indexName: `idx_${tableName}_${columnName}`.toLowerCase() } : {}) });
         }
         if(where) changed.where = now.text(where);
+        // createTable() gave the name to an index over the column that takes this one's place later: it makes place.
+        if(this._madeHere(tableName) && changed.indexName && typeof this.context.database?.listIndexes === 'function'){
+            const small = (word) => String(word).toLowerCase();
+            const name = small(changed.indexName === true ? `idx_${tableName}_${changed.columnName}` : changed.indexName);
+            const over = (list) => JSON.stringify(list.map(small));
+            const other = (await this.context.database.listIndexes(tableName)).find(i => i.origin === 'index' && small(i.name) === name && over(i.columns) !== over(changed.columns || [changed.columnName]));
+            if(other) await this.dropIndex({ tableName, indexName: other.name });
+        }
         return changed;
     }
 

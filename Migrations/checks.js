@@ -4,7 +4,7 @@
  * A check() without a name gets one from the database, and MySQL and PostgreSQL keep it in words of
  * their own: `kind IN ('a', 'b')` is `(kind)::text = ANY (ARRAY['a'::character varying, …])` there.
  * What stays the same are the columns, the values and the comparisons in it, so a rule is
- * recognised by those.
+ * recognised by those, and by their order.
  */
 import { tokenize, syntaxOf, tableDefinitions, isTableClause } from './dropNotNull.js';
 
@@ -95,7 +95,8 @@ export function meaningOf(sql, columns, dialect) {
         else if (known.has(small(t.value)) && isColumn(tokens, i)) found.columns.add(small(t.value));
         else for (const sign of AS_SIGNS[word(t)] || []) found.signs.add(word(before) === 'NOT' ? OPPOSITE[sign] || sign : sign);
     });
-    return Object.fromEntries(Object.entries(found).map(([key, set]) => [key, JSON.stringify([...set].sort())]));
+    const signs = [...found.signs].filter(sign => !['AND', 'OR'].includes(sign));
+    return { ...Object.fromEntries(Object.entries(found).map(([key, set]) => [key, JSON.stringify([...set].sort())])), order: JSON.stringify([[...found.columns], [...found.values], signs]) };
 }
 
 /** SQL in which some columns are called otherwise. `called`: name in small letters -> its name now. */
@@ -112,7 +113,8 @@ export function withNames(sql, called, dialect) {
     return text;
 }
 
-const saysTheSame = (a, b) => a.columns === b.columns && a.values === b.values && a.signs === b.signs;
+/** a > 0 AND b < 9 has all that a < 9 AND b > 0 has, but in another order. */
+const saysTheSame = (a, b) => a.signs === b.signs && a.order === b.order;
 
 /** Has the table this rule? One with a name is there when its name says the same. */
 export function hasCheck(rules, { check, checkName }, columns, dialect) {

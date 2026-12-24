@@ -207,7 +207,7 @@ test('alterColumn() changes what it is told and leaves the rest of the column', 
     await assert.rejects(migration.alterColumn({ tableName: 'RbShelf', name: 'kye', type: 'integer', nullable: true }), /has no column 'kye'/);
 });
 
-test('the columns that an up() drops and renames', () => {
+test('what an up() does to columns, and the rules it drops', () => {
     class Example {
         async up(table) {
             await this.init(table);
@@ -230,7 +230,8 @@ test('the columns that an up() drops and renames', () => {
         }
     }
     assert.deepEqual(columnChanges(Example.prototype.up), [
-        { tableName: 'T', name: 'generated' }, { tableName: 'T', name: 'by_hand' }, { tableName: 'T', name: 'nick', newName: 'label' }, { tableName: 'T', checkName: 'ck_n' }, { tableName: 'U', name: 'other' },
+        { call: 'dropColumn', tableName: 'T', name: 'generated' }, { call: 'dropColumn', tableName: 'T', name: 'by_hand' }, { call: 'renameColumn', tableName: 'T', name: 'nick', newName: 'label' },
+        { call: 'dropCheck', tableName: 'T', check: `n > 0 AND s <> 'a"}'`, checkName: 'ck_n' }, { call: 'dropCheck', tableName: 'T', check: 'n > 0', checkName: undefined }, { call: 'dropColumn', tableName: 'U', name: 'other' },
     ]);
     assert.deepEqual(columnChanges(undefined), []);
 });

@@ -244,7 +244,7 @@ async up(table) {
 ```
 
 - `name` is the column that has the rule, and `checkName` the name of the rule itself. With a `checkName`, `dropCheck()` needs no more than that and `tableName`.
-- A rule without a name gets one from MySQL and PostgreSQL, and they keep it in words of their own. `dropCheck()` finds it by what it says: its columns, values and comparisons. When more than one
+- A rule without a name gets one from MySQL and PostgreSQL, and they keep it in words of their own. `dropCheck()` finds it by what it says: its columns, values and comparisons, and their order. When more than one
   rule fits, it stops and asks for `checkName`. A rule that the table does not have is skipped, and the log says so.
 - `addCheck()` skips a rule that the table has already. It fails when a row breaks the rule: correct the rows first.
 - SQLite makes the table again for each of them, as `alterColumn()` does.
@@ -488,6 +488,16 @@ name later has it from the start. A migration in between still names the old col
 that goes, and the log says which migration drops it; one that is renamed they change under its new name (1.60.2 for indexes that go, 1.60.3 for the rest). They find that in the later migrations, in
 calls that name everything: `this.dropColumn({ tableName: 'User', name: 'nickname' })`, `this.renameColumn({ tableName: 'User', name: 'nick', newName: 'nickname' })`. Names from a variable are not
 found. Any other column that is missing is an error.
+
+**A column that takes the name of another one.** Add the new column, copy the values, drop the old column and give the new one its name, in one migration or in several. Each step runs as it is
+written, on a database with rows and on a new one. In a new database the name at the end is there from the start; `renameColumn()` drops that empty column and the real one takes its place.
+
+```js
+await this.addColumn({ tableName: 'Item', name: 'amount_new', type: 'string', nullable: true });
+await this.context.execute('UPDATE "Item" SET amount_new = amount');   // MySQL: `Item`
+await this.dropColumn({ tableName: 'Item', name: 'amount' });
+await this.renameColumn({ tableName: 'Item', name: 'amount_new', newName: 'amount' });
+```
 
 **Removing a relation.** When a `belongsTo()` goes from the class, `add-migration` drops its column, for example `author_id`, with the foreign key and the indexes over it (1.60.1; before, the
 column stayed). Its values go too, so read the migration before you run it. When the class still declares `author_id` as a column, that column stays with its values, and so does the foreign
