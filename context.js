@@ -1809,6 +1809,18 @@ class context {
         return { joinSet, joinDef, toThisField: toThisEntry[0], toThis: toThisEntry[1], toTargetField: toTargetEntry[0], toTarget: toTargetEntry[1], targetSet };
     }
 
+    /** The rows of a join entity between two rows (or their keys) that the next save is to write (`state`: 'insert' or 'delete'). */
+    _pendingLinks(state, joinDef, sides) {
+        const points = ([field, to, pk]) => (row) => {
+            if (tools.dataValue(row, field) === to) return true;
+            const key = typeof to === 'object' ? tools.dataValue(to, pk) : to;
+            const held = tools.foreignKeyValue(row, field);
+            return key !== undefined && key !== null && typeof key !== 'function' && String(held) === String(key);
+        };
+        const [here, there] = sides.map(points);
+        return [...this.__dirtyEntities].filter(row => row.__entity === joinDef && row.__state === state && !this.__isNeverSaved(row) && here(row) && there(row));
+    }
+
     /**
      * EF `entry.Collection(nav).Add(item)` semantics — link `item` to `owner`
      * through a collection navigation so saveChanges() persists it:
@@ -1829,8 +1841,14 @@ class context {
             throw new Error(`masterrecord: ${owner.__entity.__name} has no primary key yet — save it first, or assign the collection (owner.${field} = [...]) before add().`);
         }
         if (def.type === 'hasManyThrough') {
-            const { joinSet, toThisField, toTargetField, targetSet } = this._joinSides(owner.__entity, def);
+            const { joinSet, joinDef, toThisField, toTargetField, targetSet } = this._joinSides(owner.__entity, def);
             const targetPkName = tools.getPrimaryKeyObject(targetSet.__entity) || 'id';
+            // Taken away and not saved yet: the link is there still, and stays.
+            const [removed] = this._pendingLinks('delete', joinDef, [[toThisField, owner, ownerPkName], [toTargetField, item, targetPkName]]);
+            if (removed) {
+                this.entry(removed).state = 'track';
+                return removed;
+            }
             let targetRef = item;
             if (typeof item === 'object') {
                 const pk = tools.dataValue(item, targetPkName);
@@ -1871,10 +1889,14 @@ class context {
         const ownerPkName = tools.getPrimaryKeyObject(owner.__entity) || 'id';
         const ownerKey = tools.dataValue(owner, ownerPkName);
         if (def.type === 'hasManyThrough') {
-            const { joinSet, toThis, toTarget, targetSet } = this._joinSides(owner.__entity, def);
+            const { joinSet, joinDef, toThisField, toThis, toTargetField, toTarget, targetSet } = this._joinSides(owner.__entity, def);
             const targetPkName = tools.getPrimaryKeyObject(targetSet.__entity) || 'id';
-            const targetKey = (item && typeof item === 'object') ? tools.dataValue(item, targetPkName) : item;
-            if (targetKey === undefined || targetKey === null) return 0;
+            if (item === undefined || item === null) return 0;
+            // Linked and not saved yet: there is nothing to delete, the link is not written.
+            const added = this._pendingLinks('insert', joinDef, [[toThisField, owner, ownerPkName], [toTargetField, item, targetPkName]]);
+            for (const row of added) joinSet.remove(row);
+            const targetKey = typeof item === 'object' ? tools.dataValue(item, targetPkName) : item;
+            if (added.length > 0 || targetKey === undefined || targetKey === null) return added.length;
             const rows = await joinSet.where(`r => r.${toThis.foreignKey} == $$`, ownerKey).and(`r => r.${toTarget.foreignKey} == $$`, targetKey).toList();
             for (const r of rows) joinSet.remove(r);
             return rows.length;
