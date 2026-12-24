@@ -77,8 +77,8 @@ export function parseArithmetic(segment, entity) {
 
 const SQL_OPS = { '==': '=', '===': '=', '!=': '<>', '!==': '<>', '<': '<', '>': '>', '<=': '<=', '>=': '>=' };
 
-/** Write a parsed arithmetic condition. `col(name)` gives the quoted, qualified column. */
-export function arithSql(arith, col) {
+/** Write a parsed arithmetic condition. `col(name)` gives the quoted, qualified column, `param(placeholder)` the placeholder as SQL. */
+export function arithSql(arith, col, param = (p) => p) {
     const side = (terms) => '(' + terms.map((t) => {
         if (t.op) return t.op;
         if (t.column) {
@@ -87,7 +87,7 @@ export function arithSql(arith, col) {
         }
         if (t.param) {
             if (!/^(\?|\$\d+)$/.test(t.param)) throw new Error('masterrecord: bad placeholder in a condition.');
-            return t.param;
+            return param(t.param);
         }
         if (!/^-?\d+(\.\d+)?$/.test(t.number)) throw new Error('masterrecord: bad number in a condition.');
         return t.number;

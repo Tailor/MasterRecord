@@ -4,13 +4,16 @@ import entityTrackerModel from '../Entity/entityTrackerModel.js';
 import tools from '../Tools.js';
 import QueryChain from './queryChain.js';
 import queryScript, { hasTake } from './queryScript.js';
+import { takeQuoted, putQuotedBack } from './lambdaText.js';
+import { onOneLine } from './literalSql.js';
+import { aggregateValue } from './aggregateSql.js';
 import JoinQuery from './joinQuery.js';
 import MySQLEngine from '../mySQLEngine.js';
 import { readPicks, checkPart, pickSql, pickValue, readColumn } from './pickColumns.js';
 import { keepSubquery, moveParameters, writeSubqueries } from './pendingSubqueries.js';
 import { operationOf, upsertSql, SET_OPS } from './setterOps.js';
 import FieldTransformer from '../Entity/fieldTransformer.js';
-import { isDateColumn, postgresDateText } from '../Entity/dates.js';
+import { storedValue, comparedValue } from '../Entity/storedValue.js';
 import { toObject } from '../Entity/plainObject.js';
 import insertManager from '../insertManager.js';
 import { isObject, relationOfColumn } from '../parentLinks.js';
@@ -488,9 +491,7 @@ class queryMethods extends QueryChain {
         q.__nameTable();
         const engine = await q.__ready();
         const v = await q.__context._execWithRetry(() => engine.getAggregate(q.__queryObject, q.__entity, fn, column));
-        if (v === null || v === undefined) return emptyValue;
-        const n = Number(v);
-        return Number.isNaN(n) ? v : n;
+        return v === null || v === undefined ? emptyValue : aggregateValue(v, fn, def);
     }
 
     /** EF Distinct(): SELECT DISTINCT over the projected columns. */
@@ -621,12 +622,9 @@ class queryMethods extends QueryChain {
         return { f, column };
     }
 
-    /** A value as the database stores it: field transformers, a Date's stored form, and 1/0 for booleans off PostgreSQL. */
+    /** A value as the database stores it: field transformers, a Date's stored form, text for a column of text, and 1/0 for booleans off PostgreSQL. */
     __toDbValue(f, col, value){
-        let v = FieldTransformer.toDatabase(value, f, this.__entity.__name, col);
-        if (this.__context.isPostgres) { if (isDateColumn(f)) v = postgresDateText(v) ?? v; }
-        else if (typeof v === 'boolean') v = v ? 1 : 0;
-        return v;
+        return storedValue(value, f, this.__entity.__name, col, this.__context.isPostgres);
     }
 
     __checkNumericOp(op, f, col, method){
@@ -1110,9 +1108,14 @@ class queryMethods extends QueryChain {
         for (const [alias, cond] of Object.entries(opts.having || {})) {
             const agg = aggs.find(a => a.alias === alias);
             if (!agg) throw new Error(`masterrecord: having refers to unknown aggregate '${alias}'.`);
-            const [op, value] = Array.isArray(cond) ? cond : ['==', cond];
+            const [op, given] = Array.isArray(cond) ? cond : ['==', cond];
             const ops = { '==': '=', '=': '=', '!=': '<>', '<>': '<>', '>': '>', '>=': '>=', '<': '<', '<=': '<=' };
             if (!ops[op]) throw new Error(`masterrecord: having operator '${op}' not supported (==, !=, >, >=, <, <=).`);
+            const def = q.__entity[agg.column];
+            // A count, sum or average is a number, whatever the value was given as; a minimum or maximum is what the column holds.
+            const isNumber = (agg.fn !== 'MIN' && agg.fn !== 'MAX') || def?.type === 'boolean';
+            const value = !isNumber ? comparedValue(given, def, q.__context.isPostgres)
+                : typeof given === 'boolean' || (typeof given === 'string' && given.trim() !== '' && Number.isFinite(Number(given))) ? Number(given) : given;
             having.push({ agg, op: ops[op], value });
         }
         const orderBy = (opts.orderBy || []).map(o => {
@@ -1127,8 +1130,8 @@ class queryMethods extends QueryChain {
         const rows = await q.__context._execWithRetry(() => engine.getGrouped(q.__queryObject, q.__entity, groups, aggs, having, orderBy));
         return (rows || []).map(r => {
             const o = {};
-            for (const g of groups) o[g.field] = r[g.column];
-            for (const a of aggs) { const v = r[a.alias]; const n = Number(v); o[a.alias] = (v === null || v === undefined) ? null : (Number.isNaN(n) ? v : n); }
+            for (const g of groups) o[g.field] = FieldTransformer.materialize(r[g.column], q.__entity[g.field]);
+            for (const a of aggs) o[a.alias] = aggregateValue(r[a.alias], a.fn, q.__entity[a.column]);
             return o;
         });
     }
@@ -1178,7 +1181,7 @@ class queryMethods extends QueryChain {
         const alias = engine.getEntity(this.__entity.__name, script.entityMap);
         script.pick = this.__picks.map(p => `${pickSql(`${alias}.${quote(p.column)}`, p.part, db)} AS ${quote(p.name)}`).join(', ');
         const { query, params } = engine.buildQuery(script, this.__entity, ctx);
-        const rows = await ctx._execWithRetry(() => engine.selectRows(query, params));
+        const rows = await ctx._execWithRetry(() => engine.selectRows(query, params, this.__picks.filter(p => this.__entity[p.field].type === 'bigint').map(p => p.name)));
         return rows.map(r => Object.fromEntries(this.__picks.map(p => [p.name, pickValue(r[p.name], p.part, this.__entity[p.field], this.__entity.__name, p.field)])));
     }
 
@@ -1432,10 +1435,12 @@ class queryMethods extends QueryChain {
     async count(query,  ...args){
         const values = this.__values(args);
         const q = this.__runOnRows();
-        if(query){
+        // A column, 'e => e.amount', counts the rows that have a value in it. Anything else is a condition, as in where().
+        if(query && /^\s*\(?\s*[\w$]+\s*\)?\s*=>\s*[\w$]+\s*\.\s*\w+\s*;?\s*$/.test(query.toString())){
             const str = q.__validateAndCollectParameters(query.toString(), values, 'count');
             q.__queryObject.count(str, q.__entity.__name);
         }
+        else if(query) q.__addCondition('and', query, values);
 
         // Global query filters (soft delete / tenant) apply to counts too.
         q.__addQueryFilters();
@@ -1585,17 +1590,19 @@ class queryMethods extends QueryChain {
         const { query, params } = engine.buildQuery(script, sub.__entity, sub.__context);
         if(dbType === 'postgres') return moveParameters(query, params, this.__queryObject.parameters);
         for(const v of params){ this.__queryObject.parameters.addParam(v, dbType); }
-        return String(query).replace(/\s+/g, ' ').trim();
+        return onOneLine(query);
     }
 
     __validateAndCollectParameters(str, args, methodName){
+        // What stands in quotes is a text: a $ in it is no placeholder.
+        const { text, quoted } = takeQuoted(str);
         // Normalize `<ident>.$$` (e.g. `ctx.$$`, `this.$$`) to bare `$$` so
         // TypeScript/ESLint-clean lambdas like `(u) => u.id == ctx.$$` work
         // identically to `'u => u.id == $$'`. The lambda is never evaluated
         // at runtime — only stringified — so the property path doesn't matter.
         // Note: `$$$$` in a String.prototype.replace replacement string means
         // a literal `$$` (each `$$` escapes to a single `$`).
-        str = str.replace(/[A-Za-z_$][\w$]*\.\$\$/g, '$$$$');
+        str = text.replace(/[A-Za-z_$][\w$]*\.\$\$/g, '$$$$');
 
         // Count placeholders - support both $$ (standard) and $ (backwards compatibility)
         // Match $$ first to avoid double-counting, then match remaining single $
@@ -1646,6 +1653,8 @@ class queryMethods extends QueryChain {
                 // IN ('Acme', 'Inc.').
                 const nextAt = str.includes('$$') ? str.indexOf('$$') : str.search(/\$(?!\d)/);
                 const inAny = nextAt >= 0 && /\.any\(\s*$/.test(str.slice(0, nextAt));
+                const column = this.__columnBeside(str, nextAt);
+                const compared = (value) => comparedValue(value, column, this.__context.isPostgres);
 
                 // A masterrecord query as the value of .any($$) is a subquery:
                 // `r.board_id.any($$)` with ctx.Board.where(...).select('b => b.id')
@@ -1705,7 +1714,7 @@ class queryMethods extends QueryChain {
                         }
                     }
                     // Add array parameters and get comma-separated placeholders
-                    const placeholders = this.__queryObject.parameters.addParams(itemArray, dbType);
+                    const placeholders = this.__queryObject.parameters.addParams(itemArray.map(compared), dbType);
                     // Replace ONLY FIRST $$ occurrence (not all with /g flag)
                     // This ensures each parameter gets replaced in order
                     if(str.includes('$$')){
@@ -1727,7 +1736,7 @@ class queryMethods extends QueryChain {
                     }
 
                     // Add parameter and replace placeholder
-                    const placeholder = this.__queryObject.parameters.addParam(item, dbType);
+                    const placeholder = this.__queryObject.parameters.addParam(compared(item), dbType);
                     // Replace ONLY FIRST $$ occurrence (not all with /g flag)
                     // This ensures each parameter gets replaced in order
                     if(str.includes('$$')){
@@ -1739,7 +1748,16 @@ class queryMethods extends QueryChain {
                 }
             }
         }
-        return str;
+        return putQuotedBack(str, quoted);
+    }
+
+    /** The definition of the column that the placeholder at `at` is compared with, `r.name == $$`, `r.name.any($$)` or `$$ == r.name`; undefined when it is none. */
+    __columnBeside(str, at){
+        const before = str.slice(0, at);
+        const m = /\.([A-Za-z_]\w*)\s*(?:[=!]==?|[<>]=?)\s*$/.exec(before)
+            || /\.([A-Za-z_]\w*)\.(?:any|like|ilike)\([^()]*$/.exec(before)
+            || /^\$\$?\s*(?:[=!]==?|[<>]=?)\s*[A-Za-z_$][\w$]*\.([A-Za-z_]\w*)/.exec(str.slice(at));
+        return m ? this.__entity[m[1]] || this.__entity[relationOfColumn(this.__entity, m[1])?.field] : undefined;
     }
 
     // Convenience method: Find record by primary key ID

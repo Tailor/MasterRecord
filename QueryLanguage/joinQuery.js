@@ -23,6 +23,8 @@ import QueryChain from './queryChain.js';
 import { writeSubqueries } from './pendingSubqueries.js';
 import { readColumn, readPicks, checkPart, pickSql, pickValue } from './pickColumns.js';
 import { filterSql, ownParams } from './filterSql.js';
+import { outsideTexts } from './literalSql.js';
+import { aliasSql } from './aliasSql.js';
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -246,7 +248,7 @@ export default class JoinQuery extends QueryChain {
         }
         const offset = collected.length;
         collected.push(...fragment.params);
-        return fragment.sql.replace(/\$(\d+)\b/g, (m, n) => `$${Number(n) + offset}`);
+        return outsideTexts(fragment.sql, (part) => part.replace(/\$(\d+)\b/g, (m, n) => `$${Number(n) + offset}`));
     }
 
     __columnsOf(part){
@@ -279,13 +281,13 @@ export default class JoinQuery extends QueryChain {
         const params = [];
         const pieces = [];
         const main = this.__parts[0];
-        pieces.push(`FROM ${this.__q(main.query.__entity.__name)} AS ${main.alias}`);
+        pieces.push(`FROM ${this.__q(main.query.__entity.__name)} AS ${aliasSql(main.alias)}`);
         for(const part of this.__parts.slice(1)){
             const { left, right } = part.on;
-            let on = `${right.alias}.${this.__q(right.column)} = ${left.alias}.${this.__q(left.column)}`;
+            let on = `${aliasSql(right.alias)}.${this.__q(right.column)} = ${aliasSql(left.alias)}.${this.__q(left.column)}`;
             const own = this.__place(this.__conditionsOf(part.query), params);
             if(own) on += ` AND ${own}`;
-            pieces.push(`${part.kind} ${this.__q(part.query.__entity.__name)} AS ${part.alias} ON ${on}`);
+            pieces.push(`${part.kind} ${this.__q(part.query.__entity.__name)} AS ${aliasSql(part.alias)} ON ${on}`);
         }
         const where = [];
         const mainOwn = this.__place(this.__conditionsOf(main.query), params);
@@ -301,7 +303,7 @@ export default class JoinQuery extends QueryChain {
 
     __finish(sql){
         if(this.__order.length){
-            sql += ` ORDER BY ${this.__order.map(o => `${o.alias}.${this.__q(o.column)} ${o.desc ? 'DESC' : 'ASC'}`).join(', ')}`;
+            sql += ` ORDER BY ${this.__order.map(o => `${aliasSql(o.alias)}.${this.__q(o.column)} ${o.desc ? 'DESC' : 'ASC'}`).join(', ')}`;
         }
         const db = this.__dbType();
         if(this.__take !== null) sql += ` LIMIT ${this.__take}`;
@@ -313,9 +315,9 @@ export default class JoinQuery extends QueryChain {
         return sql;
     }
 
-    __rows(sql, params){
+    __rows(sql, params, bigints){
         const engine = this.__context._SQLEngine;
-        return this.__context._execWithRetry(() => engine.selectRows(sql, params));
+        return this.__context._execWithRetry(() => engine.selectRows(sql, params, bigints));
     }
 
     /** The rows, as plain objects. */
@@ -326,9 +328,9 @@ export default class JoinQuery extends QueryChain {
     async __toList(){
         await this.__context._ensureReady();   // the conditions are written by the engine
         const picks = this.__picks || this.__columnsOf(this.__parts[0]);
-        const select = picks.map(p => `${pickSql(`${p.alias}.${this.__q(p.column)}`, p.text, this.__dbType())} AS ${this.__q(p.name)}`).join(', ');
+        const select = picks.map(p => `${pickSql(`${aliasSql(p.alias)}.${this.__q(p.column)}`, p.text, this.__dbType())} AS ${this.__q(p.name)}`).join(', ');
         const { sql, params } = this.__build(select);
-        const rows = await this.__rows(this.__finish(sql), params);
+        const rows = await this.__rows(this.__finish(sql), params, picks.filter(p => p.part.query.__entity[p.field].type === 'bigint').map(p => p.name));
         return rows.map(r => {
             const o = {};
             for(const p of picks){

@@ -29,6 +29,7 @@ import { editsSinceSent, forgetSent } from './Entity/sentValues.js';
 import deleteManager from './deleteManager.js';
 import EntityTrackerModel from './Entity/entityTrackerModel.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
+import { storedValue } from './Entity/storedValue.js';
 import { ConcurrencyError } from './errors.js';
 import { withRetry } from './resilience.js';
 import { log } from './logging.js';
@@ -3248,7 +3249,7 @@ class context {
                 tableName: cleanCurrentModel.__entity.__name,
                 arg: argu,
                 primaryKey: primaryKey,
-                primaryKeyValue: cleanCurrentModel[primaryKey],
+                primaryKeyValue: this._storedForm(currentModel.__entity, primaryKey, cleanCurrentModel[primaryKey]),
                 // Optimistic concurrency: ORIGINAL token values into the WHERE,
                 // and the rowVersion column bumped atomically in the SET.
                 // (+ the remaining columns of a composite key — EF HasKey(a, b))
@@ -3331,7 +3332,7 @@ class context {
             for (const [key, group] of deletesByTable) {
                 group.ids = entities
                     .filter(e => !tokenSet.has(e) && `${e.__entity.__name}::${tools.getPrimaryKeyObject(e.__entity)}` === key)
-                    .map(e => e[tools.getPrimaryKeyObject(e.__entity)]);
+                    .map(e => this._storedForm(e.__entity, tools.getPrimaryKeyObject(e.__entity), e[tools.getPrimaryKeyObject(e.__entity)]));
                 if (group.ids.length === 0) deletesByTable.delete(key);
             }
 
@@ -4031,7 +4032,7 @@ class context {
                 entity.__state = 'modified';
                 entity.__dirtyFields = edits.map(e => e.field);
                 this._refreshOriginalValues(entity);
-                for (const { column, value } of edits) entity.__originalValues[column] = value;
+                for (const { field, column, value } of edits) entity.__originalValues[column] = this._originalForm(entity.__entity, field, value);
                 this.__markDirty(entity);
                 continue;
             }
@@ -4090,8 +4091,24 @@ class context {
             column,
             value: Object.prototype.hasOwnProperty.call(originals, column)
                 ? originals[column]
-                : this._backingValue(entity, column),
+                : this._storedForm(entity.__entity, column, this._backingValue(entity, column)),
         }));
+    }
+
+    /**
+     * A value of a tracked row as its column holds it, to find the row by. The
+     * row keeps what was assigned to it: a Date, the number 5 in a column of
+     * text, or the value a transformer takes.
+     */
+    _storedForm(def, column, value) {
+        if (value === null || value === undefined) return value;
+        const field = def[column] ? column : relationOfColumn(def, column)?.field;
+        return field ? storedValue(value, def[field], def.__name, field, this.isPostgres) : value;
+    }
+
+    /** What `__originalValues` keeps of a value that was just written: of a concurrency token the stored form, as a read gives it. */
+    _originalForm(def, field, value) {
+        return def[field].concurrencyToken === true ? this._storedForm(def, field, value) : value;
     }
 
     /** Raw stored (DB-side) value of a column on a tracked entity. */
@@ -4131,7 +4148,7 @@ class context {
         return keys.slice(1).map(k => {
             const f = def[k];
             const column = (f.relationshipType === 'belongsTo' && f.foreignKey) ? f.foreignKey : (f.name || k);
-            return { column, value: tools.dataValue(entity, k) };
+            return { column, value: this._storedForm(def, k, tools.dataValue(entity, k)) };
         });
     }
 
@@ -4151,7 +4168,7 @@ class context {
             if (!f || typeof f !== 'object') continue;
             if (f.type === 'hasOne' || f.type === 'hasMany' || f.type === 'hasManyThrough') continue;
             const column = (f.relationshipType === 'belongsTo' && f.foreignKey) ? f.foreignKey : (f.name || key);
-            originals[column] = this._backingValue(entity, column);
+            originals[column] = this._originalForm(def, key, this._backingValue(entity, column));
         }
         Object.defineProperty(entity, '__originalValues', {
             value: originals, enumerable: false, writable: true, configurable: true,
@@ -4492,7 +4509,7 @@ class context {
         const tableName = EntityClass.__entity.__name;
         const pk = tools.getPrimaryKeyObject(EntityClass.__entity) || 'id';
         const run = async () => {
-            const result = await this._SQLEngine.bulkDelete(tableName, ids, pk);
+            const result = await this._SQLEngine.bulkDelete(tableName, ids.map(id => this._storedForm(EntityClass.__entity, pk, id)), pk);
             this._tableChanged(tableName);
             return (typeof this._SQLEngine.affectedRows === 'function') ? this._SQLEngine.affectedRows(result) : ids.length;
         };

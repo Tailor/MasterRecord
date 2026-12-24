@@ -1,0 +1,40 @@
+/**
+ * A column of whole numbers beside a fraction or a number it cannot hold: a condition like any other, on PostgreSQL
+ * too, where a bare parameter is taken for an INTEGER and refused.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { engines } from './tables.js';
+
+class Shop { id(db) { db.integer().primary().auto(); } name(db) { db.string(); } }
+class Sale { id(db) { db.integer().primary().auto(); } n(db) { db.integer(); } big(db) { db.bigint(); } Shop(db) { db.belongsTo('Shop').nullable(); } }
+
+const FAR = 99999999999;
+const ids = async (query) => (await query.orderBy((s) => s.id).toList()).map((s) => s.id);
+
+for (const eng of engines('whole-numbers')) {
+    test(`[${eng.name}] a fraction and a number beyond the column in a condition`, eng.opts, async () => {
+        const { db } = await eng.open([Shop, Sale]);
+        await db.Shop.insert([{ name: 'a' }, { name: 'b' }]);
+        await db.Sale.insert([{ n: 1, big: 1, Shop: 1 }, { n: 2, big: FAR, Shop: 2 }, { n: 3, big: 3, Shop: 1 }]);
+        db.clearChangeTracker();
+
+        assert.deepEqual(await ids(db.Sale.where((s) => s.n > $$, 1.5)), [2, 3]);
+        assert.deepEqual(await ids(db.Sale.where((s) => s.n == $$, 1.5)), []);
+        assert.deepEqual(await ids(db.Sale.where((s) => s.big > $$, 0.5)), [1, 2, 3]);
+        assert.deepEqual(await ids(db.Sale.where((s) => s.id == $$, FAR)), []);
+        assert.deepEqual(await ids(db.Sale.where((s) => s.id < $$, FAR)), [1, 2, 3]);
+        assert.deepEqual(await ids(db.Sale.where((s) => s.id < $$, 1e21)), [1, 2, 3]);
+        assert.deepEqual(await ids(db.Sale.where((s) => s.big == $$, FAR)), [2]);
+        assert.deepEqual(await ids(db.Sale.where((s) => s.id.any($$), [1, FAR])), [1]);
+        assert.deepEqual(await ids(db.Sale.where((s) => s.n.any($$), [1, 1.5])), [1]);
+        assert.deepEqual(await ids(db.Sale.where((s) => s.shop_id == $$, FAR)), []);
+        assert.deepEqual(await ids(db.Sale.where((s) => s.n + $$ <= 2, 0.5)), [1]);
+        assert.equal(await db.Sale.findById(FAR), null);
+        assert.equal(await db.Sale.findById(String(FAR)), null, 'an id from an address');
+        assert.equal(await db.Sale.where((s) => s.n >= $$, 1.5).count(), 2);
+        assert.equal(await db.Sale.where((s) => s.id > $$, FAR).executeUpdate({ n: 5 }), 0);
+        const joined = await db.Sale.where((s) => s.id < $$, FAR).join(db.Shop, (s) => s.Shop, (t) => t.id).where((t) => t.id < $$, 1.5).pick((s) => s.id).orderBy((s) => s.id).toList();
+        assert.deepEqual(joined, [{ id: 1 }, { id: 3 }]);
+    });
+}
