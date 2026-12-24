@@ -250,7 +250,7 @@ The rest of `ctx.database` (reading the schema, locks, plans) is in the table ab
 | Keys | `primary()`, `auto()`; two or more `primary()` columns make a composite key |
 | NULL | `nullable()` (the default), `notNullable()`; `notNullable({ allowEmpty: true })` also accepts `''` in a text (1.44.0) |
 | Values | `default(value)`, `defaultSql(sql)`, `computed(sql, { stored })`, `check(sql, [name])`, `rowVersion()`, `concurrencyToken()` |
-| Reading and writing | `get(fn)`, `set(fn)`, `transform({ toDatabase, fromDatabase })`, `virtual()` (not a column) |
+| Reading and writing | `get(fn)`, `set(fn)`, `transform({ toDatabase, fromDatabase })`, `virtual()` (without effect: the field is a column like any other. A property the class does not declare is not stored) |
 | Indexes | `unique()`, `index([name])`, and `static compositeIndexes = [...]` on the class |
 | Checks | `required()`, `email()`, `minLength(n)`, `maxLength(n)`, `pattern(regex)`, `min(n)`, `max(n)`, `custom(fn)`, each with a message of your own |
 | Relations | `belongsTo(entity, [foreignKey])`, `hasOne(entity, [foreignKey])`, `hasMany(entity, [foreignKey])`, `hasManyThrough(joinEntity, [foreignKey])`, `manyToMany(entity, options)`, then `lazyLoadingOff()`. On the `belongsTo()`, which makes the foreign key: `onDelete('cascade' \| 'restrict' \| 'setNull' \| 'noAction')`, `stopCascadeOnDelete()`, `excludeForeignKeyFromMigrations()`. `stopCascadeOnDelete()` can also stand on the `hasMany()` or `hasOne()` (1.58.0) |

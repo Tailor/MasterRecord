@@ -377,7 +377,7 @@ class EntityModel {
         return this;
     }
 
-    // allows you to add a virtual object that will skipped from being used as sql objects
+    // Marks the field as virtual. It is stored in a column all the same: migrations, saves and queries do not look at this.
     virtual(){
         this.obj.virtual = true;
         return this;
