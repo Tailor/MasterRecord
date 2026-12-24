@@ -27,6 +27,7 @@ Tested on SQLite, PostgreSQL 16 and MySQL 8.4: each repair has a test that fails
 | `last()` and `bulkDelete()` with a composite key | looked at its first column only: `bulkDelete()` removed other rows too | `last()` sorts by all of it. `bulkDelete()` is an error that names `executeDelete()` |
 | A subquery with `take()`, on MySQL | failed | works |
 | A number with a fraction, or one that is too large, beside an `integer()`, on PostgreSQL | failed | is compared, as on the other databases |
+| A number given as text beside a sum, `r.n + 1 >= $$` with `'2'`, on SQLite | was never true | is compared as a number |
 | Rows that come with their own keys, saved several at once on MySQL | got the wrong keys in memory | keep theirs |
 | A `tablePrefix` with a key of text, `manyToMany()`, `hasManyThrough()`, a query filter or a composite index | was not found, or left out without a word | works |
 | Seeds: of a type that extends another one, `when()` and `upsert()` after a second `seed()`, and a `seedFactory()` | the row was one of the base type, other rows were marked, and every `add-migration` found new ones | each has its type, its own rows and stays the same |
