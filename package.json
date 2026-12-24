@@ -1,6 +1,6 @@
 {
   "name": "masterrecord",
-  "version": "1.59.1",
+  "version": "1.60.0",
   "description": "An Object-relational mapping for the Master framework. Master Record connects classes to relational database tables to establish a database with almost zero-configuration ",
   "type": "module",
   "main": "./MasterRecord.js",
@@ -86,15 +86,15 @@
   ],
   "dependencies": {
     "better-sqlite3": ">=12.6.2 <14",
-    "commander": "^14.0.3",
+    "commander": "^15.1.0",
     "deep-object-diff": "^1.1.9",
-    "glob": "^14.0.2",
+    "glob": "^15.0.10",
     "mysql2": "^3.25.0",
-    "pg": "^8.22.0"
+    "pg": "^8.23.1"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "eslint": "^10.13.0",
-    "globals": "^17.13.0"
+    "eslint": "^10.17.0",
+    "globals": "^17.15.1"
   }
 }
