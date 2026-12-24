@@ -20,6 +20,10 @@ for (const eng of engines('raw-beside')) {
         assert.equal(await raw().exists(), true);
         assert.deepEqual(await raw().pluck('name'), ['a', 'b']);
 
+        assert.equal(await raw().count(), 2, 'count() of raw() is the number of its rows');
+        assert.equal(await db.RbCoin.raw(`SELECT id FROM ${eng.quote('RbCoin')} WHERE id = 3`).count(), 1);
+        assert.equal(await db.RbCoin.raw(`SELECT COUNT(*) AS c FROM ${eng.quote('RbCoin')}`).count(), 3);
+
         for (const [what, ask] of Object.entries({
             where: () => raw().where((c) => c.id == 1).toList(),
             and: () => raw().and((c) => c.id == 1).toList(),
@@ -27,6 +31,7 @@ for (const eng of engines('raw-beside')) {
             take: () => raw().take(1).toList(),
             skip: () => raw().skip(1).toList(),
             last: () => raw().last(),
+            'count(condition)': () => raw().count((c) => c.id == 1),
             sum: () => raw().sum('n'),
             max: () => raw().max('n'),
             groupBy: () => raw().groupBy((c) => c.name).aggregate({ c: 'count' }),

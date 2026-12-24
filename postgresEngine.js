@@ -738,7 +738,9 @@ class postgresEngine {
             if(expr.func === 'arith' && expr.arith){
                 // b.used + b.held + $$ <= b.limit: arithmetic over this row's columns.
                 const columns = [...expr.arith.left, ...expr.arith.right].filter((t) => t.column).map((t) => t.column);
-                const sql = arithSql(expr.arith, (c) => `${entityRef}.${$that._q(c)}`, columns.length && columns.every(whole) ? placeholder(columns[0]) : undefined);
+                // Two integers can come to more than an integer holds, and PostgreSQL then refuses the query.
+                const column = (c, reckoned) => `${entityRef}.${$that._q(c)}${reckoned && whole(c) ? '::bigint' : ''}`;
+                const sql = arithSql(expr.arith, column, columns.length && columns.every(whole) ? placeholder(columns[0]) : undefined);
                 return expr.arith.negate ? `NOT (${sql})` : sql;
             }
             if(expr.argColumn){

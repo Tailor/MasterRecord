@@ -1456,6 +1456,10 @@ class queryMethods extends QueryChain {
     async count(query,  ...args){
         const values = this.__values(args);
         const q = this.__runOnRows();
+        if (q.__queryObject.script.raw) {
+            if (query) q.__notWithRaw('count(condition)');
+            return q.__countRaw();
+        }
         // A column, 'e => e.amount', counts the rows that have a value in it. Anything else is a condition, as in where().
         if(query && /^\s*\(?\s*[\w$]+\s*\)?\s*=>\s*[\w$]+\s*\.\s*\w+\s*;?\s*$/.test(query.toString())){
             const str = q.__validateAndCollectParameters(query.toString(), values, 'count');
@@ -1476,6 +1480,15 @@ class queryMethods extends QueryChain {
         const entityValue = await ctx._execWithRetry(() => engine.getCount(q.__queryObject, q.__entity, ctx));
         const raw = (entityValue && typeof entityValue === 'object') ? entityValue[Object.keys(entityValue)[0]] : entityValue;
         return toCountNumber(raw);
+    }
+
+    /** raw('SELECT COUNT(*) …').count() is what that SQL counted; of any other raw() it is the number of its rows. */
+    async __countRaw(){
+        const script = this.__queryObject.script;
+        const engine = await this.__ready();
+        const rows = await this.__context._execWithRetry(() => engine.all(script, this.__entity, this.__context)) || [];
+        const values = rows.length === 1 ? Object.values(rows[0]) : [];
+        return values.length === 1 && /\bselect\s+\w+\s*\(/i.test(script.raw) ? toCountNumber(values[0]) : rows.length;
     }
 
     /** Sort by the primary key, by every column of a composite one. */

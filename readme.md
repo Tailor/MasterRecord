@@ -513,7 +513,7 @@ class User {
 
 `string(n)` is `VARCHAR(n)` on PostgreSQL and MySQL. MySQL's `DECIMAL` without a precision keeps no decimals: store money as whole cents in an `integer`.
 
-A `json()` column takes text and gives back the object: write `JSON.stringify(value)`, or let a [transformer](#field-transformers-advanced) do it.
+A `json()` column takes text: write `JSON.stringify(value)`. Reading gives the object on PostgreSQL and MySQL, and the text on SQLite. A [transformer](#field-transformers-advanced) makes it an object on all three.
 `owned()` takes and gives an object.
 
 > **Temporal types are TEXT everywhere.** `date`, `time`, `datetime`, and
@@ -522,7 +522,7 @@ A `json()` column takes text and gives back the object: write `JSON.stringify(va
 > SQLite, MySQL, and PostgreSQL. Write epoch-millis or ISO-8601 strings — a
 > native temporal column would reject those values at INSERT. Set them in app
 > code or a `beforeSave` hook rather than via a DB-side `CURRENT_TIMESTAMP`
-> default. A `Date` object is not stored by an insert: the column stays NULL.
+> default. A `Date` object is stored as its UTC text (`date.toISOString()`).
 
 ### Relationships
 

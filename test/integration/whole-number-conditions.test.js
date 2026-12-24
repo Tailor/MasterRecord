@@ -30,6 +30,10 @@ for (const eng of engines('whole-numbers')) {
         assert.deepEqual(await ids(db.WnSale.where((s) => s.n.any($$), [1, 1.5])), [1]);
         assert.deepEqual(await ids(db.WnSale.where((s) => s.wnshop_id == $$, FAR)), []);
         assert.deepEqual(await ids(db.WnSale.where((s) => s.n + $$ <= 2, 0.5)), [1]);
+        await db.WnSale.insert({ n: 2147483647, big: 0 });
+        assert.deepEqual(await ids(db.WnSale.where((s) => s.n + s.id > $$, 2147483647)), [4], 'a sum that an integer cannot hold');
+        assert.deepEqual(await ids(db.WnSale.where((s) => s.n * 2 >= s.n + $$, 3)), [3, 4]);
+        await db.WnSale.where((s) => s.id == 4).executeDelete();
         assert.equal(await db.WnSale.findById(FAR), null);
         assert.equal(await db.WnSale.findById(String(FAR)), null, 'an id from an address');
         assert.equal(await db.WnSale.where((s) => s.n >= $$, 1.5).count(), 2);
