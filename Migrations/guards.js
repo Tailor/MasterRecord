@@ -13,6 +13,8 @@
  *   true                                         always refuse
  *   { column, equals: value }                    NEW.column = value
  *   { column, notEquals: value }                 NEW.column <> value
+ *   { column, greaterThan | atLeast | lessThan | atMost: value }   > >= < <= (1.62.0)
+ *   { column, in | notIn: [value, ...] }         NEW.column [NOT] IN (...) (1.62.0)
  *   { column, isNull: true|false }               NEW.column IS [NOT] NULL
  *   { exists: { tableName, match: { theirColumn: 'newColumn', ... } } }
  *                                                a row of tableName whose theirColumn = the row's newColumn (all pairs)
@@ -20,8 +22,8 @@
  *   { all: [cond, ...] }                         every condition holds
  *   { any: [cond, ...] }                         at least one holds
  *   { not: cond }                                the condition does not hold
- * Comparisons follow SQL: a NULL column matches neither equals nor notEquals
- * (use isNull). value is a string, a finite number or a boolean.
+ * Comparisons follow SQL: a NULL column matches none of them, notEquals and
+ * notIn neither (use isNull). value is a string, a finite number or a boolean.
  *
  * What is created, per engine (name is the guard's name):
  *   SQLite      one trigger per event: <name>_insert, <name>_update, <name>_delete
@@ -86,6 +88,11 @@ export function normalizeGuardSpec(spec, op) {
 // The PostgreSQL function body is dollar-quoted with this tag: no value or message may contain it.
 const PG_TAG = '$mr_guard$';
 
+/** What compares a column with one value. */
+const COMPARISONS = { equals: '=', notEquals: '<>', greaterThan: '>', atLeast: '>=', lessThan: '<', atMost: '<=' };
+const LISTS = { in: 'IN', notIn: 'NOT IN' };
+const OPERATORS = [...Object.keys(COMPARISONS), ...Object.keys(LISTS), 'isNull'];
+
 function checkValue(v) {
     if (typeof v === 'string' && v.includes(PG_TAG)) throw new Error(`masterrecord: guard values must not contain ${PG_TAG}.`);
     if (typeof v === 'string' || typeof v === 'boolean') return;
@@ -103,10 +110,14 @@ function checkCondition(c, opts = {}) {
     if ('column' in c) {
         ident(c.column, 'column');
         const ops = keys.filter(k => k !== 'column');
-        if (ops.length !== 1 || !['equals', 'notEquals', 'isNull'].includes(ops[0])) {
-            throw new Error(`masterrecord: a guard column condition takes exactly one of equals, notEquals, isNull: ${JSON.stringify(c)}.`);
+        if (ops.length !== 1 || !OPERATORS.includes(ops[0])) {
+            throw new Error(`masterrecord: a guard column condition takes exactly one of ${OPERATORS.join(', ')}: ${JSON.stringify(c)}.`);
         }
         if (ops[0] === 'isNull') { if (typeof c.isNull !== 'boolean') throw new Error('masterrecord: guard isNull is true or false.'); }
+        else if (ops[0] in LISTS) {
+            if (!Array.isArray(c[ops[0]]) || !c[ops[0]].length) throw new Error(`masterrecord: guard ${ops[0]} takes a non-empty list of values.`);
+            c[ops[0]].forEach(checkValue);
+        }
         else checkValue(c[ops[0]]);
         return;
     }
@@ -150,6 +161,9 @@ const DIALECTS = {
     },
 };
 
+/** A checked value as the dialect's literal. */
+export const literalSql = (value, dialect) => literal(DIALECTS[dialect], value);
+
 function literal(d, v) {
     if (typeof v === 'string') return d.str(v);
     if (typeof v === 'boolean') return d.bool(v);
@@ -169,8 +183,9 @@ export function conditionSql(c, dialect, row = 'NEW') {
         if ('column' in x) {
             const col = ref(x.column);
             if ('isNull' in x) return `${col} IS ${x.isNull ? '' : 'NOT '}NULL`;
-            if ('equals' in x) return `${col} = ${literal(d, x.equals)}`;
-            return `${col} <> ${literal(d, x.notEquals)}`;
+            const op = Object.keys(x).find(k => k !== 'column');
+            if (op in LISTS) return `${col} ${LISTS[op]} (${x[op].map(v => literal(d, v)).join(', ')})`;
+            return `${col} ${COMPARISONS[op]} ${literal(d, x[op])}`;
         }
         if (x.exists || x.notExists) {
             const e = x.exists || x.notExists;
@@ -243,7 +258,8 @@ export function createGuardStatements(spec, dialect) {
 /**
  * Check a partial-index condition (1.43.0): the guard condition language
  * without exists/notExists, over the indexed row's own columns.
- *   { column, equals | notEquals: value } | { column, isNull: bool } | { all | any: [...] } | { not: cond }
+ *   { column, equals | notEquals | greaterThan | atLeast | lessThan | atMost: value } | { column, in | notIn: [...] }
+ *   | { column, isNull: bool } | { all | any: [...] } | { not: cond }
  */
 export function normalizeIndexPredicate(where, indexName) {
     if (where === true) throw new Error(`masterrecord: index '${indexName}' where takes a condition, not true (leave where out for a full index).`);

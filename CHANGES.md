@@ -1,11 +1,16 @@
 # MasterRecord Changelog
 
-## v1.62.0 — a safe copy of a SQLite database, its size, and upsert() with ids on PostgreSQL
+## v1.62.0 — what still needed SQL of your own: indexes on a value with a fallback, where empty values are sorted, a copy of a SQLite database
 
 Tested on SQLite, PostgreSQL 16 and MySQL 8.4.
 
 - **`await ctx.database.backup(file)`** copies the SQLite database into a new file while others read and write it: one moment of it, with the rows that are still in the `-wal` file and nothing of a transaction that is open. It never writes over a file, and it leaves no half file when it fails. On PostgreSQL and MySQL it is an error that names `pg_dump` and `mysqldump`.
 - **`await ctx.database.size()`** says how many bytes the database takes on disk, on every engine.
+- **An index over what a row counts as.** A key of a composite index can be `{ column: 'tenant_id', ifNull: 0 }`, so that rows without a value count as one, and `{ column: 'name', lower: true }`, so that `Ann` and `ann` are the same. `ifNull` takes a value, another column, or a list of them. It works in `static compositeIndexes`, `compositeIndex()` and `createCompositeIndex()`, with `add-migration` and in scripts, on all three databases (MySQL 8.0.13 or newer). See [the migrations guide](docs/MIGRATIONS_GUIDE.md#an-index-over-what-a-row-counts-as-1620).
+- **Conditions of a partial index and of a guard** take `greaterThan`, `atLeast`, `lessThan`, `atMost`, `in` and `notIn` too.
+- **`orderBy(t => t.due_at, { nulls: 'last' })`** says where rows without a value go, also in `orderByDescending()`, `thenBy()`, `thenByDescending()` and after a `join()`. Without it they come first on SQLite and MySQL and last on PostgreSQL, as before.
+- **A conditional aggregate takes a range:** `{ when: { due_at: { atLeast: from, lessThan: to }, closed_at: { isNull: false } } }`.
+- **`listIndexes()`** gives the text of an expression key as `expression`. On a Mac, MySQL keeps the name of a table in small letters once it has a unique index over an expression; `listIndexes('BigTable')` finds it.
 - **`upsert()` of rows that come with their own ids, on PostgreSQL:** the next new row failed with `duplicate key value`. It gets a free id now, as after `insert()`. Moving rows from one database to another needs no statement of your own for that any more.
 - **`close()` with a `beginTransaction()` that was neither committed nor rolled back** takes it back. It stayed open on the shared connection, and every later write of the app waited for it until a restart. `transaction(fn)` always ended itself.
 

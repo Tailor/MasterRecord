@@ -8,6 +8,7 @@ import { createDatabaseCreator } from './RelationalDatabaseCreator.js';
 import { createHistoryRepository } from './HistoryRepository.js';
 import Migrator from './Migrator.js';
 import HistoryRow from './HistoryRow.js';
+import { expressionsOf } from './indexKeys.js';
 
 const require = createRequire(import.meta.url);
 let PRODUCT_VERSION = null;
@@ -409,7 +410,8 @@ class DatabaseFacade {
      *               (1.43.0): column null for an expression; collation null when the
      *               key uses the column's own (SQLite BINARY, PostgreSQL the column's
      *               collation), else its name; prefixLength the MySQL prefix length
-     *               (KEY (name(10))), else null
+     *               (KEY (name(10))), else null. An expression has a fifth field
+     *               `expression`, its text as the engine keeps it (1.62.0)
      *   partial     true when the index has a predicate (1.43.0)
      *   predicate   the predicate as the engine normalized it, read-only text
      *               ('(idempotency_key IS NOT NULL)' on PostgreSQL, the WHERE text
@@ -437,7 +439,8 @@ class DatabaseFacade {
                 + "array_to_string(ARRAY(SELECT a.attname FROM unnest(ix.indkey) WITH ORDINALITY k(attnum, ord) "
                 + "JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum ORDER BY k.ord), ',') AS cols, "
                 + "(SELECT json_agg(json_build_object('column', a.attname, 'desc', (ix.indoption[k.ord - 1] & 1) = 1, "
-                + "'collation', CASE WHEN ix.indcollation[k.ord - 1] = 0 OR a.attcollation = ix.indcollation[k.ord - 1] THEN NULL ELSE coll.collname END) ORDER BY k.ord) "
+                + "'collation', CASE WHEN ix.indcollation[k.ord - 1] = 0 OR a.attcollation = ix.indcollation[k.ord - 1] THEN NULL ELSE coll.collname END, "
+                + "'expression', CASE WHEN k.attnum = 0 THEN pg_get_indexdef(ix.indexrelid, k.ord::int, true) END) ORDER BY k.ord) "
                 + "FROM unnest(ix.indkey) WITH ORDINALITY k(attnum, ord) "
                 + "LEFT JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum AND k.attnum > 0 "
                 + "LEFT JOIN pg_collation coll ON coll.oid = ix.indcollation[k.ord - 1] "
@@ -449,7 +452,7 @@ class DatabaseFacade {
                 const keys = (typeof r.keys === 'string' ? JSON.parse(r.keys) : r.keys) || [];
                 return indexRow({
                     name: r.name, table: r.tbl, unique: r.uniq === true, columns: String(r.cols || '').split(',').filter(Boolean),
-                    keys: keys.map(k => ({ column: k.column ?? null, order: k.desc ? 'desc' : 'asc', collation: k.collation ?? null, prefixLength: null })),
+                    keys: keys.map(k => ({ column: k.column ?? null, order: k.desc ? 'desc' : 'asc', collation: k.collation ?? null, prefixLength: null, ...(k.expression ? { expression: k.expression } : {}) })),
                     predicate: r.pred ?? null, valid: r.valid === true, ready: r.ready === true,
                     origin: r.is_constraint === true ? 'constraint' : 'index',
                 });
@@ -472,6 +475,14 @@ class DatabaseFacade {
                 const prefix = r.prefix ?? r.PREFIX;
                 idx.keys.push({ column: col == null ? null : String(col), order: (r.coll ?? r.COLL) === 'D' ? 'desc' : 'asc', collation: null, prefixLength: prefix == null ? null : Number(prefix) });
             }
+            // Servers before 8.0.13 have no such keys, and no column EXPRESSION to ask.
+            if ([...byKey.values()].some(i => i.keys.some(k => k.column === null))) {
+                for (const r of await this.__rows("SELECT index_name AS name, table_name AS tbl, seq_in_index AS seq, expression AS expr FROM information_schema.statistics WHERE table_schema = DATABASE() AND expression IS NOT NULL")) {
+                    const key = byKey.get(`${r.tbl ?? r.TBL}\u0000${r.name ?? r.NAME}`)?.keys[Number(r.seq ?? r.SEQ) - 1];
+                    // The server gives it escaped: \' for a quote, \\ for a backslash.
+                    if (key) key.expression = String(r.expr ?? r.EXPR).replace(/\\(.)/gs, '$1');
+                }
+            }
             out = [...byKey.values()].map(i => indexRow({ ...i, predicate: null, valid: true, ready: true, origin: 'index' }));
         } else {
             const tables = await this.__rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'" + (table ? ' AND name = ?' : ''), table ? [String(table)] : []);
@@ -483,11 +494,13 @@ class DatabaseFacade {
                     if (ix.origin === 'pk') continue;
                     const xinfo = (await this.__rows('SELECT seqno, cid, name, "desc" AS dsc, coll, "key" AS iskey FROM pragma_index_xinfo(?) ORDER BY seqno', [String(ix.name)]))
                         .filter(k => Number(k.iskey) === 1);
-                    const keys = xinfo.map(k => ({
+                    const texts = xinfo.some(k => Number(k.cid) === -2) ? expressionsOf(sqlOf.get(String(ix.name)), 'sqlite') : [];
+                    const keys = xinfo.map((k, i) => ({
                         column: Number(k.cid) === -2 || k.name == null ? null : String(k.name),
                         order: Number(k.dsc) === 1 ? 'desc' : 'asc',
                         collation: k.coll == null || String(k.coll).toUpperCase() === 'BINARY' ? null : String(k.coll),
                         prefixLength: null,
+                        ...(texts[i] ? { expression: texts[i] } : {}),
                     }));
                     out.push(indexRow({
                         name: String(ix.name), table: tbl, unique: Number(ix.uniq) === 1,
@@ -498,7 +511,13 @@ class DatabaseFacade {
                 }
             }
         }
-        return (table ? out.filter(i => i.table === String(table)) : out).sort((a, b) => (a.table + a.name).localeCompare(b.table + b.name));
+        if (table) {
+            const wanted = String(table);
+            const own = out.filter(i => i.table === wanted);
+            // MySQL on macOS/Windows keeps the name of a table in lower case once it has a unique index over an expression.
+            out = own.length || db !== 'mysql' ? own : out.filter(i => i.table.toLowerCase() === wanted.toLowerCase());
+        }
+        return out.sort((a, b) => (a.table + a.name).localeCompare(b.table + b.name));
     }
 
     /**

@@ -11,6 +11,7 @@ import { tokenize, syntaxOf, notNullRanges, mysqlDefinitionWithNull, mysqlColumn
 import { foreignKeysOf, sqliteForeignKeys } from './sqliteForeignKeys.js';
 import { targetIn } from './foreignKeys.js';
 import { sqliteTable } from './sqliteRebuild.js';
+import { expressionIn } from './indexKeys.js';
 import { checksOf, clausesOf, columnsOf, isAuto, mysqlChecks, nameOfCheck, postgresObjects, withNames } from './checks.js';
 
 /** The tokens of a statement; [] when it cannot be read. */
@@ -419,13 +420,14 @@ export class PlannedSchema {
     _addIndex(table, name, unique, r, tail = '') {
         if (table.indexes.some(i => i.name === name)) return;
         const keys = split(r.group() || [], ',').map(part => {
-            const column = r.on(part).name();
-            return { column, order: part.some(t => isWord(t, 'DESC')) ? 'desc' : 'asc', collation: null, prefixLength: null };
+            const expression = expressionIn(r.sql, part, this.dialect);
+            const column = expression ? null : r.on(part).name();
+            return { column, order: part.some(t => isWord(t, 'DESC')) ? 'desc' : 'asc', collation: null, prefixLength: null, ...(expression ? { expression } : {}) };
         });
         const where = r.take('WHERE') ? r.text(r.rest()) : null;
-        this._keyIndexGoes(table, keys[0]?.column);
+        if (keys[0]?.column) this._keyIndexGoes(table, keys[0].column);
         table.indexes.push({
-            name, table: table.name, unique, columns: keys.map(k => k.column), keys,
+            name, table: table.name, unique, columns: keys.map(k => k.column).filter(column => column !== null), keys,
             partial: where !== null, predicate: where, valid: true, ready: true, origin: 'index',
             ...(this.dialect === 'postgres' ? { tail, uses: columnsOf(tail, table.columns.map(c => c.name), this.dialect) } : {}),
         });
@@ -550,14 +552,16 @@ export class PlannedSchema {
 
     _renameColumn(table, column, name) {
         if (!column || !name) return;
+        const called = new Map([[column.name.toLowerCase(), name]]);
+        const text = (sql) => withNames(sql, called, this.dialect);
         for (const index of table.indexes) {
             index.columns = index.columns.map(c => (c === column.name ? name : c));
-            index.keys = index.keys.map(k => (k.column === column.name ? { ...k, column: name } : k));
+            index.keys = index.keys.map(k => (k.column === column.name ? { ...k, column: name } : k.expression ? { ...k, expression: text(k.expression) } : k));
+            index.predicate = text(index.predicate);
         }
-        const called = new Map([[column.name.toLowerCase(), name]]);
         const now = (columns) => columns.map(c => (called.has(c) ? name.toLowerCase() : c));
-        for (const index of table.indexes) if (index.uses) Object.assign(index, { uses: now(index.uses), tail: withNames(index.tail, called, this.dialect) });
-        for (const rule of table.constraints) Object.assign(rule, { columns: now(rule.columns), ...(rule.type === 'c' ? { sql: withNames(rule.sql, called, this.dialect) } : {}) });
+        for (const index of table.indexes) if (index.uses) Object.assign(index, { uses: now(index.uses), tail: text(index.tail) });
+        for (const rule of table.constraints) Object.assign(rule, { columns: now(rule.columns), ...(rule.type === 'c' ? { sql: text(rule.sql) } : {}) });
         for (const key of table.foreignKeys) {
             if (key.columns) key.columns = key.columns.map(c => (c === column.name ? name : c));
             else if (key.column === column.name) key.column = name;

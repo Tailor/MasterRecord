@@ -1614,7 +1614,7 @@ await AppContext.closeAll()          // at shutdown: close every connection of t
 // Chainable query builders (do not execute query)
 .where(query, ...params)         // Add WHERE condition
 .and(query, ...params)           // Add AND condition
-.orderBy(field)                  // Sort ascending
+.orderBy(field)                  // Sort ascending; .orderBy(field, { nulls: 'last' }) places rows without a value (1.62.0)
 .orderByDescending(field)        // Sort descending
 .thenBy(field)                   // Next sort column; also thenByDescending(field)
 .skip(number)                    // Skip N records
@@ -2350,6 +2350,15 @@ await this.createCompositeIndex({
 `compositeIndexes` and `compositeIndex()` take the same `where` (before 1.55.0 a new table got such an index without it). Other common uses: unique email among non-deleted rows (`where: { column: 'deleted_at', isNull: true }`), indexing only active records
 (`where: { column: 'status', equals: 'active' }`). The [migrations guide](./docs/MIGRATIONS_GUIDE.md#partial-indexes-a-declarative-where-1430) has every
 form of the condition (1.43.0).
+
+A unique index lets rows without a value be there twice: `NULL` is never equal to `NULL`. Say what such a row counts as (1.62.0):
+
+```javascript
+static compositeIndexes = [
+    // One tag of a name per tenant, and one for "no tenant". 'Urgent' and 'urgent' are the same name.
+    { columns: [{ column: 'tenant_id', ifNull: 0 }, { column: 'name', lower: true }], unique: true }
+];
+```
 
 | Engine | Behavior |
 | --- | --- |

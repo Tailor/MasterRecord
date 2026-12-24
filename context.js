@@ -20,6 +20,7 @@ import modelBuilder from './Entity/entityModelBuilder.js';
 import query from './QueryLanguage/queryMethods.js';
 import tools from './Tools.js';
 import DatabaseFacade from './Migrations/DatabaseFacade.js';
+import { namesOfKeys } from './Migrations/indexKeys.js';
 import SQLLiteEngine from './SQLLiteEngine.js';
 import MySQLEngine from './mySQLEngine.js';
 import insertManager from './insertManager.js';
@@ -2634,8 +2635,8 @@ class context {
     /**
      * Define a composite index on an entity (Option C - Context-level)
      * @param {Function|string} model - Entity class or table name
-     * @param {Array<string>} columns - Column names to include in index
-     * @param {Object} options - Index options { name?: string, unique?: boolean }
+     * @param {Array<string|object>} columns - Column names, or { column, order, collation, ifNull, lower }
+     * @param {Object} options - Index options { name?: string, unique?: boolean, where?: condition object }
      */
     compositeIndex(model, columns, options = {}) {
         // Resolve table name
@@ -2658,7 +2659,7 @@ class context {
 
         // Auto-generate name if not provided
         const indexName = options.name ||
-            `idx_${tableName.toLowerCase()}_${columns.join('_')}`;
+            `idx_${tableName.toLowerCase()}_${namesOfKeys(columns).join('_')}`;
 
         const indexDef = {
             columns: columns,

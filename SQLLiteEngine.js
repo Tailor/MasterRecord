@@ -7,6 +7,7 @@ import { groupSql } from './QueryLanguage/conditionTree.js';
 import { booleanSql, listSql, textSql } from './QueryLanguage/literalSql.js';
 import { hasTake } from './QueryLanguage/queryScript.js';
 import { aggregateSql } from './QueryLanguage/aggregateSql.js';
+import { orderTerm } from './QueryLanguage/orderSql.js';
 import tools from './Tools.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
 import { columnForm } from './Entity/storedValue.js';
@@ -527,7 +528,7 @@ class SQLLiteEngine {
             const entityAlias = this.getEntity(query.parentName, query.entityMap);
             const fieldList = [];
             for (const item in orderByEntity.selectFields) {
-                fieldList.push(`${entityAlias}.${this._q(orderByEntity.selectFields[item])} ${orderByType}`);
+                fieldList.push(orderTerm(`${entityAlias}.${this._q(orderByEntity.selectFields[item])}`, orderByType === 'DESC', query.orderNulls, 'sqlite'));
             };
             strQuery = "ORDER BY";
             strQuery += ` ${fieldList.join(', ')}`;
@@ -537,7 +538,7 @@ class SQLLiteEngine {
         const thenBy = Array.isArray(query.thenBy) ? query.thenBy : [];
         if (thenBy.length) {
             const entityAlias = this.getEntity(query.parentName, query.entityMap);
-            const extra = thenBy.map(t => `${entityAlias}.${this._q(t.field)} ${t.dir === 'DESC' ? 'DESC' : 'ASC'}`);
+            const extra = thenBy.map(t => orderTerm(`${entityAlias}.${this._q(t.field)}`, t.dir === 'DESC', t.nulls, 'sqlite'));
             strQuery = strQuery ? `${strQuery}, ${extra.join(', ')}` : `ORDER BY ${extra.join(', ')}`;
         }
         return strQuery;

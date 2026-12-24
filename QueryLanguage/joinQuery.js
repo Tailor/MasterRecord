@@ -25,6 +25,7 @@ import { readColumn, readPicks, checkPart, pickSql, pickValue } from './pickColu
 import { filterSql, ownParams } from './filterSql.js';
 import { outsideTexts } from './literalSql.js';
 import { aliasSql } from './aliasSql.js';
+import { nullsOf, orderTerm } from './orderSql.js';
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -201,10 +202,19 @@ export default class JoinQuery extends QueryChain {
         });
     }
 
-    orderBy(lambda){ return this.__with(j => { j.__order = [{ ...j.__columnOf(lambda, 'orderBy'), desc: false }]; }); }
-    orderByDescending(lambda){ return this.__with(j => { j.__order = [{ ...j.__columnOf(lambda, 'orderByDescending'), desc: true }]; }); }
-    thenBy(lambda){ return this.__with(j => { j.__order.push({ ...j.__columnOf(lambda, 'thenBy'), desc: false }); }); }
-    thenByDescending(lambda){ return this.__with(j => { j.__order.push({ ...j.__columnOf(lambda, 'thenByDescending'), desc: true }); }); }
+    /** Sort by a column of any of the tables; { nulls: 'first' | 'last' } as in orderBy() of a table. */
+    orderBy(lambda, options){ return this.__sorted(lambda, options, 'orderBy', false, true); }
+    orderByDescending(lambda, options){ return this.__sorted(lambda, options, 'orderByDescending', true, true); }
+    thenBy(lambda, options){ return this.__sorted(lambda, options, 'thenBy', false, false); }
+    thenByDescending(lambda, options){ return this.__sorted(lambda, options, 'thenByDescending', true, false); }
+
+    __sorted(lambda, options, method, desc, afresh){
+        const nulls = nullsOf(options, method);
+        return this.__with(j => {
+            const key = { ...j.__columnOf(lambda, method), desc, nulls };
+            j.__order = afresh ? [key] : [...j.__order, key];
+        });
+    }
 
     take(n){ return this.__with(j => { j.__take = j.__rowCount(n, 'take'); }); }
     skip(n){ return this.__with(j => { j.__skip = j.__rowCount(n, 'skip'); }); }
@@ -305,7 +315,7 @@ export default class JoinQuery extends QueryChain {
 
     __finish(sql){
         if(this.__order.length){
-            sql += ` ORDER BY ${this.__order.map(o => `${aliasSql(o.alias)}.${this.__q(o.column)} ${o.desc ? 'DESC' : 'ASC'}`).join(', ')}`;
+            sql += ` ORDER BY ${this.__order.map(o => orderTerm(`${aliasSql(o.alias)}.${this.__q(o.column)}`, o.desc, o.nulls, this.__dbType())).join(', ')}`;
         }
         const db = this.__dbType();
         if(this.__take !== null) sql += ` LIMIT ${this.__take}`;

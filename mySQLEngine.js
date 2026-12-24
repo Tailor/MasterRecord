@@ -7,6 +7,7 @@ import { groupSql } from './QueryLanguage/conditionTree.js';
 import { booleanSql, listSql, textSql } from './QueryLanguage/literalSql.js';
 import { hasTake } from './QueryLanguage/queryScript.js';
 import { aggregateSql } from './QueryLanguage/aggregateSql.js';
+import { orderTerm } from './QueryLanguage/orderSql.js';
 import tools from './Tools.js';
 import crypto from 'node:crypto';
 import FieldTransformer from './Entity/fieldTransformer.js';
@@ -517,13 +518,13 @@ class MySQLEngine {
         const entityAlias = this.getEntity(query.parentName, query.entityMap);
         const fieldList = [];
         for (const item in (orderByEntity ? orderByEntity.selectFields : {})) {
-            fieldList.push(`${entityAlias}.\`${orderByEntity.selectFields[item]}\` ${orderByType}`);
+            fieldList.push(orderTerm(`${entityAlias}.\`${orderByEntity.selectFields[item]}\``, orderByType === 'DESC', query.orderNulls, 'mysql'));
         }
         let out = fieldList.length ? `ORDER BY ${fieldList.join(', ')}` : "";
         // thenBy / thenByDescending (EF ThenBy)
         const thenBy = Array.isArray(query.thenBy) ? query.thenBy : [];
         if (thenBy.length) {
-            const extra = thenBy.map(t => `${entityAlias}.\`${t.field}\` ${t.dir === 'DESC' ? 'DESC' : 'ASC'}`);
+            const extra = thenBy.map(t => orderTerm(`${entityAlias}.\`${t.field}\``, t.dir === 'DESC', t.nulls, 'mysql'));
             out = out ? `${out}, ${extra.join(', ')}` : `ORDER BY ${extra.join(', ')}`;
         }
         return out;

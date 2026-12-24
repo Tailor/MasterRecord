@@ -39,6 +39,7 @@ const steps = (eng) => {
             async up() {
                 await this.createTable({ __name: 'SfRoom', id, name: text('name'), old: text('old', { nullable: true }), note: text('note') });
                 await this.createIndex({ tableName: 'SfRoom', columnName: 'old', indexName: 'ix_sf_old' });
+                await this.createCompositeIndex({ tableName: 'SfRoom', indexName: 'ix_sf_note', columns: [{ column: 'note', lower: true }, 'name'] });
                 await this.seed('SfRoom', [{ name: "it's; -- a\n name?", note: 'n' }]);
             }
             async down() { await this.dropTable({ __name: 'SfRoom' }); }

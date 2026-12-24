@@ -56,6 +56,19 @@ const CASES = {
         partial: true, before: item(CODE(20), index({ unique: true, where: 'code IS NOT NULL' })), after: item(''),
         was: { twice: { n: 1 }, once: { title: 'new', n: 1, code: 'x' } }, is: { columns: ['id', 'n', 'title'], indexes: [], twice: { n: 1 } },
     },
+    'an index counts rows without a value as one': {
+        before: item('', index({ unique: true })), after: item('', index({ columns: ['title', { column: 'n', ifNull: 0 }], unique: true })),
+        was: { indexes: ['ux_gh_one(title,n) unique'], twice: { title: 'new' } }, is: { indexes: ['ux_gh_one(title) unique'], once: { title: 'new' } },
+    },
+    'an index has another expression under the same name': {
+        before: item('twin(db){db.integer().nullable();}', index({ columns: ['title', { column: 'n', ifNull: { column: 'twin' } }], unique: true })),
+        after: item('twin(db){db.integer().nullable();}', index({ columns: ['title', { column: 'n', ifNull: 0 }], unique: true })),
+        was: { indexes: ['ux_gh_one(title) unique'], twice: { title: 'new' } }, is: { indexes: ['ux_gh_one(title) unique'], once: { title: 'new' } },
+    },
+    'a column goes that an expression of an index names': {
+        before: item(CODE(20), index({ columns: ['n', { column: 'title', ifNull: { column: 'code' } }] })), after: item(''),
+        was: { indexes: one('n') }, is: { columns: ['id', 'n', 'title'], indexes: [] },
+    },
     'a computed value is no longer stored': {
         before: item("twice(db){db.integer().nullable().computed('n * 2');}"), after: item("twice(db){db.integer().nullable().computed('n * 2', { stored: false });}"),
         was: { has: { twice: 10 } }, is: { has: { twice: 10 } },

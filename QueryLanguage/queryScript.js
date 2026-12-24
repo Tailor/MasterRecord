@@ -29,6 +29,7 @@ const emptyScript = () => ({
     skip: 0,
     orderBy : false,
     orderByDesc : false,
+    orderNulls : undefined,   // 'first' or 'last': where the first sort key has its rows without a value
     // Full-text search config: { columns: [...], query: '...' } when set.
     // Engine-specific buildQuery() turns this into FTS5 MATCH, tsvector @@,
     // or MATCH AGAINST and adds a __rank column.

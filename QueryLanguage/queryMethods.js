@@ -6,7 +6,8 @@ import QueryChain from './queryChain.js';
 import queryScript, { hasTake } from './queryScript.js';
 import { takeQuoted, putQuotedBack } from './lambdaText.js';
 import { onOneLine } from './literalSql.js';
-import { aggregateValue } from './aggregateSql.js';
+import { aggregateValue, COMPARED } from './aggregateSql.js';
+import { nullsOf, otherEnd } from './orderSql.js';
 import JoinQuery from './joinQuery.js';
 import MySQLEngine from '../mySQLEngine.js';
 import { readPicks, checkPart, pickSql, pickValue, readColumn } from './pickColumns.js';
@@ -551,17 +552,18 @@ class queryMethods extends QueryChain {
 
     /**
      * EF ThenBy / ThenByDescending: secondary sort keys after orderBy().
-     * Accepts a lambda (`'u => u.name'`) or a bare column name.
+     * Accepts a lambda (`'u => u.name'`) or a bare column name, and { nulls } as orderBy() does.
      */
-    thenBy(fieldOrLambda){ return this.__thenBy(fieldOrLambda, 'ASC'); }
-    thenByDescending(fieldOrLambda){ return this.__thenBy(fieldOrLambda, 'DESC'); }
-    __thenBy(fieldOrLambda, dir){
+    thenBy(fieldOrLambda, options){ return this.__thenBy(fieldOrLambda, 'ASC', options); }
+    thenByDescending(fieldOrLambda, options){ return this.__thenBy(fieldOrLambda, 'DESC', options); }
+    __thenBy(fieldOrLambda, dir, options){
+        const nulls = nullsOf(options, dir === 'ASC' ? 'thenBy' : 'thenByDescending');
         const text = String(typeof fieldOrLambda === 'function' ? fieldOrLambda.toString() : fieldOrLambda).trim();
         const m = text.match(/=>\s*\w+\.(\w+)\s*;?\s*$/) || (/^\w+$/.test(text) ? [null, text] : null);
         if (!m) throw new TypeError(`masterrecord: thenBy expects a column lambda like 'u => u.name' or a column name, got ${JSON.stringify(fieldOrLambda)}`);
         const field = m[1];
         const { column } = this.__columnNameFrom(field, 'thenBy');
-        return this.__with(q => { (q.__queryObject.script.thenBy ||= []).push({ field: column, dir }); });
+        return this.__with(q => { (q.__queryObject.script.thenBy ||= []).push({ field: column, dir, nulls }); });
     }
 
     /**
@@ -1091,6 +1093,8 @@ class queryMethods extends QueryChain {
     /**
      * The `when` of a conditional aggregate: { metric: 'tokens', status: ['ok', 'warn'], gone: null }
      * -> SUM(CASE WHEN metric = ? AND status IN (?, ?) AND gone IS NULL THEN col END).
+     * A column takes a range too, in the words of an index condition (1.62.0):
+     * { due_at: { atLeast: from, lessThan: to }, closed_at: { isNull: false }, kind: { notEquals: 'x' } }.
      */
     __aggregateWhen(when, alias){
         if (!when || typeof when !== 'object' || Array.isArray(when) || !Object.keys(when).length) {
@@ -1101,6 +1105,17 @@ class queryMethods extends QueryChain {
             if (Array.isArray(value)) {
                 if (!value.length) throw new Error(`masterrecord: aggregate '${alias}' — when.${field} is an empty list.`);
                 return { column, value: value.map(v => this.__toDbValue(f, field, v)) };
+            }
+            if (value && Object.getPrototypeOf(value) === Object.prototype) {
+                const said = (what) => new Error(`masterrecord: aggregate '${alias}' — when.${field} ${what}`);
+                const tests = Object.entries(value).map(([word, v]) => {
+                    if (word === 'isNull') { if (typeof v !== 'boolean') throw said('isNull is true or false.'); return { word, value: v }; }
+                    if (!COMPARED[word]) throw said(`has no '${word}' (${[...Object.keys(COMPARED), 'isNull'].join(', ')}).`);
+                    if (v === null || v === undefined || Array.isArray(v)) throw said(`${word} takes one value; null is { isNull: true }.`);
+                    return { word, value: this.__toDbValue(f, field, v) };
+                });
+                if (!tests.length) throw said('is an empty object.');
+                return { column, tests };
             }
             return { column, value: value === null || value === undefined ? null : this.__toDbValue(f, field, value) };
         });
@@ -1217,21 +1232,37 @@ class queryMethods extends QueryChain {
         return JoinQuery.from(this, 'LEFT JOIN', other, leftKey, rightKey);
     }
 
-    /** Sort ascending. On a query that has an order already, this one takes its place. */
+    /**
+     * Sort ascending. On a query that has an order already, this one takes its place.
+     *
+     * Rows without a value come first on SQLite and MySQL and last on PostgreSQL; with
+     * { nulls: 'first' } or { nulls: 'last' } they are at the same end on all three (1.62.0).
+     *
+     * @example
+     * await ctx.Task.orderBy(t => t.due_at, { nulls: 'last' }).thenBy(t => t.id).toList();
+     */
     orderBy(query,  ...args){
+        const nulls = this.__nullsIn(args, 'orderBy');
         const values = this.__values(args);
-        return this.__with(q => q.__addOrder('orderBy', query, values));
+        return this.__with(q => q.__addOrder('orderBy', query, values, nulls));
     }
 
-    /** Sort descending. On a query that has an order already, this one takes its place. */
+    /** Sort descending, with { nulls } as in orderBy(). On a query that has an order already, this one takes its place. */
     orderByDescending(query,  ...args){
+        const nulls = this.__nullsIn(args, 'orderByDescending');
         const values = this.__values(args);
-        return this.__with(q => q.__addOrder('orderByDescending', query, values));
+        return this.__with(q => q.__addOrder('orderByDescending', query, values, nulls));
     }
 
-    __addOrder(method, query, args = []){
+    __nullsIn(args, method){
+        const last = args.at(-1);
+        return last && typeof last === 'object' && 'nulls' in last ? nullsOf(args.pop(), method) : undefined;
+    }
+
+    __addOrder(method, query, args = [], nulls = undefined){
         const str = this.__validateAndCollectParameters(orderLambda(query, method), args, method);
         const s = this.__queryObject.script;
+        s.orderNulls = nulls;
         if (s.orderBy || s.orderByDesc) { s.orderBy = s.orderByDesc = false; s.thenBy = undefined; }
         this.__queryObject[method === 'orderBy' ? 'orderBy' : 'orderByDesc'](str, this.__entity.__name);
     }
@@ -1535,7 +1566,8 @@ class queryMethods extends QueryChain {
             const ascending = s.orderBy;
             s.orderBy = s.orderByDesc;
             s.orderByDesc = ascending;
-            s.thenBy = (s.thenBy || []).map((key) => ({ ...key, dir: key.dir === 'DESC' ? 'ASC' : 'DESC' }));
+            s.orderNulls = otherEnd(s.orderNulls);
+            s.thenBy = (s.thenBy || []).map((key) => ({ ...key, dir: key.dir === 'DESC' ? 'ASC' : 'DESC', nulls: otherEnd(key.nulls) }));
         } else {
             q.__orderByKey(true);
         }
