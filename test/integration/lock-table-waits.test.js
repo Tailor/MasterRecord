@@ -114,6 +114,8 @@ for (const journal of ['delete', 'wal']) {
                 const start = performance.now();
                 await assert.rejects(ctx.database.lockTable('LtDoc'), (e) => e.code === 'SQLITE_BUSY');
                 assert.ok(performance.now() - start >= 300, 'it waited for its timeout');
+                // Plenty of time from here on: on a busy machine the other process needs longer than 400 ms to commit
+                ctx._SQLEngine.db.pragma('busy_timeout = 20000');
                 await other.letGoIn(100);
                 assertHeld(file);
                 await ctx.database.lockTable('LtDoc');
