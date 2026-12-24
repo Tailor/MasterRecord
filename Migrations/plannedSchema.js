@@ -9,6 +9,7 @@
 import tools from '../Tools.js';
 import { tokenize, syntaxOf, notNullRanges, mysqlDefinitionWithNull, mysqlColumnLine } from './dropNotNull.js';
 import { foreignKeysOf, sqliteForeignKeys } from './sqliteForeignKeys.js';
+import { targetIn } from './foreignKeys.js';
 import { sqliteTable } from './sqliteRebuild.js';
 import { checksOf, clausesOf, columnsOf, isAuto, mysqlChecks, nameOfCheck, postgresObjects, withNames } from './checks.js';
 
@@ -169,6 +170,9 @@ const setNullable = (column, nullable) => {
     column.is_nullable = nullable ? 'YES' : 'NO';
 };
 
+/** What a table has, by name and in small letters. */
+const shapeOf = ({ name, columns, indexes }) => ({ name, columns: new Set(columns.map(c => c.name.toLowerCase())), indexes: new Set(indexes.filter(i => i.origin !== 'constraint' && !/^sqlite_autoindex_/i.test(i.name)).map(i => i.name.toLowerCase())) });
+
 /**
  * The tables as they are after the statements given to follow().
  *
@@ -184,6 +188,8 @@ export class PlannedSchema {
         this._tables = new Map();              // key of a name -> the table; null once it is dropped
         this._followed = Promise.resolve();    // statements are read one after the other
         this._texts = [];                      // SQLite: those that change what there is, as they were given
+        this._functions = new Map();           // PostgreSQL: the name of a function that the script makes -> its statement
+        this._before = null;                   // since(): the tables as they were then
     }
 
     _key(name) { return this.dialect === 'postgres' ? String(name) : String(name).toLowerCase(); }
@@ -209,8 +215,58 @@ export class PlannedSchema {
             constraints: objects.constraints.map(c => ({ ...c, columns: c.columns.map(column => column.toLowerCase()) })),
         };
         if (this.dialect === 'mysql') for (const rule of await mysqlChecks(query, String(name))) this._addCheck(table, rule.name, rule.sql);
+        // The index that MySQL makes for a foreign key has its name.
+        if (this.dialect === 'mysql') for (const index of table.indexes) if (!index.unique && index.columns.length === 1 && table.foreignKeys.some(key => this._key(key.name) === this._key(index.name))) index.ofKey = true;
         this._tables.set(key, table);
+        this._before?.set(key, shapeOf(table));
         return table;
+    }
+
+    /**
+     * SQLite: from here on, remember what the tables were like. Returns a function that says what has to be so
+     * after the statements given since: conditions in SQL. A column that is added is there, and so is an index;
+     * one that is dropped is not. What else the database has says nothing.
+     */
+    since() {
+        this._before = new Map([...this._tables].filter(([, table]) => table).map(([key, table]) => [key, shapeOf(table)]));
+        const from = this._texts.length;
+        return async () => {
+            await this._followed;
+            const text = (word) => `'${String(word).replace(/'/g, "''")}'`;
+            const object = (type, name, there) => `${there ? '' : 'NOT '}EXISTS (SELECT 1 FROM sqlite_schema WHERE type = '${type}' AND lower(name) = ${text(String(name).toLowerCase())})`;
+            const conditions = [];
+            const triggers = new Map();
+            for (const [key, table] of this._tables) {
+                const was = this._before.get(key), is = table && shapeOf(table);
+                if (!was && !is) continue;                             // it came and went
+                if (!was || !is) conditions.push(object('table', (is || was).name, !!is));
+                if (!is) continue;
+                for (const [list, from] of [['columns', `pragma_table_xinfo(${text(is.name)}) WHERE`], ['indexes', "sqlite_schema WHERE type = 'index' AND"]]) {
+                    const count = (names, there) => { if (names.length) conditions.push(`(SELECT COUNT(*) FROM ${from} lower(name) IN (${names.map(text).join(', ')})) = ${there ? names.length : 0}`); };
+                    count([...is[list]].filter(name => !was?.[list].has(name)), true);
+                    count([...was?.[list] || []].filter(name => !is[list].has(name)), false);
+                }
+            }
+            for (const sql of this._texts.slice(from)) {
+                const r = new Reader(sql, tokensOf(sql, 'sqlite'), 'sqlite');
+                const there = r.take('CREATE');
+                if (!there && !r.take('DROP')) continue;
+                r.skip('TEMP', 'TEMPORARY');
+                if (!r.take('TRIGGER')) continue;
+                r.take('IF', 'NOT', 'EXISTS');
+                r.take('IF', 'EXISTS');
+                triggers.set(r.name(), there);
+            }
+            for (const [name, there] of triggers) conditions.push(object('trigger', name, there));
+            this._before = null;
+            return conditions;
+        };
+    }
+
+    /** PostgreSQL: the text search configuration in a trigger function that the script makes; undefined when it makes none. */
+    async searchConfig(functionName) {
+        await this._followed;
+        return /to_tsvector\('([^']+)'/.exec(this._functions.get(functionName) || '')?.[1];
     }
 
     async _changed(name) {
@@ -243,6 +299,7 @@ export class PlannedSchema {
             const unique = r.take('UNIQUE');
             r.skip('FULLTEXT', 'SPATIAL');
             if (r.take('INDEX')) return this._createIndex(r, unique);
+            if (r.take('FUNCTION')) this._functions.set(r.name(), r.sql);
         } else if (r.take('DROP')) {
             if (r.take('TABLE')) {
                 r.take('IF', 'EXISTS');
@@ -311,6 +368,7 @@ export class PlannedSchema {
         let name = postgres ? nameOfCheck('postgres', table.name, [column], [...table.constraints, ...table.indexes].map(one => one.name), 'key') : column;
         if (postgres) table.constraints.push({ name, type: 'u', sql: `UNIQUE ("${column}")`, columns: [column.toLowerCase()] });
         for (let n = 2; !postgres && table.indexes.some(i => this._key(i.name) === this._key(name)); n++) name = `${column}_${n}`;
+        this._keyIndexGoes(table, column);
         table.indexes.push({
             name, table: table.name, unique: true, columns: [column], keys: [{ column, order: 'asc', collation: null, prefixLength: null }],
             partial: false, predicate: null, valid: true, ready: true, origin: postgres ? 'constraint' : 'index',
@@ -357,11 +415,21 @@ export class PlannedSchema {
             return { column, order: part.some(t => isWord(t, 'DESC')) ? 'desc' : 'asc', collation: null, prefixLength: null };
         });
         const where = r.take('WHERE') ? r.text(r.rest()) : null;
+        this._keyIndexGoes(table, keys[0]?.column);
         table.indexes.push({
             name, table: table.name, unique, columns: keys.map(k => k.column), keys,
             partial: where !== null, predicate: where, valid: true, ready: true, origin: 'index',
             ...(this.dialect === 'postgres' ? { tail, uses: columnsOf(tail, table.columns.map(c => c.name), this.dialect) } : {}),
         });
+    }
+
+    _keyIndex(table, name, column) {
+        return { name, table: table.name, unique: false, columns: [column], keys: [{ column, order: 'asc', collation: null, prefixLength: null }], partial: false, predicate: null, valid: true, ready: true, origin: 'index', ofKey: true };
+    }
+
+    /** MySQL lets go of the one that it made for a foreign key, when another one serves the key. */
+    _keyIndexGoes(table, column) {
+        table.indexes = table.indexes.filter(i => !i.ofKey || this._key(i.columns[0]) !== this._key(column));
     }
 
     async _dropIndex(name, tableName) {
@@ -382,7 +450,7 @@ export class PlannedSchema {
         table.made = true;                       // the database has no table of this name
         for (const index of table.indexes) index.table = name;
         // MySQL gives its own names of rules the new name of the table, where the server tells big from small letters.
-        if (this.dialect === 'mysql') for (const rule of table.constraints) if (isAuto(rule.name, 'mysql')) rule.name = null;
+        if (this.dialect === 'mysql') for (const rule of table.constraints) if (rule.name && isAuto(rule.name, 'mysql')) Object.assign(rule, { name: null, number: Number(/\d+$/.exec(rule.name)[0]) });
         this._tables.set(this._key(name), table);
     }
 
@@ -401,7 +469,9 @@ export class PlannedSchema {
                 if (r.take('CHECK')) this._addCheck(table, name, r.text(r.group() || []));
                 else if (r.take('FOREIGN', 'KEY')) {
                     const column = r.on(r.group() || []).name();
-                    table.foreignKeys.push({ name, column });
+                    table.foreignKeys.push({ name, column, ...targetIn(sql, this.dialect) });
+                    // MySQL makes an index for it when there is none that serves it.
+                    if (this.dialect === 'mysql' && column && !table.indexes.some(i => this._key(i.columns[0]) === this._key(column))) table.indexes.push(this._keyIndex(table, name, column));
                     if (this.dialect === 'postgres' && column) table.constraints.push({ name, type: 'f', sql, columns: [column.toLowerCase()] });
                 }
                 return;
@@ -502,16 +572,39 @@ export class PlannedSchema {
         return table ? table.columns.map(({ definition: _definition, from: _from, ...column }) => column) : [];
     }
 
-    /** MySQL: { name, column }. SQLite: those that stand on their own in the table, { name, columns }. PostgreSQL: nobody asks. */
+    /** MySQL: { name, column, refTable, onDelete }. SQLite: those that stand on their own in the table, { name, columns }. PostgreSQL: see postgresObjects(). */
     async getForeignKeys(name) {
         await this._followed;
         return ((await this._table(name))?.foreignKeys || []).map(key => ({ ...key }));
     }
 
-    /** MySQL and PostgreSQL: the rules of a table, { name, auto, sql }. MySQL: name is null when only the server knows it. */
+    /** MySQL: what stands after the name of a column in the text of its table. */
+    async mysqlDefinition(tableName, name) {
+        await this._followed;
+        const table = await this._table(tableName);
+        const column = table && this._column(table, name);
+        const definition = column && await this._mysqlDefinition(column);
+        if (!definition) throw new Error(`masterrecord: MySQL has no column '${name}' in the text of the table '${tableName}'.`);
+        return definition;
+    }
+
+    async _mysqlDefinition(column) {
+        if (column.definition !== undefined) return column.definition;
+        const rows = await this._engine.query(`SHOW CREATE TABLE \`${column.from.table}\``, []);
+        return mysqlColumnLine(String(rows[0] && (rows[0]['Create Table'] || Object.values(rows[0])[1])), column.from.column)?.definition;
+    }
+
+    /** MySQL: a rule goes whose name only the server knows. */
+    async dropCheck(name, number) {
+        await this._followed;
+        const table = await this._changed(name);
+        table.constraints = table.constraints.filter(c => c.type !== 'c' || c.name !== null || c.number !== number);
+    }
+
+    /** MySQL and PostgreSQL: the rules of a table, { name, auto, sql }. MySQL: name is null when only the server knows it, and `number` is the one at its end. */
     async listChecks(name) {
         await this._followed;
-        return ((await this._table(name))?.constraints || []).filter(c => c.type === 'c').map(c => ({ name: c.name, auto: isAuto(c.name, this.dialect), sql: c.sql }));
+        return ((await this._table(name))?.constraints || []).filter(c => c.type === 'c').map(c => ({ name: c.name, auto: isAuto(c.name, this.dialect), sql: c.sql, ...(c.number ? { number: c.number } : {}) }));
     }
 
     /** PostgreSQL: what stands on the columns of a table, as postgresObjects() has it; columns in small letters. */
@@ -610,11 +703,7 @@ export class PlannedSchema {
         if (this.dialect === 'mysql') {
             const parts = [];
             for (const column of todo) {
-                let definition = column.definition;
-                if (definition === undefined) {
-                    const rows = await this._engine.query(`SHOW CREATE TABLE \`${column.from.table}\``, []);
-                    definition = mysqlColumnLine(String(rows[0] && (rows[0]['Create Table'] || Object.values(rows[0])[1])), column.from.column)?.definition;
-                }
+                const definition = await this._mysqlDefinition(column);
                 const relaxed = definition && mysqlDefinitionWithNull(definition);
                 if (!relaxed) throw new Error(`masterrecord: dropNotNull — the MySQL definition of '${tableName}.${column.name}' was not recognised.`);
                 parts.push(`MODIFY COLUMN \`${column.name}\` ${relaxed}`);

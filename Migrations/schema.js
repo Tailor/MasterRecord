@@ -8,15 +8,18 @@ import sqlquery from './migrationMySQLQuery.js';
 import postgresQuery from './migrationPostgresQuery.js';
 import { CONFIG_OF, triggerName } from '../QueryLanguage/postgresSearch.js';
 import { _poolKey } from '../context.js';
-import { wordsOf, normalizeDropNotNullSpec, sqliteDropNotNull, mysqlDropNotNull, postgresDropNotNull } from './dropNotNull.js';
-import { checkClause, columnOf, hasOwnColumn, sqliteCannotAdd } from './ddlClauses.js';
+import { wordsOf, mysqlColumnLine, mysqlDefinitionWithType, normalizeDropNotNullSpec, sqliteDropNotNull, mysqlDropNotNull, postgresDropNotNull } from './dropNotNull.js';
+import { checkClause, columnOf, fieldOf, hasOwnColumn, sqliteCannotAdd } from './ddlClauses.js';
 import { TEMP, sqliteTable, withColumn, withChangedColumn, rebuildStatements, runRebuild, scriptStatements, isUniqueIn, withoutColumn } from './sqliteRebuild.js';
-import { checksIn, findChecks, hasCheck, isAuto, mysqlChecks, postgresObjects, withCheck, withNames, withoutChecks } from './checks.js';
+import { checksIn, columnsOf, findChecks, hasCheck, isAuto, mysqlChecks, postgresObjects, withCheck, withNames, withoutChecks } from './checks.js';
 import { sqliteForeignKeys, sqliteDropForeignKeys } from './sqliteForeignKeys.js';
-import { linkToOwner } from '../parentLinks.js';
+import { foreignKeyOf, foreignKeysOfClass, keysIn, targetIn, withClause, withoutKeys } from './foreignKeys.js';
 import { normalizeGuardSpec, createGuardStatements, dropGuardStatements, normalizeIndexPredicate, predicateSql, withColumns } from './guards.js';
 
 const { Pool } = pg;
+
+/** Does a column have a default, a value or an expression? */
+const isDefaultOf = (column) => (column.default ?? null) !== null || !!column.defaultSql;
 
 class schema{
 
@@ -340,20 +343,18 @@ class schema{
         }
 
         // A new belongsTo column gets a FOREIGN KEY constraint (unless the
-        // relationship is excluded from migrations). SQLite: inline REFERENCES
-        // on ADD COLUMN (SQLite requires the new column to default to NULL when
-        // foreign keys are enforced, so an inline FK is only emitted for a
-        // nullable/defaulted column, or when the table is made again).
-        // MySQL/Postgres: ADD CONSTRAINT after the column, now or deferred to
-        // finalize().
-        const fkRef = this._fkRefFor(table, table.tableName);
-        if (fkRef && this.context.isSQLite && (table.nullable === true || (table.default !== undefined && table.default !== null) || sqliteCannotAdd(table))) {
+        // relationship is excluded from migrations). SQLite: inline REFERENCES,
+        // and the table is made again for a column with a default, which SQLite
+        // does not add to a table that has rows. MySQL/Postgres: ADD CONSTRAINT
+        // after the column, now or deferred to finalize().
+        const fkRef = foreignKeyOf(this.context.__entities, table, table.tableName);
+        if (fkRef && this.context.isSQLite) {
             Object.defineProperty(table, '__fkRef', { value: fkRef, enumerable: false, writable: true, configurable: true });
         }
 
         if(this.context.isSQLite){
                                 var queryBuilder = new sqliteQuery();
-                if(sqliteCannotAdd(table)){
+                if(sqliteCannotAdd(table) || (fkRef && ((table.default ?? null) !== null || table.defaultSql))){
                     // The rows that are there get the value too, as on MySQL and PostgreSQL.
                     await this._sqliteRebuild(table.tableName, (sql, columns) => ({
                         create: withColumn(sql, queryBuilder.columnDefinition(table)),
@@ -379,7 +380,7 @@ class schema{
         if (fkRef && !this.context.isSQLite) {
             await this._addForeignKeyNowOrDefer(fkRef);
         }
-        // add column to database
+        if (fkRef) await this._indexForeignKey(fkRef);
     }
 
     async dropColumn(table){
@@ -393,6 +394,11 @@ class schema{
                 `The committed snapshot may be ahead of this database. Regenerate the migration (it now bakes the ` +
                 `full column spec inline) or apply it against a database whose snapshot matches.`
             );
+        }
+        const taker = await this._takerOf(table.tableName, table.name);
+        if(taker){
+            if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] dropColumn skipped — ${table.tableName}.${table.name} is ${taker.name} already, which gets that name in ${taker.migration}`);
+            return;
         }
         this._madeHere(table.tableName)?.delete(table.name.toLowerCase());
         // Works with or without init(table): the drop needs only the table and
@@ -423,7 +429,8 @@ class schema{
             if (this.context.database && typeof this.context.database.listIndexes === 'function') {
                 for (const index of await this.context.database.listIndexes(table.tableName)) {
                     // An index a UNIQUE constraint made (sqlite_autoindex_*) cannot be dropped on its own.
-                    if (index.origin === 'index' && index.columns.includes(table.name)) {
+                    // A partial index can name the column in its condition alone.
+                    if (index.origin === 'index' && (index.columns.includes(table.name) || (index.predicate && wordsOf(index.predicate).has(table.name.toLowerCase())))) {
                         if (!/^[A-Za-z0-9_]+$/.test(index.name)) throw new Error(`masterrecord: cannot drop index '${index.name}'.`);
                         await this.context._execute(`DROP INDEX IF EXISTS [${index.name}]`);
                     }
@@ -523,19 +530,7 @@ class schema{
                         await this._addForeignKeyNowOrDefer(fk);
                     }
                 }
-                // EF creates an index on every FK column. MySQL does this
-                // automatically for FK constraints; SQLite/Postgres do not.
-                if(!this.context.isMySQL){
-                    for(const fk of foreignKeys){
-                        try {
-                            await this.createIndex({ tableName, columnName: fk.column, indexName: `ix_${tableName}_${fk.column}` });
-                        } catch (e) {
-                            if(process.env.MR_SILENT_MIGRATIONS !== 'true'){
-                                console.log(`[masterrecord:migration] could not create FK index on ${tableName}.${fk.column}: ${e.message}`);
-                            }
-                        }
-                    }
-                }
+                for(const fk of foreignKeys) await this._indexForeignKey(fk);
 
                 // Create indexes for columns that have .index() defined
                 for(const key of Object.keys(table)){
@@ -555,7 +550,7 @@ class schema{
                 // Create composite indexes
                 for(const index of compositeIndexes) await this.createCompositeIndex(index);
 
-                if(this._ahead) this._ahead.made.set(tableName.toLowerCase(), new Map((await this.context._SQLEngine.getTableInfo(tableName)).map(c => [c.name.toLowerCase(), this._fieldOf(table, c.name)])));
+                if(this._ahead) this._ahead.made.set(tableName.toLowerCase(), new Map((await this.context._SQLEngine.getTableInfo(tableName)).map(c => [c.name.toLowerCase(), fieldOf(table, c.name)])));
             }
         }else{
             console.log("Table that you're trying to create is undefined. Please check if there are any changes that need to be made");
@@ -896,22 +891,20 @@ class schema{
         const name = columnOf(column);
         const now = await this._columnsNow(tableName, [name], [column.computedSql]);
         if(now.gone) return now.skip('alterColumn');
-        // In a new database it has the expression of today already. One of before may not go with the types that the other columns have by now.
-        const next = column.computedSql && this._madeHere(tableName)?.has(name.toLowerCase())
-            ? await this._later(tableName, change => ['alterColumn', 'dropColumn'].includes(change.call) && change.name.toLowerCase() === name.toLowerCase()) : null;
+        // In a new database it is as today already. What it was in between may not go with the other columns, or with its indexes.
+        const made = this._madeHere(tableName)?.get(now.name(name).toLowerCase());
+        const next = made && await this._later(tableName, change => ['alterColumn', 'dropColumn'].includes(change.call) && [name, now.name(name)].some(one => one.toLowerCase() === change.name.toLowerCase()));
         if(next){
             if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] alterColumn skipped — ${next.migration} changes ${tableName}.${name} again`);
             return;
         }
         column = { ...column, name: now.name(name), ...(column.foreignKey ? { foreignKey: now.name(name) } : {}), ...(column.computedSql ? { computedSql: now.text(column.computedSql) } : {}) };
 
-        // In a new database the column is as the class says today. No migration says that a default() came before 1.60.3,
-        // and all of them say `unique: false`. So the last one that changes the column takes neither away.
-        const made = this._madeHere(tableName)?.get(column.name.toLowerCase());
-        const hasDefault = (one) => ((one.default ?? null) !== null) || !!one.defaultSql;
-        const keepsDefault = made && hasDefault(made) && made.type === column.type && !hasDefault(column) && !column.computedSql;
+        // No migration says that a default() came before 1.60.3, and all of them say `unique: false`. So the last one
+        // that changes the column takes neither away from what the class says today.
+        const keepsDefault = made && isDefaultOf(made) && made.type === column.type && !isDefaultOf(column) && !column.computedSql;
         const keepsUnique = made && made.unique && column.unique === false;
-        if((keepsDefault || keepsUnique) && !(await this._later(tableName, other => other.call === 'alterColumn' && [name, column.name].some(one => one.toLowerCase() === other.name.toLowerCase())))){
+        if(keepsDefault || keepsUnique){
             column = { ...column, ...(keepsDefault ? { default: made.default, defaultSql: made.defaultSql } : {}), ...(keepsUnique ? { unique: true } : {}) };
         }
 
@@ -929,12 +922,6 @@ class schema{
         if(left) console.log(`[masterrecord:migration] alterColumn — ${tableName}.${column.name} is unique still: the index ${left.name} was not made by unique()`);
     }
 
-    /** What a class says of a column, by the name that it has in the table. */
-    _fieldOf(entity, column){
-        return Object.entries(entity).find(([key, field]) => !key.startsWith('__') && field && typeof field === 'object' && !Array.isArray(field)
-            && !['hasOne', 'hasMany', 'hasManyThrough'].includes(field.type) && !hasOwnColumn(entity, key) && String(columnOf(field)).toLowerCase() === column.toLowerCase())?.[1] || {};
-    }
-
     /** The unique indexes of a column alone, over all of its values. */
     async _uniquesOver(tableName, column){
         if(typeof this.context.database?.listIndexes !== 'function') return [];
@@ -947,7 +934,10 @@ class schema{
     async _refuseTwice(tableName, column){
         if(this.context._SQLEngine.planned) return;     // a script: the database that it runs on refuses
         const q = this.context.isPostgres ? (name) => `"${name}"` : (name) => `\`${name}\``;
-        const [found] = await this.context.query(`SELECT COUNT(*) AS n FROM (SELECT ${q(column)} FROM ${q(tableName)} WHERE ${q(column)} IS NOT NULL GROUP BY ${q(column)} HAVING COUNT(*) > 1) twice`, []);
+        // PostgreSQL does not compare one JSON with another.
+        const { data_type: type } = this.context.isPostgres ? (await this.context._SQLEngine.getTableInfo(tableName)).find(c => c.name === column) || {} : {};
+        const value = type === 'json' ? `${q(column)}::text` : q(column);
+        const [found] = await this.context.query(`SELECT COUNT(*) AS n FROM (SELECT ${value} FROM ${q(tableName)} WHERE ${q(column)} IS NOT NULL GROUP BY ${value} HAVING COUNT(*) > 1) twice`, []);
         const n = Number(found?.n);
         if(n) throw new Error(`masterrecord: alterColumn — ${tableName}.${column} cannot be unique: ${n} value${n === 1 ? '' : 's'} of it ${n === 1 ? 'is' : 'are'} in more than one row. No row was changed. Change those rows first, and run the migration again.`);
     }
@@ -993,24 +983,127 @@ class schema{
      * MySQL: each MODIFY COLUMN … UNIQUE makes one more unique index, so it is said only when there is none.
      * And none takes it away. unique() gave the index the name of its column, which it keeps when the column
      * gets another one; an index with a name of its own is not from there, and stays.
+     * When only the name and the type are given, all else that is said of the column stays as it is.
      */
     async _mysqlAlterColumn(tableName, column, uniques){
         if(column.unique === false && uniques.length){
             const small = (word) => word.toLowerCase();
-            const names = [small(column.name)];
-            for(const change of this._ahead ? (await this._ahead.before()).reverse() : []){
-                if(change.call === 'renameColumn' && small(change.tableName) === small(tableName) && small(change.newName) === names.at(-1)) names.push(small(change.name));
-            }
+            const names = await this._namesBefore(tableName, column.name);
             // First: a type such as TEXT cannot have the index.
             for(const { name } of uniques) if(names.includes(small(name).replace(/_\d+$/, '')) || names.includes(small(name))) await this.dropIndex({ tableName, indexName: name });
         }
-        await this.context._execute(new sqlquery().alterColumn({ ...column, unique: column.unique && !uniques.length }));
+        const builder = new sqlquery();
+        const small = (word) => String(word).toLowerCase();
+        const live = (await this.context._SQLEngine.getTableInfo(tableName)).find(c => small(c.name) === small(column.name));
+        const isGiven = column.nullable !== undefined || isDefaultOf(column) || !!column.computedSql;
+        const next = {
+            ...column, unique: column.unique && !uniques.length,
+            ...(live && column.nullable === undefined ? { nullable: live.is_nullable === 'YES' } : {}),
+            // It is the primary key as it is, and a table has one.
+            ...(live && Number(live.pk) ? { primary: false, nullable: false } : {}),
+        };
+        const isVirtual = Number(live?.hidden) === 2;
+        if(live && isVirtual !== (!!column.computedSql && column.computedStored === false)) await this._mysqlAnotherColumn(tableName, live, next);
+        else if(live && !isGiven && !live.hidden){
+            const definition = mysqlDefinitionWithType(await this._mysqlDefinition(tableName, live.name), builder.typeManager(column.type, column.typeSize));
+            await this.context._execute(`ALTER TABLE \`${tableName}\` MODIFY COLUMN \`${live.name}\` ${definition}${next.unique ? ' UNIQUE' : ''}`);
+        } else await this.context._execute(builder.alterColumn(next));
+        if(next.unique) await this._mysqlKeyIndexGoes(tableName);
+    }
+
+    /** MySQL: what stands after the name of a column in the text of its table. */
+    async _mysqlDefinition(tableName, name){
+        const engine = this.context._SQLEngine;
+        if(engine.planned) return engine.planned.mysqlDefinition(tableName, name);
+        const [row] = await engine.query(`SHOW CREATE TABLE \`${tableName}\``, []);
+        const line = row && mysqlColumnLine(String(row['Create Table'] || Object.values(row)[1]), name);
+        if(!line) throw new Error(`masterrecord: MySQL has no column '${name}' in the text of the table '${tableName}'.`);
+        return line.definition;
+    }
+
+    /**
+     * MySQL makes no column that works its value out at each reading into one that has it stored, or the other
+     * way round. So another one takes its place, with the values when they are to be kept.
+     */
+    async _mysqlAnotherColumn(tableName, { name }, column){
+        const builder = new sqlquery();
+        const definition = (more = {}) => builder.columnDefinition({ ...column, check: null, ...more }).replace(/^`(?:[^`]|``)+` /, '');
+        const all = (await this.context._SQLEngine.getTableInfo(tableName)).map(c => c.name);
+        const before = all[all.indexOf(name) - 1];
+        await this._mysqlAside(tableName, name, async () => {
+            const alter = `ALTER TABLE \`${tableName}\``;
+            if(column.computedSql) return this.context._execute(`${alter} DROP COLUMN \`${name}\`, ADD COLUMN \`${name}\` ${definition()} ${before ? `AFTER \`${before}\`` : 'FIRST'}`);
+            await this.context._execute(`${alter} ADD COLUMN \`${TEMP}\` ${definition({ nullable: true, default: null, defaultSql: null, unique: false })} AFTER \`${name}\``);
+            await this.context._execute(`UPDATE \`${tableName}\` SET \`${TEMP}\` = ${String(column.type).toLowerCase() === 'json' ? `CAST(\`${name}\` AS JSON)` : `\`${name}\``}`);
+            await this.context._execute(`${alter} DROP COLUMN \`${name}\`, CHANGE COLUMN \`${TEMP}\` \`${name}\` ${definition()}`);
+        }, { goes: true });
+    }
+
+    /**
+     * MySQL lets go of no column that a rule or a computed column names, and renames none. So those stand
+     * aside while `work` runs, with their indexes, and come back with the new name in them.
+     * goes: the column itself is dropped and made again, so its own indexes too.
+     */
+    async _mysqlAside(tableName, column, work, { newName = column, goes = false } = {}){
+        const small = (word) => String(word).toLowerCase();
+        const run = (sql) => this.context._execute(sql);
+        const q = (word) => `\`${word}\``;
+        const all = await this.context._SQLEngine.getTableInfo(tableName);
+        const names = all.map(c => c.name);
+        // In the order in which they need each other.
+        const computed = [];
+        const texts = new Map();
+        for(const c of all) if(Number(c.hidden) && small(c.name) !== small(column)) texts.set(c.name, await this._mysqlDefinition(tableName, c.name));
+        for(let found = true; found;){
+            found = false;
+            for(const [name, text] of texts){
+                const words = wordsOf(text);
+                if(computed.some(c => c.name === name) || ![column, ...computed.map(c => c.name)].some(word => words.has(small(word)))) continue;
+                computed.push({ name, text, before: names[names.indexOf(name) - 1] });
+                found = true;
+            }
+        }
+        const gone = new Set([...(goes ? [column] : []), ...computed.map(c => c.name)].map(small));
+        const rules = (await this._checksOf(tableName)).filter(rule => columnsOf(rule.sql, names, 'mysql').some(name => name === small(column) || gone.has(name)));
+        const indexes = gone.size ? (await this._mysqlIndexes(tableName)).filter(index => index.columns.some(name => gone.has(small(name)))) : [];
+        const text = (sql) => withNames(sql, new Map([[small(column), newName]]), 'mysql');
+        for(const rule of rules) await this._mysqlDropRule(tableName, rule);
+        for(const { name } of indexes) await this.dropIndex({ tableName, indexName: name });
+        for(const { name } of [...computed].reverse()) await run(`ALTER TABLE ${q(tableName)} DROP COLUMN ${q(name)}`);
+        await work();
+        const now = (name) => (small(name) === small(column) ? newName : name);
+        for(const { name, text: definition, before } of computed) await run(`ALTER TABLE ${q(tableName)} ADD COLUMN ${q(name)} ${text(definition)} ${before ? `AFTER ${q(now(before))}` : 'FIRST'}`);
+        for(const { name, unique, keys } of indexes) await run(`CREATE ${unique ? 'UNIQUE ' : ''}INDEX ${q(name)} ON ${q(tableName)} (${keys.map(k => `${q(now(k.column))}${k.prefixLength ? `(${k.prefixLength})` : ''}${k.order === 'desc' ? ' DESC' : ''}`).join(', ')})`);
+        for(const { name, sql } of rules) await run(new sqlquery().addCheck({ tableName, check: text(sql.replace(/^CHECK \((.*)\)$/s, '$1')), checkName: name || undefined }));
+    }
+
+    /** MySQL: drop a rule. A script does not know the name that the server gave it, when the table was renamed since: then it asks. */
+    async _mysqlDropRule(tableName, { name, number }){
+        if(name) return this.context._execute(new sqlquery().dropCheck({ tableName, checkName: name }));
+        await this.context._execute(`SET @masterrecord_rule = (SELECT CONSTRAINT_NAME FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME = '${tableName}' AND CONSTRAINT_TYPE = 'CHECK' AND CONSTRAINT_NAME REGEXP '_chk_${number}$')`);
+        await this.context._execute(`SET @masterrecord_drop = CONCAT('ALTER TABLE \`${tableName}\` DROP CHECK \`', @masterrecord_rule, '\`')`);
+        for(const sql of ['PREPARE masterrecord_drop FROM @masterrecord_drop', 'EXECUTE masterrecord_drop', 'DEALLOCATE PREPARE masterrecord_drop']) await this.context._execute(sql);
+        await this.context._SQLEngine.planned.dropCheck(tableName, number);
+    }
+
+    /**
+     * MySQL lets go of the index that it made for a foreign key, once another one serves the key. The one that
+     * _mysqlIndexCanGo() made goes the same way: it has the name of the key.
+     */
+    async _mysqlKeyIndexGoes(tableName){
+        const small = (word) => String(word).toLowerCase();
+        const indexes = await this._mysqlIndexes(tableName);
+        for(const key of await this.context._SQLEngine.getForeignKeys(tableName)){
+            const serves = (index) => small(index.keys[0].column) === small(key.column) && index.keys[0].prefixLength === null;
+            const own = indexes.find(index => small(index.name) === small(key.name) && !index.unique && index.columns.length === 1 && serves(index));
+            if(own && indexes.some(index => index !== own && serves(index))) await this.context._execute(new sqlquery().dropIndex({ tableName, indexName: own.name }));
+        }
     }
 
     /**
      * PostgreSQL has a statement for each thing that changes. The old default goes first: PostgreSQL does not
-     * make another type of it. It stays when only the name and the type are given, and so does the one that
-     * numbers a key.
+     * make another type of it. When only the name and the type are given it comes back as a value of the new
+     * type. The one that numbers a key stays.
      * PostgreSQL 16 cannot give a computed column another expression, so the column goes and comes
      * back, as the last one of its table, with the indexes, rules and foreign keys that it takes along.
      */
@@ -1027,8 +1120,23 @@ class schema{
             if(column.unique === false) for(const { name } of uniques) if(/_key\d*$/.test(name)) await this.context._execute(`${alter} DROP CONSTRAINT "${name}"`);
             if(live && live.hidden) await this.context._execute(`${alter} ALTER COLUMN "${column.name}" DROP EXPRESSION`);
             const isDefault = live && !live.hidden && live.dflt_value !== null && live.dflt_value !== undefined && !/^nextval\(/i.test(live.dflt_value);
-            if(isDefault && (column.nullable !== undefined || (column.default ?? null) !== null || column.defaultSql)) await this.context._execute(`${alter} ALTER COLUMN "${column.name}" DROP DEFAULT`);
-            await this.context._execute(builder.alterColumn(column));
+            const isGiven = column.nullable !== undefined || isDefaultOf(column);
+            const type = builder.typeManager(column.type, column.typeSize);
+            const again = isDefault && !isGiven ? builder.castOf(`(${live.dflt_value})`, live.data_type, type) : null;
+            // PostgreSQL would only say at the next new row that this is no value of the new type.
+            if(again) await this.context.query(`SELECT CAST(${again} AS ${type}) AS value`, []);
+            if(isDefault) await this.context._execute(`${alter} ALTER COLUMN "${column.name}" DROP DEFAULT`);
+            // SERIAL is no type of a column that is there, but a sequence that belongs to it.
+            const isNumbered = /^nextval\(/i.test(live?.dflt_value ?? '');
+            const sequence = `${tableName}_${column.name}_seq`;
+            if(isNumbered && column.auto === false && live.dflt_value.includes(sequence)) await this.context._execute(`DROP SEQUENCE IF EXISTS "${sequence}" CASCADE`);
+            await this.context._execute(builder.alterColumn(column, live?.data_type));
+            if(live && !isNumbered && column.auto === true && !isDefaultOf(column)){
+                await this.context._execute(`CREATE SEQUENCE IF NOT EXISTS "${sequence}" AS ${/^bigint$/i.test(type) ? 'BIGINT' : 'INTEGER'} OWNED BY "${tableName}"."${column.name}"`);
+                await this.context._execute(`${alter} ALTER COLUMN "${column.name}" SET DEFAULT nextval('"${sequence}"')`);
+                await this.context._execute(`SELECT setval('"${sequence}"', COALESCE(MAX("${column.name}"), 0) + 1, false) FROM "${tableName}"`);
+            }
+            if(again) await this.context._execute(`${alter} ALTER COLUMN "${column.name}" SET DEFAULT ${again}`);
             if(column.unique && !uniques.length) await this.context._execute(`${alter} ADD UNIQUE ("${column.name}")`);
             return;
         }
@@ -1109,10 +1217,9 @@ class schema{
             return;
         }
         if(!this.context.isSQLite){
-            const builder = this.context.isMySQL ? new sqlquery() : new postgresQuery();
-            for(const { name } of found){
-                if(!name) throw new Error(`masterrecord: dropCheck — MySQL gives the rules of '${tableName}' other names when the table is renamed, and a script does not know them. Run the migration with update-database.`);
-                await this.context._execute(builder.dropCheck({ tableName, checkName: name }));
+            for(const rule of found){
+                if(this.context.isMySQL) await this._mysqlDropRule(tableName, rule);
+                else await this.context._execute(new postgresQuery().dropCheck({ tableName, checkName: rule.name }));
             }
             return;
         }
@@ -1140,7 +1247,7 @@ class schema{
             if(this.context.isMySQL){
                                 var queryBuilder = new sqlquery();
                 var query = queryBuilder.renameColumn(table);
-                await this.context._execute(query);
+                await this._mysqlAside(table.tableName, table.name, () => this.context._execute(query), { newName: table.newName });
             }
 
             if(this.context.isPostgres){
@@ -1160,6 +1267,24 @@ class schema{
     async _later(tableName, fits){
         const changes = this._ahead ? await this._ahead.changes() : [];
         return changes.find(change => change.tableName.toLowerCase() === tableName.toLowerCase() && fits(change)) || null;
+    }
+
+    /**
+     * The rename that gives another column this name after it is dropped, when the table has that one under it
+     * already: createTable() made it as the class is today. Null for a column that has to go. When createTable()
+     * made the other name too, that is another column, which comes later: see _isRenamed().
+     */
+    async _takerOf(tableName, name){
+        const small = (word) => String(word).toLowerCase();
+        const made = this._madeHere(tableName);
+        if(!made?.has(small(name))) return null;
+        const here = await this._ahead.here();
+        const at = here.findIndex(change => change.call === 'dropColumn' && small(change.tableName) === small(tableName) && small(change.name) === small(name));
+        const next = [...(at < 0 ? [] : here.slice(at + 1)), ...await this._ahead.changes()]
+            .find(change => small(change.tableName) === small(tableName) && (small(change.newName) === small(name) || (change.call === 'dropColumn' && small(change.name) === small(name))));
+        if(!next || next.call !== 'renameColumn') return null;
+        const has = (await this.context._SQLEngine.getTableInfo(tableName)).some(c => small(c.name) === small(next.name));
+        return has && !made.has(small(next.name)) ? null : next;
     }
 
     /**
@@ -1216,83 +1341,115 @@ class schema{
 
     // ---- Foreign keys (EF always creates FK constraints for relationships) ----
 
-    /** Primary-key column name of the entity that owns table `name` (default 'id'). */
-    _primaryKeyOf(name){
-        const ents = (this.context && this.context.__entities) || [];
-        const ent = ents.find(e => e && e.__name === name);
-        if(ent){
-            for(const key of Object.keys(ent)){
-                const f = ent[key];
-                if(f && typeof f === 'object' && f.primary === true) return f.name || key;
-            }
-        }
-        return 'id';
+    /** All FK descriptors for a table definition (foreignKeys.js). */
+    _foreignKeysFor(table){
+        return foreignKeysOfClass(this.context.__entities, table);
+    }
+
+    /** The foreign keys that a table has: { name (or null), columns, refTable, onDelete }, and on SQLite where they stand in its text. */
+    async _foreignKeysOf(tableName){
+        const engine = this.context._SQLEngine;
+        if(this.context.isSQLite) return keysIn((await this._sqliteTable(tableName)).sql);
+        if(this.context.isMySQL) return (await engine.getForeignKeys(tableName)).map(({ name, column, refTable, onDelete }) => ({ name, columns: [column], refTable, onDelete }));
+        const { constraints } = engine.planned ? await engine.planned.postgresObjects(tableName) : await postgresObjects((sql, params) => engine.query(sql, params), tableName);
+        return constraints.filter(c => c.type === 'f').map(({ name, columns, sql }) => ({ name, columns, ...targetIn(sql, 'postgres') }));
     }
 
     /**
-     * FK descriptor for ONE belongsTo column (or null): { tableName, column,
-     * refTable, refColumn, onDelete, name }. Honors `onDelete(...)`,
-     * `stopCascadeOnDelete()` (→ SET NULL if nullable else RESTRICT), here or on
-     * the hasMany()/hasOne() of the parent, and `excludeForeignKeyFromMigrations()`.
+     * EF has an index on the column of every foreign key: without one, each deleted parent reads the whole table.
+     * MySQL makes it itself.
      */
-    _fkRefFor(col, tableName){
-        if(!col || typeof col !== 'object') return null;
-        if(col.relationshipType !== 'belongsTo' || !col.foreignTable) return null;
-        if(col.fkConstraint === false) return null;
-        const column = col.foreignKey || col.name;
-        const refTable = col.foreignTable;
-        const refColumn = this._primaryKeyOf(refTable);
-        let onDelete = col.onDelete;
-        if(!onDelete){
-            onDelete = (col.cascadeOnDelete === false || this._parentStopsCascade(refTable, tableName, column)) ? (col.nullable ? 'SET NULL' : 'RESTRICT') : 'CASCADE';
-        }
-        return { tableName, column, refTable, refColumn, onDelete, name: `fk_${tableName}_${column}` };
+    async _indexForeignKey({ tableName, column }){
+        if(!this.context.isMySQL) await this.createIndex({ tableName, columnName: column, indexName: `ix_${tableName}_${column}` });
     }
 
-    /** Does the parent's hasMany() or hasOne() of the rows with this key say stopCascadeOnDelete()? */
-    _parentStopsCascade(parentName, childName, column){
-        const ents = (this.context && this.context.__entities) || [];
-        const parent = ents.find(e => e && e.__name === parentName);
-        const child = ents.find(e => e && e.__name === childName);
-        if(!parent || !child) return false;
-        const named = (name) => name === childName || (this.context.tablePrefix || '') + name === childName;
-        return Object.keys(parent).some(key => {
-            const list = parent[key];
-            if(key.startsWith('__') || !list || list.cascadeOnDelete !== false || (list.type !== 'hasMany' && list.type !== 'hasOne')) return false;
-            return named(list.foreignTable || key) && linkToOwner(parent, child, list)?.column === column;
-        });
-    }
-
-    /** All FK descriptors for a table definition. */
-    _foreignKeysFor(table){
-        const out = [];
-        if(!table) return out;
-        for(const key of Object.keys(table)){
-            if(key === 'indexes' || key.startsWith('__')) continue;
-            const fk = this._fkRefFor(table[key], table.__name);
-            if(fk) out.push(fk);
-        }
-        return out;
-    }
-
-    /** ALTER TABLE ... ADD CONSTRAINT FOREIGN KEY (MySQL/Postgres; SQLite needs a rebuild). */
+    /**
+     * Give a column that is there a foreign key, as belongsTo() in its class does. An error when a row
+     * points at a parent that does not exist. SQLite makes the table again for it.
+     *
+     * @param {{ tableName: string, column: string, refTable: string, refColumn?: string, onDelete?: string, name?: string }} fk -
+     *   onDelete: 'CASCADE' (without it), 'SET NULL', 'RESTRICT' or 'NO ACTION'
+     * @example await this.addForeignKey({ tableName: 'Post', column: 'author_id', refTable: 'User', onDelete: 'SET NULL' });
+     */
     async addForeignKey(fk){
-        await this._ensureReady();
-        if(this.context.isSQLite){
-            throw new Error('masterrecord: SQLite cannot add a FOREIGN KEY to an existing table (no ADD CONSTRAINT). Declare it on the entity and let createTable/syncTable emit it inline.');
-        }
-        const builder = this.context.isMySQL ? new sqlquery() : new postgresQuery();
-        await this.context._execute(builder.addForeignKey(fk), undefined, { migration: true });
+        await this._readyFor('addForeignKey');
+        if(!fk || !fk.tableName || !fk.column || !fk.refTable) throw new Error(`masterrecord: addForeignKey requires { tableName, column, refTable } (and refColumn, onDelete, name), got ${JSON.stringify(fk)}`);
+        const { tableName, refTable } = fk;
+        const now = await this._columnsNow(tableName, [fk.column]);
+        if(now.gone) return now.skip('addForeignKey');
+        const column = now.name(fk.column);
+        const key = { refColumn: 'id', onDelete: 'CASCADE', name: `fk_${tableName}_${fk.column}`, ...fk, column };
+        const small = (word) => String(word).toLowerCase();
+        const has = (await this._foreignKeysOf(tableName)).some(other => other.columns.length === 1 && small(other.columns[0]) === small(column) && small(other.refTable) === small(refTable) && other.onDelete === String(key.onDelete).toUpperCase());
+        // In a new database the column has the key of today already, or its parent is not there any more: a later migration takes this one away.
+        const goes = !has && this._madeHere(tableName)?.has(small(column))
+            ? await this._later(tableName, change => ['dropForeignKey', 'dropColumn'].includes(change.call) && small(change.name) === small(fk.column)) : null;
+        if(goes || has){
+            if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] addForeignKey skipped — ${goes ? `${goes.migration} changes that of ${tableName}.${column} again` : `${tableName}.${column} has it`}`);
+        } else await this._addForeignKeyNowOrDefer(key);
+        if(!goes) await this._indexForeignKey({ tableName, column });
     }
 
-    /** Drop a FOREIGN KEY constraint by name (MySQL/Postgres). */
+    /**
+     * Take a foreign key away: that of a column, whatever it is called, or the one of a name. Its column
+     * stays, with its values, and its index too without `withIndex`. Nothing happens when there is none.
+     *
+     * @param {{ tableName: string, column?: string, name?: string, withIndex?: boolean }} fk - withIndex: also the
+     *   index that masterrecord or MySQL made for the key
+     * @example await this.dropForeignKey({ tableName: 'Post', column: 'author_id', withIndex: true });
+     */
     async dropForeignKey(fk){
-        await this._ensureReady();
-        if(this.context.isSQLite){
-            throw new Error('masterrecord: SQLite cannot drop a FOREIGN KEY from an existing table (no DROP CONSTRAINT); remove it from the entity and rebuild via syncTable.');
+        await this._readyFor('dropForeignKey');
+        if(!fk || !fk.tableName || !(fk.column || fk.name)) throw new Error(`masterrecord: dropForeignKey requires { tableName, column } or { tableName, name }, got ${JSON.stringify(fk)}`);
+        const { tableName } = fk;
+        const small = (word) => String(word).toLowerCase();
+        const now = await this._columnsNow(tableName, fk.column ? [fk.column] : []);
+        const column = fk.column && now.name(fk.column);
+        const found = (await this._foreignKeysOf(tableName)).filter(key => (column ? key.columns.length === 1 && small(key.columns[0]) === small(column) : key.name && small(key.name) === small(fk.name)));
+        if(!found.length && process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] dropForeignKey skipped — ${tableName} has no such foreign key: ${column || fk.name}`);
+        if(found.length && this.context.isSQLite){
+            await this._sqliteLeftOver(tableName);
+            await this._sqliteRebuild(tableName, (sql, live) => ({ create: withoutKeys(sql, found), copy: live.filter(c => !c.hidden).map(c => ({ column: c.name, value: `[${c.name}]` })) }));
+        } else for(const { name } of found) await this.context._execute((this.context.isMySQL ? new sqlquery() : new postgresQuery()).dropForeignKey({ tableName, name }));
+        if(!fk.withIndex) return;
+        for(const { name, columns: [of] } of found){
+            // It keeps its name when the column gets another one.
+            const names = [`fk_${tableName}_${of}`, ...(await this._namesBefore(tableName, of)).map(one => `ix_${tableName}_${one}`), ...(name ? [name] : [])].map(small);
+            const indexes = this.context.isMySQL ? await this._mysqlIndexes(tableName) : await this.context.database.listIndexes(tableName);
+            for(const index of indexes){
+                if(!index.unique && !index.predicate && index.columns.length === 1 && small(index.columns[0]) === small(of) && names.includes(small(index.name))) await this.dropIndex({ tableName, indexName: index.name });
+            }
         }
-        const builder = this.context.isMySQL ? new sqlquery() : new postgresQuery();
-        await this.context._execute(builder.dropForeignKey(fk));
+    }
+
+    /** The names a column has had, the one of now first. Only the migration runner knows those of before. */
+    async _namesBefore(tableName, column){
+        const small = (word) => String(word).toLowerCase();
+        const names = [small(column)];
+        for(const change of this._ahead ? (await this._ahead.before()).reverse() : []){
+            if(change.call === 'renameColumn' && small(change.tableName) === small(tableName) && small(change.newName) === names.at(-1)) names.push(small(change.name));
+        }
+        return names;
+    }
+
+    /** An error when a row points at a parent that is not there. PostgreSQL says that itself, SQLite not at all, and MySQL not which. */
+    async _refuseOrphans({ tableName, column, refTable, refColumn }){
+        if(this.context.isPostgres || this.context._SQLEngine.planned) return;
+        const q = (name) => `\`${name}\``;
+        const [found] = await this.context.query(`SELECT COUNT(*) AS n FROM ${q(tableName)} c WHERE c.${q(column)} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ${q(refTable)} p WHERE p.${q(refColumn)} = c.${q(column)})`, []);
+        const n = Number(found?.n);
+        if(n) throw new Error(`masterrecord: addForeignKey — ${n} row${n === 1 ? '' : 's'} of ${tableName} ${n === 1 ? 'has' : 'have'} a ${column} that no row of ${refTable} has. No row was changed. Change or delete them first, and run the migration again.`);
+    }
+
+    /** The statement itself, once both tables are there. */
+    async _writeForeignKey(fk){
+        await this._refuseOrphans(fk);
+        if(!this.context.isSQLite) return this.context._execute((this.context.isMySQL ? new sqlquery() : new postgresQuery()).addForeignKey(fk), undefined, { migration: true });
+        await this._sqliteLeftOver(fk.tableName);
+        await this._sqliteRebuild(fk.tableName, (sql, live) => ({
+            create: withClause(sql, new sqliteQuery().foreignKeyClause(fk)), key: fk,
+            copy: live.filter(c => !c.hidden).map(c => ({ column: c.name, value: `[${c.name}]` })),
+        }));
     }
 
     /** SQLite: take the foreign keys of a column out of its table, before the column goes. */
@@ -1312,7 +1469,7 @@ class schema{
         const eng = this.context._SQLEngine;
         const refExists = eng && typeof eng.tableExists === 'function' ? await eng.tableExists(fk.refTable) : true;
         if(refExists){
-            await this.addForeignKey(fk);
+            await this._writeForeignKey(fk);
         } else {
             this._pendingForeignKeys = this._pendingForeignKeys || [];
             this._pendingForeignKeys.push(fk);
@@ -1333,7 +1490,7 @@ class schema{
         const missing = [];
         for(const fk of pending){
             const refExists = eng && typeof eng.tableExists === 'function' ? await eng.tableExists(fk.refTable) : true;
-            if(refExists) await this.addForeignKey(fk);
+            if(refExists) await this._writeForeignKey(fk);
             else missing.push(fk);
         }
         if(missing.length){
@@ -1419,6 +1576,7 @@ class schema{
                                 var queryBuilder = new sqlquery();
                 var query = queryBuilder.createIndex(indexInfo);
                 await this.context._execute(query);
+                await this._mysqlKeyIndexGoes(indexInfo.tableName);
             }
 
             if(this.context.isPostgres){
@@ -1486,6 +1644,17 @@ class schema{
         const { tableName, columnName, columns, columnsSql, where } = indexInfo;
         const now = await this._columnsNow(tableName, columns || [columnName], [where]);
         if(now.gone) return now.skip(op) ?? null;
+        // In a new database a column can have a type of today that has no index: a long text or a JSON on MySQL, a
+        // JSON on PostgreSQL. Then a later migration drops this one.
+        const made = !this.context.isSQLite && this._madeHere(tableName);
+        if(made){
+            const names = (columns || [columnName]).map(one => now.name(one).toLowerCase()).filter(one => made.has(one));
+            const long = (await this.context._SQLEngine.getTableInfo(tableName)).find(c => names.includes(c.name.toLowerCase()) && (this.context.isMySQL ? /text|blob|json/i : /^json$/i).test(c.data_type));
+            if(long){
+                if(process.env.MR_SILENT_MIGRATIONS !== 'true') console.log(`[masterrecord:migration] ${op} skipped — ${tableName}.${long.name} is ${long.data_type} already, which has no index`);
+                return null;
+            }
+        }
         const changed = { ...indexInfo };
         if(columns) Object.assign(changed, { columns: columns.map(now.name), ...(columnsSql ? { columnsSql: now.text(columnsSql) } : {}) });
         else if(now.name(columnName) !== columnName){
@@ -1571,7 +1740,7 @@ class schema{
         for(const key of await this.context._SQLEngine.getForeignKeys(tableName)){
             const serves = (i) => i.keys[0].column === key.column && i.keys[0].prefixLength === null;
             if(serves(index) && !indexes.some(i => i !== index && serves(i))){
-                await this.createIndex({ tableName, columnName: key.column, indexName: key.name });
+                await this.context._execute(new sqlquery().createIndex({ tableName, columnName: key.column, indexName: key.name }));
             }
         }
         return true;
@@ -1599,6 +1768,7 @@ class schema{
                                 var queryBuilder = new sqlquery();
                 var query = queryBuilder.createCompositeIndex(indexInfo);
                 await this.context._execute(query);
+                await this._mysqlKeyIndexGoes(indexInfo.tableName);
             }
 
             if(this.context.isPostgres){
@@ -1755,8 +1925,10 @@ class schema{
         else if(this.context.isMySQL){ builder = new sqlquery(); }
         else if(this.context.isPostgres){
             builder = new postgresQuery();
-            // Without a config the index keeps the one it has.
-            const [index] = info.config ? [] : await this.context.query(CONFIG_OF, [`"${info.tableName}"`, triggerName(info.tableName)]);
+            // Without a config the index keeps the one it has: in a script that of the script, or else the database's.
+            const planned = this.context._SQLEngine.planned;
+            const config = info.config || await planned?.searchConfig(builder._ftsTriggerFunctionName(info.tableName));
+            const [index] = config || (planned && await planned.isNew(info.tableName)) ? [{ config }] : await this.context.query(CONFIG_OF, [`"${info.tableName}"`, triggerName(info.tableName)]);
             if(index && index.config){ info = { ...info, config: index.config }; }
         }
         else { throw new Error('rebuildFullTextIndex: unsupported database engine'); }

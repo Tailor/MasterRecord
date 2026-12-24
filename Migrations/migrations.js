@@ -11,12 +11,28 @@ import MigrationTemplate from './migrationTemplate.js';
 import { resolveMigrationsDirectory, toPosixPath } from './pathUtils.js';
 import { columnOf, hasOwnColumn } from './ddlClauses.js';
 import { wordsOf } from './dropNotNull.js';
+import { foreignKeysOfClass } from './foreignKeys.js';
 
 // https://blog.tekspace.io/code-first-multiple-db-context-migration/
 
 // node masterrecord add-migration josh C:\Users\rbatista\Downloads\kollege\freshmen\app\models\context
-/** Does a class say this of a column? As the snapshot has it, which is JSON: without what is a function. */
-const isSaid = (value) => value !== null && JSON.stringify(value) !== undefined;
+/** What a class says of a column, as the snapshot has it, which is JSON: null for nothing, and for a function. */
+const said = (value) => (value === null || JSON.stringify(value) === undefined ? null : value);
+
+/**
+ * What alterColumn() changes of a column, each in one form: an older snapshot leaves out what a newer one
+ * has as false. Not its rule, its indexes and its foreign key, which have calls of their own.
+ */
+const definitionOf = (column) => JSON.stringify([
+    column.type, said(column.typeSize), !!column.nullable, said(column.default), said(column.defaultSql) || null,
+    column.computedSql ? [column.computedSql, column.computedStored !== false] : null, !!column.unique, !!column.primary, !!column.auto,
+]);
+
+/** Has the column another type or length? */
+const isRetyped = (a, b) => a.type !== b.type || said(a.typeSize) !== said(b.typeSize);
+
+/** What an index over more than one column says, in one form. */
+const indexOf = ({ columns, unique, where }) => JSON.stringify([columns, !!unique, where || null]);
 
 class Migrations{
 
@@ -188,6 +204,31 @@ class Migrations{
         return names.some(name => columns.get(name).computedSql || columns.get(name).check) ? [...names].reverse() : names;
     }
 
+    /**
+     * The foreign keys of columns that stay which come, go or are another way: { was, is }, null for none. Also
+     * the same one, when its column or the one it points at gets another type: no database has both ways at once.
+     */
+    #findKeyChanges(tables, oldSchema, newSchema){
+        const small = (word) => String(word).toLowerCase();
+        const items = new Map(tables.map(item => [small(item.name), item]));
+        const retyped = (name, column) => {
+            const item = items.get(small(name));
+            const [was, is] = item ? [item.old, item.new].map(entity => this.#columnsOf(entity).get(column)) : [];
+            // MySQL begins or stops to number no column that a foreign key points at.
+            return !!was && !!is && (isRetyped(was, is) || said(was.auto) !== said(is.auto));
+        };
+        for (const item of tables) {
+            const before = this.#columnsOf(item.old), after = this.#columnsOf(item.new);
+            const [old, now] = [[oldSchema, item.old], [newSchema, item.new]].map(([all, entity]) => foreignKeysOfClass(all, entity));
+            const at = (keys, column) => keys.filter(key => key.column === column);
+            const says = (keys) => JSON.stringify(keys.map(({ refTable, onDelete }) => [refTable, onDelete]));
+            item.keyChanges = [...before.keys()].filter(column => after.has(column)).map(column => ({ column, was: at(old, column), is: at(now, column) }))
+                .filter(({ column, was, is }) => (was.length || is.length) && (says(was) !== says(is) || retyped(item.name, column) || is.some(key => retyped(key.refTable, key.refColumn))));
+            item.keys = { was: old, is: now };
+        }
+        return tables;
+    }
+
     // Flag POSSIBLE column renames. Like EF Core, the differ does NOT silently
     // turn a drop+add into a rename — it cannot know whether `title` became
     // `headline` or `title` was dropped and an unrelated `headline` added, and
@@ -198,13 +239,7 @@ class Migrations{
     // the generated migration carries an advisory comment with the exact
     // renameColumn(...) call to use instead (and add-migration prints a warning).
     #findRenamedColumns(tables){
-        const signature = (c) => JSON.stringify({
-            type: c.type, nullable: !!c.nullable, unique: !!c.unique,
-            primary: !!c.primary, auto: !!c.auto,
-            default: c.default === undefined ? null : c.default,
-            relationshipType: c.relationshipType || null,
-            foreignTable: c.foreignTable || null,
-        });
+        const signature = (c) => definitionOf(c) + JSON.stringify([c.relationshipType || null, c.foreignTable || null]);
         tables.forEach((item) => {
             item.possibleRenames = item.possibleRenames || [];
             if (item.droppedColumns.length === 0 || item.addedColumns.length === 0) return;
@@ -237,31 +272,21 @@ class Migrations{
         return tables;
     }
 
+    /** The fields that changed, for `table.<field>` in migrations of before 1.17, which do not say what a column is. */
     #findUpdatedColumns(tables){
+        for (const item of tables) {
+            const changes = diff.updatedDiff(item.old, item.new);
+            for (const key in changes) item.updatedColumns.push({ changes: changes[key], table: item.new[key], tableName: item.name });
+        }
+        return tables;
+    }
 
-
-        tables.forEach((item) => {
-           
-            const UD = diff.updatedDiff(item.old, item.new);
-            // It does not tell of a computed() or a default() that comes to a column, or goes from it.
-            for (const key of Object.keys(item.old)) {
-                const was = item.old[key], is = item.new[key];
-                if (!was?.name || !is?.name) continue;
-                for (const said of ['computedSql', 'default', 'defaultSql']) if (isSaid(was[said]) !== isSaid(is[said])) UD[key] = { ...UD[key], [said]: is[said] };
-            }
-            const isEmpty = Object.keys(UD).length === 0;
-            if(!isEmpty){
-                for (const key in UD) {
-                    const tableChanges = {
-                        changes : UD[key],
-                        table : item.new[key],
-                        tableName : item.name
-                    };
-                    item.updatedColumns.push(tableChanges);
-                }
-            }
-           
-        });
+    /** The columns that stay and are another way now, whatever it is and whichever field says it. */
+    #findAlteredColumns(tables){
+        for (const item of tables) {
+            const after = this.#columnsOf(item.new);
+            item.alteredColumns = [...this.#columnsOf(item.old)].filter(([name, column]) => after.has(name) && definitionOf(column) !== definitionOf(after.get(name))).map(([name]) => name);
+        }
         return tables;
     }
 
@@ -341,6 +366,8 @@ class Migrations{
         tables = this.#findColumnChanges(tables);
         tables = this.#findRenamedColumns(tables);
         tables = this.#findUpdatedColumns(tables);
+        tables = this.#findAlteredColumns(tables);
+        tables = this.#findKeyChanges(tables, oldSchema, newSchema);
         tables = this.#findRuleChanges(tables);
         tables = this.#findNewIndexes(tables);
         tables = this.#findDeletedIndexes(tables);
@@ -393,7 +420,7 @@ class Migrations{
 
                 newComposite.forEach(function(newIdx) {
                     const exists = oldComposite.some(oldIdx =>
-                        oldIdx.name === newIdx.name
+                        oldIdx.name === newIdx.name && indexOf(oldIdx) === indexOf(newIdx)
                     );
 
                     if (!exists) {
@@ -420,7 +447,7 @@ class Migrations{
 
                 oldComposite.forEach(function(oldIdx) {
                     const exists = newComposite.some(newIdx =>
-                        newIdx.name === oldIdx.name
+                        newIdx.name === oldIdx.name && indexOf(oldIdx) === indexOf(newIdx)
                     );
 
                     if (!exists) {
@@ -428,7 +455,8 @@ class Migrations{
                             tableName: item.name,
                             columns: oldIdx.columns,
                             indexName: oldIdx.name,
-                            unique: oldIdx.unique
+                            unique: oldIdx.unique,
+                            ...(oldIdx.where ? { where: oldIdx.where } : {})    // down() makes it again as it was
                         });
                     }
                 });
@@ -656,10 +684,11 @@ class Migrations{
         for(const t of tables){
             if(!t) continue;
             if((t.newTables && t.newTables.length) ||
-               (t.newColumns && t.newColumns.length) ||
-               (t.deletedColumns && t.deletedColumns.length) ||
-               (t.updatedColumns && t.updatedColumns.length) ||
+               (t.addedColumns && t.addedColumns.length) ||
+               (t.droppedColumns && t.droppedColumns.length) ||
+               (t.alteredColumns && t.alteredColumns.length) ||
                (t.ruleChanges && t.ruleChanges.length) ||
+               (t.keyChanges && t.keyChanges.length) ||
                (t.newIndexes && t.newIndexes.length) ||
                (t.deletedIndexes && t.deletedIndexes.length) ||
                (t.newCompositeIndexes && t.newCompositeIndexes.length) ||
@@ -721,8 +750,16 @@ class Migrations{
             if (!isNew(item)) MT.seedDataDown("down", item.name, item.newSeedData, seedConfig);
         });
 
+        // A foreign key goes before anything else changes, and comes after all of it: its parent may be new,
+        // and may have another type.
+        for (const { keyChanges } of tables) for (const { was, is } of keyChanges) {
+            for (const key of was) MT.dropForeignKey("up", key, !is.length);
+            for (const key of is) MT.dropForeignKey("down", key, !was.length);
+        }
+
         tables.forEach(function (item, _index) {
             const before = self.#columnsOf(item.old), after = self.#columnsOf(item.new);
+            const literalOf = (columns, column, side) => self.#columnLiteral({ ...columns.get(column), ...self.#ruleOf(item.keys[side], column) }, item.name);
             // (Whole-table create/drop is handled below via item.newTables /
             //  item.deletedColumns. The previous `if (item.old === null)` /
             //  `if (item.new === null)` branches here referenced an undefined
@@ -751,9 +788,10 @@ class Migrations{
             // for one whose name a new index takes, and over a column that gets another type or
             // length: MySQL has no index over a whole text(). The others stay until the new ones are there.
             const newNames = new Set([...item.newIndexes, ...item.newCompositeIndexes].map(indexInfo => indexInfo.indexName));
-            const retyped = (a, b) => !!a && !!b && (a.type !== b.type || (a.typeSize ?? null) !== (b.typeSize ?? null));
+            const retyped = (a, b) => !!a && !!b && isRetyped(a, b);
+            const columnsOf = ({ columns, columnName, where }) => [...(columns || [columnName]), ...[...before.keys()].filter(name => where && wordsOf(typeof where === 'string' ? where : JSON.stringify(where).replace(/"/g, ' ')).has(name.toLowerCase()))];
             const goesFirst = (indexInfo) => newNames.has(indexInfo.indexName)
-                || (indexInfo.columns || [indexInfo.columnName]).some(column => item.droppedColumns.includes(column) || retyped(before.get(column), after.get(column)));
+                || columnsOf(indexInfo).some(column => item.droppedColumns.includes(column) || retyped(before.get(column), after.get(column)));
             item.deletedIndexes.filter(goesFirst).forEach((indexInfo) => MT.dropIndex("up", indexInfo));
             item.deletedCompositeIndexes.filter(goesFirst).forEach((indexInfo) => MT.dropCompositeIndex("up", indexInfo));
 
@@ -771,22 +809,13 @@ class Migrations{
             // re-derived from a live snapshot↔entities diff at apply time and
             // silently no-op'd on any database whose diff was empty (snapshot
             // already advanced by the first DB migrated).
-            item.addedColumns.forEach((column) => MT.addColumn("up", self.#columnLiteral(after.get(column), item.name)));
-            item.droppedColumns.forEach((column) => MT.addColumn("down", self.#columnLiteral(before.get(column), item.name)));
+            item.addedColumns.forEach((column) => MT.addColumn("up", literalOf(after, column, 'is')));
+            item.droppedColumns.forEach((column) => MT.addColumn("down", literalOf(before, column, 'was')));
 
-            item.updatedColumns.forEach(function (column, _index) {
-                const field = column.table && column.table.name;
-                // A key that the class declares as well changes with that field, not with the relation.
-                if(!field || hasOwnColumn(item.new, field)){ return; }
-                // Only its rule.
-                if(Object.keys(column.changes).every(key => key === 'check' || key === 'checkName')){ return; }
-                const name = columnOf(item.new[field]);
-                // up applies the NEW definition, down restores the OLD one (EF's Down
-                // reverts the change rather than re-applying it).
-                if(before.has(name)){
-                    MT.alterColumn("up", self.#changedLiteral(after.get(name), item.name, before.get(name)));
-                    MT.alterColumn("down", self.#changedLiteral(before.get(name), item.name, after.get(name)));
-                }
+            // up applies the NEW definition, down restores the OLD one (EF's Down reverts the change rather than re-applying it).
+            item.alteredColumns.forEach((name) => {
+                MT.alterColumn("up", self.#changedLiteral(after.get(name), item.name, before.get(name)));
+                MT.alterColumn("down", self.#changedLiteral(before.get(name), item.name, after.get(name)));
             });
 
             self.#outOfOrder(item.droppedColumns, before).forEach((column) => MT.dropColumn("up", self.#columnLiteral(before.get(column), item.name)));
@@ -796,14 +825,6 @@ class Migrations{
                 if (is) MT.addCheck("up", is);
                 if (was) MT.addCheck("down", was);
             });
-
-            // A relation that comes or goes while its column stays: a foreign key on a table
-            // that exists is the developer's to change (SQLite cannot).
-            const hasKey = (column) => !!column.foreignTable && column.fkConstraint !== false;
-            for (const [column, now] of after) {
-                const was = before.get(column);
-                if (was && hasKey(was) !== hasKey(now)) MT.foreignKeyNote({ tableName: item.name, column, comes: hasKey(now) });
-            }
 
             item.newIndexes.forEach(function (indexInfo, _index) {
                 MT.createIndex("up", indexInfo);
@@ -823,13 +844,35 @@ class Migrations{
 
         });
 
+        for (const { keyChanges } of tables) for (const { was, is } of keyChanges) {
+            for (const key of is) MT.addForeignKey("up", key);
+            for (const key of was) MT.addForeignKey("down", key);
+        }
+
         seeded.forEach((item) => MT.seedData("up", item.name, item.newSeedData, currentEnv));
         // Children before parents: a table that others still point at cannot be dropped.
         const order = this.#parentsFirst(newSchema);
         tables.filter(isNew).sort((a, b) => order.indexOf(b.name) - order.indexOf(a.name))
             .forEach((item) => MT.dropTable("down", item.name));
 
-       return MT.get();
+        for (const name of this.classesGone(oldSchema, newSchema)) MT.classGone(name);
+
+        return MT.get();
+    }
+
+    /**
+     * The classes that are not in the context any more. Nobody but the developer knows what becomes of their
+     * tables: a class can move to another context of the same database, or get another name.
+     */
+    classesGone(oldSchema, newSchema){
+        const now = new Set((newSchema || []).map(entity => String(entity.__name).toLowerCase()));
+        return (oldSchema || []).map(entity => entity.__name).filter(name => !now.has(String(name).toLowerCase()));
+    }
+
+    /** What the parent's class says of deleting it, where the relation itself says nothing. */
+    #ruleOf(keys, column){
+        const key = keys.find(one => one.column === column);
+        return key && key.onDelete !== 'CASCADE' ? { onDelete: key.onDelete } : {};
     }
 
 }

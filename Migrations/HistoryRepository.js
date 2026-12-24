@@ -151,6 +151,39 @@ class HistoryRepository {
     getBeginIfExistsScript(_migrationId) { throw new Error('masterrecord: idempotent migration scripts are not supported by this provider.'); }
     getEndIfScript() { throw new Error('masterrecord: idempotent migration scripts are not supported by this provider.'); }
 
+    /** SQL that is true when a migration is recorded as applied, or as not applied. */
+    getAppliedCondition(migrationId, isApplied = true) {
+        return `${isApplied ? '' : 'NOT '}EXISTS (SELECT 1 FROM ${this.delimitIdentifier(this.tableName)} WHERE ${this.delimitIdentifier(this.migrationIdColumnName)} = ${generateSqlLiteral(migrationId)})`;
+    }
+
+    // ---- A run that stopped halfway --------------------------------------
+
+    /** Only there while a new database has some of its migrations: what the next run has to know of the tables that this one made. */
+    get runTableName() { return `${this.tableName}_run`; }
+
+    /** SQL that writes down what changed. @param {Map<string, string|null>} changes - By the name of a table; null for one that goes */
+    getSaveRunScript(changes) {
+        const table = this.delimitIdentifier(this.runTableName);
+        return [
+            `CREATE TABLE IF NOT EXISTS ${table} (name VARCHAR(190) NOT NULL PRIMARY KEY, state ${this.longText} NOT NULL)`,
+            ...[...changes].flatMap(([name, state]) => [
+                `DELETE FROM ${table} WHERE name = ${this.literal(name)}`,
+                ...(state === null ? [] : [`INSERT INTO ${table} (name, state) VALUES (${this.literal(name)}, ${this.literal(state)})`]),
+            ]),
+        ];
+    }
+
+    get dropRunScript() { return `DROP TABLE IF EXISTS ${this.delimitIdentifier(this.runTableName)}`; }
+
+    /** What getSaveRunScript() wrote, or null when no run stopped. */
+    async loadRun() {
+        if (!(await this.context._SQLEngine.tableExists(this.runTableName))) return null;
+        return new Map((await this._executeRows(`SELECT name, state FROM ${this.delimitIdentifier(this.runTableName)}`)).map(row => [row.name, row.state]));
+    }
+
+    literal(value) { return generateSqlLiteral(value); }
+    get longText() { return 'TEXT'; }
+
     /**
      * Add `product_version` to a history table created by an older masterrecord.
      * A nullable ADD COLUMN is safe on every supported engine and runs once.
@@ -213,10 +246,49 @@ class SqliteHistoryRepository extends HistoryRepository {
     }
     getBeginIfExistsScript(_migrationId) { return this.getBeginIfNotExistsScript(_migrationId); }
     getEndIfScript() { return this.getBeginIfNotExistsScript(''); }
+
+    /**
+     * One migration of a script. The sqlite3 shell goes on after an error, and SQLite then keeps what the
+     * other statements did. So this is one transaction, which goes back when a row is refused or when one of the
+     * `conditions` is not so at the end. The table of the step goes back with it, and without that the
+     * migration is not recorded.
+     *
+     * @param {string[]} statements - What the migration does
+     * @param {string} record - The statement that records it
+     * @param {string[]} conditions - SQL that has to be true after it
+     */
+    getStepScript(statements, record, conditions) {
+        const isPragma = (sql) => /^PRAGMA foreign_keys\s*=/i.test(sql);
+        // It has no effect inside a transaction.
+        const keys = (value) => (statements.some(isPragma) ? [`PRAGMA foreign_keys = ${value};`] : []);
+        const step = '_masterrecord_step (is_done INTEGER NOT NULL);';
+        const all = [`EXISTS (SELECT 1 FROM _masterrecord_step WHERE is_done = 0)`, ...conditions];
+        const checks = [];
+        for (let at = 0; at < all.length; at += 20) checks.push(`INSERT OR ROLLBACK INTO _masterrecord_step SELECT CASE WHEN ${all.slice(at, at + 20).join(' AND ')} THEN 1 END;`);
+        return [
+            ...keys('OFF'),
+            'BEGIN;',
+            `CREATE TEMP TABLE ${step}`,
+            'INSERT INTO _masterrecord_step VALUES (0);',
+            ...statements.filter(sql => !isPragma(sql)).flatMap(sql => {
+                const own = sql.replace(/^(INSERT|UPDATE)(?=\s+(?!OR\b))/i, '$1 OR ROLLBACK');
+                // After a refused row there is no transaction. This begins another one, whose table does not have the 0.
+                return own === sql ? [sql] : [own, 'SAVEPOINT masterrecord_step;', `CREATE TEMP TABLE IF NOT EXISTS ${step}`];
+            }),
+            ...checks,
+            /^DELETE/.test(record) ? record.replace(/;$/, ' AND EXISTS (SELECT 1 FROM _masterrecord_step WHERE is_done = 1);')
+                : record.replace(/ VALUES \((.*)\);$/s, ' SELECT $1 FROM _masterrecord_step WHERE is_done = 1 LIMIT 1;'),
+            'DROP TABLE _masterrecord_step;',
+            'COMMIT;',
+            ...keys('ON'),
+        ];
+    }
 }
 
-/** EF: SqlServerHistoryRepository, adapted to MySQL. */
 class MySqlHistoryRepository extends HistoryRepository {
+    get longText() { return 'LONGTEXT'; }
+    literal(value) { return generateSqlLiteral(value).replace(/\\/g, '\\\\'); }
+
     delimitIdentifier(name) { return `\`${String(name).replace(/`/g, '``')}\``; }
 
     get existsSql() {
@@ -256,6 +328,11 @@ class PostgresHistoryRepository extends HistoryRepository {
             + `WHERE ${this.delimitIdentifier(this.migrationIdColumnName)} = ${generateSqlLiteral(migrationId)}) THEN`;
     }
     getEndIfScript() { return `    END IF;\nEND $MR$;\n`; }
+
+    /** An error unless a migration is applied, or is not: psql goes on after one that failed. */
+    getRequireScript(migrationId, isApplied) {
+        return `DO $MR$ BEGIN IF NOT (${this.getAppliedCondition(migrationId, isApplied)}) THEN RAISE EXCEPTION 'masterrecord: % was not ${isApplied ? 'applied' : 'reverted'}, so what comes after it is not either', ${generateSqlLiteral(migrationId)}; END IF; END $MR$;`;
+    }
 }
 
 /** Resolve the history repository for a context's provider. */

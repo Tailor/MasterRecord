@@ -331,7 +331,9 @@ for (const eng of ENGINES) {
             await ctx.run('DELETE FROM [CpChild]');
             const row = await rowOf[kind](ctx, CpChild);
             for (const field of ['parent_id', 'mother']) {
-                assert.throws(() => { row[field] = ctx.CpParent.first(); }, /CpChild\.mother contains a Promise.*await/, field);
+                const read = ctx.CpParent.first();
+                assert.throws(() => { row[field] = read; }, /CpChild\.mother contains a Promise.*await/, field);
+                await read;
                 assert.throws(() => { row[field] = [named(CpParent, 'x')]; }, /CpChild\.mother must be a CpParent or its key, not an Array/, field);
                 assert.throws(() => { row[field] = new Date(); }, /CpChild\.mother must be a CpParent or its key, not a Date/, field);
             }

@@ -421,7 +421,10 @@ class MySQLEngine {
      */
     async getTableInfo(tableName) {
         try {
-            const sql = `SELECT COLUMN_NAME as name, COLUMN_DEFAULT as dflt_value, IS_NULLABLE as is_nullable, DATA_TYPE as data_type FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?`;
+            // `hidden` as PRAGMA table_xinfo says it: 2 for a computed column, 3 for one that is stored.
+            const sql = `SELECT COLUMN_NAME as name, COLUMN_DEFAULT as dflt_value, IS_NULLABLE as is_nullable, DATA_TYPE as data_type, COLUMN_KEY = 'PRI' as pk,
+                CASE WHEN EXTRA LIKE '%VIRTUAL GENERATED%' THEN 2 WHEN EXTRA LIKE '%STORED GENERATED%' THEN 3 ELSE 0 END as hidden
+                FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION`;
             const res = await this._runWithParams(sql, [tableName]);
             return res || [];
         } catch (err) {
@@ -429,10 +432,12 @@ class MySQLEngine {
         }
     }
 
-    /** Introspection: the foreign keys of a table that have one column, { name, column }. */
+    /** Introspection: the foreign keys of a table that have one column, { name, column, refTable, onDelete }. */
     async getForeignKeys(tableName) {
-        const sql = `SELECT CONSTRAINT_NAME as name, MIN(COLUMN_NAME) as col FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL GROUP BY CONSTRAINT_NAME HAVING COUNT(*) = 1`;
-        return (await this._runWithParams(sql, [tableName])).map(r => ({ name: r.name, column: r.col }));
+        const sql = `SELECT k.CONSTRAINT_NAME as name, MIN(k.COLUMN_NAME) as col, MIN(k.REFERENCED_TABLE_NAME) as refTable, MIN(r.DELETE_RULE) as onDelete
+            FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE k JOIN INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS r ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.TABLE_NAME = k.TABLE_NAME AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME
+            WHERE k.TABLE_SCHEMA = DATABASE() AND k.TABLE_NAME = ? AND k.REFERENCED_TABLE_NAME IS NOT NULL GROUP BY k.CONSTRAINT_NAME HAVING COUNT(*) = 1`;
+        return (await this._runWithParams(sql, [tableName])).map(r => ({ name: r.name, column: r.col, refTable: r.refTable, onDelete: r.onDelete }));
     }
 
     /**

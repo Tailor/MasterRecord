@@ -146,6 +146,11 @@ class migrationMySQLQuery {
         }
     }
 
+    /** A column as it stands in CREATE TABLE: its name, its type and what is said of it. */
+    columnDefinition(column){
+        return this.#columnMapping(column);
+    }
+
     // table is the altered field
     alterColumn( table){
       

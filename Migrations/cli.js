@@ -359,7 +359,9 @@ program.hook('preAction', () => {
 
         // Skip if no changes between snapshot schema and current entities
         const has = migration.hasChanges(contextSnapshot.schema || [], cleanEntities || [], seedData, contextSnapshot.seedData);
-        if(!has){
+        const gone = migration.classesGone(contextSnapshot.schema, cleanEntities);
+        if(gone.length) console.log(`${gone.join(', ')} ${gone.length === 1 ? 'is' : 'are'} not in this context any more. The migration has the call that drops ${gone.length === 1 ? 'the table' : 'the tables'}, in a comment.`);
+        if(!has && !gone.length){
           console.log(`No changes detected for ${path.basename(contextAbs)}. Skipping.`);
           return;
         }
@@ -867,6 +869,7 @@ program.hook('preAction', () => {
  .command('script <contextFileName>')
  .option('-o, --output <file>', 'write the SQL to a file instead of stdout')
  .option('--idempotent', 'guard each migration so the script can be run against any database (EF --idempotent)')
+ .option('--no-transactions', 'leave out the transaction around each migration, for a script that is run inside one (EF --no-transactions)')
  .description('Generate the SQL for pending migrations without applying them (for DBA review)')
  .action(async function(contextFileName, cmdOpts){
    let contextInstance = null;
@@ -891,12 +894,14 @@ program.hook('preAction', () => {
      const result = await scriptMigrator.generateScript(null, null, {
        appliedMigrations: applied,
        idempotent: !!(cmdOpts && cmdOpts.idempotent),
+       noTransactions: !!cmdOpts && cmdOpts.transactions === false,
      });
      const pendingCount = result.migrationsToApply.length;
      const out = [
        `-- masterrecord migration script for '${plan.contextFileName}'`,
        `-- generated ${new Date().toISOString()} — ${pendingCount} pending migration(s). This script was NOT applied.`,
        `-- It continues from what this database has now; the statements below are what update-database would execute.`,
+       ...(contextInstance.isSQLite ? ['-- Run it with: sqlite3 -bail <database file> < <this file>'] : contextInstance.isPostgres ? ['-- Run it with: psql -v ON_ERROR_STOP=1 -f <this file>'] : []),
        '',
        result.sql,
      ].join('\n');
@@ -1129,7 +1134,8 @@ program.hook('preAction', () => {
           // If no changes, skip with message
           const has = migration.hasChanges(cs.schema || [], cleanEntities || [], seedData, cs.seedData);
           if(!has){
-            console.log(`No changes detected for ${path.basename(contextAbs)}. Skipping.`);
+            const gone = migration.classesGone(cs.schema, cleanEntities);
+            console.log(`No changes detected for ${path.basename(contextAbs)}. Skipping.${gone.length ? ` ${gone.join(', ')} ${gone.length === 1 ? 'is' : 'are'} not in it any more: add-migration writes how to drop ${gone.length === 1 ? 'the table' : 'the tables'}.` : ''}`);
             continue;
           }
           const newEntity = migration.template(name, cs.schema, cleanEntities, seedData, seedConfig, null, cs.seedData);

@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { project } from './migrationProject.js';
+import { project, statementsOf } from './migrationProject.js';
 
 export const item = (fields, indexes = []) => ({
     GhItem: `class GhItem {
@@ -17,11 +17,6 @@ export const item = (fields, indexes = []) => ({
 });
 const TABLES = ['GhNote', 'GhItem', '_masterrecord_migrations'];
 
-/** The statements of a script. PostgreSQL takes it whole: a function in it has statements of its own. */
-const statementsOf = (eng, file) => {
-    const text = fs.readFileSync(file, 'utf8').split('\n').filter(l => l.trim() && !l.startsWith('--')).join('\n');
-    return eng.name === 'postgres' ? [text] : text.split(/;\s*\n/).map(s => s.trim().replace(/;$/, '')).filter(Boolean);
-};
 const family = (type) => (/int/i.test(type) ? 'integer' : /char|text/i.test(type) ? 'text' : type);
 
 /** A project with one table, and what a test asks of its database. */
@@ -38,6 +33,11 @@ export async function start(t, eng, models) {
             : Number((await db.query(eng.name === 'mysql'
                 ? "SELECT COUNT(*) AS n FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'GhItem' AND CONSTRAINT_TYPE = 'CHECK'"
                 : "SELECT COUNT(*) AS n FROM pg_constraint WHERE contype = 'c' AND conrelid = '\"GhItem\"'::regclass"))[0].n)),
+        /** How long a text may be; SQLite has no lengths. */
+        length: async (column) => {
+            const [row] = await db.query(`SELECT CHARACTER_MAXIMUM_LENGTH AS n FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'GhItem' AND COLUMN_NAME = '${column}' AND TABLE_SCHEMA = ${eng.name === 'mysql' ? 'DATABASE()' : 'CURRENT_SCHEMA()'}`);
+            return Number(row.n);
+        },
         insert: (row) => db.execute(`INSERT INTO ${q('GhItem')} (${Object.keys(row).map(q)}) VALUES (${Object.values(row).map(v => (typeof v === 'string' ? `'${v}'` : v))})`),
         rows: () => db.query(`SELECT * FROM ${q('GhItem')} ORDER BY ${q('id')}`),
         remove: (title) => db.execute(`DELETE FROM ${q('GhItem')} WHERE ${q('title')} = '${title}'`),
@@ -80,6 +80,7 @@ export async function change(t, eng, { before, after, was, is }) {
         for (const [column, type] of Object.entries(want.types || {})) assert.equal(types[column], type, `${when}: the type of ${column}`);
         for (const [column, value] of Object.entries(want.has || {})) assert.equal(typeof value === 'number' ? Number(rows[0][column]) : rows[0][column], value, `${when}: ${column}`);
         for (const [column, count] of Object.entries(want.uniques || {})) assert.equal(await p.uniques(column), count, `${when}: unique indexes of ${column}`);
+        if (eng.name !== 'sqlite') for (const [column, length] of Object.entries(want.lengths || {})) assert.equal(await p.length(column), length, `${when}: the length of ${column}`);
         if (want.columns) assert.deepEqual(await p.columns('GhItem'), want.columns, `${when}: the columns`);
         if (want.checks !== undefined) assert.equal(await p.checks(), want.checks, `${when}: the rules`);
         if (want.indexes) assert.deepEqual(await p.named(), want.indexes, `${when}: the indexes`);

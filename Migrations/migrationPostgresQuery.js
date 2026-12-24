@@ -147,8 +147,35 @@ class migrationPostgresQuery {
         }
     }
 
-    // table is the altered field
-    alterColumn(table){
+    /**
+     * SQL that makes a value of one type into one of another, also where PostgreSQL has no cast between the
+     * two. A text keeps to the plain form: a cast would cut a value that is too long for VARCHAR(n), where the
+     * plain form is an error.
+     *
+     * @param {string} value - SQL
+     * @param {string} from - Its type, as information_schema has it
+     * @param {string} to - The new one, as typeManager() has it
+     */
+    castOf(value, from, to){
+        const kind = (type) => (/^(smallint|integer|bigint|numeric|decimal|real|double|float)/i.test(type) ? 'number' : /^(character|varchar|text)/i.test(type) ? 'text' : String(type).toLowerCase());
+        const [old, now] = [kind(from), kind(to)];
+        const isJson = (one) => one === 'json' || one === 'jsonb';
+        if(old === now) return now === 'text' ? value : `${value}::${to}`;
+        if(old === 'bytea') return `convert_from(${value}, 'UTF8')${now === 'text' ? '' : `::${to}`}`;
+        if(now === 'bytea') return `convert_to(${value}::text, 'UTF8')`;
+        if(now === 'text') return value;
+        if(old === 'boolean' && now === 'number') return `${value}::integer::${to}`;
+        if(old === 'number' && now === 'boolean') return `(${value} <> 0)`;
+        if(isJson(now) && !isJson(old) && old !== 'text') return `to_json(${value})::${to}`;
+        // The value in it, not its text: "5" is 5.
+        if(isJson(old) && !isJson(now)) return `(${value} #>> '{}')::${to}`;
+        // No value of one is a value of the other, but a column can have none.
+        if(old === 'uuid' || now === 'uuid') return `${value}::text::${to}`;
+        return `${value}::${to}`;
+    }
+
+    /** table is the altered field; `from`: the type that the column has, when that is known. */
+    alterColumn(table, from = 'text'){
         if(table){
             // PostgreSQL uses different syntax for ALTER COLUMN
             // ALTER TABLE table_name ALTER COLUMN column_name TYPE new_type;
@@ -165,10 +192,9 @@ class migrationPostgresQuery {
             const statements = [];
 
             // Change type. PostgreSQL turns no text into another type unless told
-            // how. A text keeps the plain form: a cast would cut a value that is
-            // too long for VARCHAR(n), where the plain form is an error. A computed
-            // column is computed again, and takes no USING.
-            const using = col.computedSql || /^(VARCHAR|TEXT|BYTEA)/.test(type) ? '' : ` USING "${colName}"::${type}`;
+            // how. A computed column is computed again, and takes no USING.
+            const value = this.castOf(`"${colName}"`, from, type);
+            const using = col.computedSql || value === `"${colName}"` ? '' : ` USING ${value}`;
             statements.push(`ALTER TABLE "${tableName}" ALTER COLUMN "${colName}" TYPE ${type}${using}`);
 
             // Change nullability

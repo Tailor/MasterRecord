@@ -71,6 +71,12 @@ export function columnOf(col) {
     return (col.relationshipType === 'belongsTo' && col.foreignKey) ? col.foreignKey : col.name;
 }
 
+/** What a class says of a column, by the name that it has in the table. */
+export function fieldOf(entity, column) {
+    return Object.entries(entity || {}).find(([key, field]) => !key.startsWith('__') && field && typeof field === 'object' && !Array.isArray(field)
+        && !['hasOne', 'hasMany', 'hasManyThrough'].includes(field.type) && !hasOwnColumn(entity, key) && String(columnOf(field)).toLowerCase() === column.toLowerCase())?.[1] || {};
+}
+
 /**
  * Is this belongsTo field's foreign key declared as a column of the class too
  * (`user_id(db){ db.integer(); }` next to `User(db){ db.belongsTo('User'); }`)?

@@ -34,11 +34,11 @@ for (const eng of engines('unique-default')) {
         };
     };
     const table = (...columns) => async function up() { await this.createTable({ __name: 'UdItem', id, ...Object.fromEntries(columns.map(column => [column.name, column])) }); };
-    /** The migrations after the first one on a table with these rows, by the command and by the script. */
+    /** The migrations after the first one, which was the only one then, on a table with these rows: by the command and by the script. */
     const both = async (p, ups, rows, look) => {
         for (const how of ['the command', 'the script']) {
             await p.drop();
-            await runner(p.db, ups).migrate('Step1');
+            await runner(p.db, ups.slice(0, 1)).migrate();
             for (const row of rows) await p.insert(row);
             if (how === 'the command') await runner(p.db, ups).migrate(); else await runScript(p.db, await p.script(ups));
             await look(how);

@@ -7,6 +7,7 @@
  *   await this.renameColumn({ tableName: 'User', name: 'nick', newName: 'nickname' });
  *   await this.alterColumn({ tableName: 'User', name: 'age', type: 'integer', nullable: true });
  *   await this.dropCheck({ tableName: 'User', name: 'age', check: 'age > 0' });
+ *   await this.dropForeignKey({ tableName: 'Post', column: 'author_id' });
  * One with names from a variable is not, and what depends on it stays as it would be without it.
  */
 const TEXT = String.raw`"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|${'`'}(?:[^${'`'}\\]|\\[\s\S])*${'`'}`;
@@ -21,12 +22,13 @@ const codeOf = (up) => String(up ?? '').replace(COMMENTS, (all, text) => text ??
 
 /** What one of these calls does; null when it does not say all of it. */
 function changeOf(call, spec) {
-    const { tableName, name, newName, check, checkName } = Object.fromEntries([...spec.matchAll(PAIRS)]
+    const { tableName, name, newName, column, check, checkName } = Object.fromEntries([...spec.matchAll(PAIRS)]
         // A comma inside a text is not the end of a pair: a text goes with its own.
         .filter(([, , text]) => text !== undefined).map(([, key, text]) => [key, text.slice(1, -1).replace(/\\(.)/g, '$1')]));
     if (!tableName) return null;
     if (call === 'dropCheck') return check || checkName ? { call, tableName, check, checkName } : null;
     if (call === 'dropColumn' || call === 'alterColumn') return name ? { call, tableName, name } : null;
+    if (call === 'dropForeignKey') return column ? { call, tableName, name: column } : null;
     return call === 'renameColumn' && name && newName ? { call, tableName, name, newName } : null;
 }
 

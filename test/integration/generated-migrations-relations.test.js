@@ -10,13 +10,15 @@
  *     the foreign key still needed the column;
  *   - on MySQL a string() that became a text() failed when its index went in the same migration;
  *   - belongsTo().index() made an index over a column that does not exist.
+ *
+ * Until 1.61.0 a foreign key that came to a column, went from it or got another rule was left to the
+ * developer, with a comment in the migration or without one.
  */
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import path from 'node:path';
 import { engines } from './tables.js';
-import { project } from './migrationProject.js';
+import { project, statementsOf } from './migrationProject.js';
 import Database from 'better-sqlite3';
 import { sqliteForeignKeys, sqliteDropForeignKeys } from '../../Migrations/sqliteForeignKeys.js';
 
@@ -48,8 +50,7 @@ const CASCADE = 'author_id -> GrAuthor, CASCADE';
 
 /**
  * Each case: the models of the first migration, those of the second, and how the
- * table is before and after it. `row`: values that stay, there and back. `fresh`: the
- * table in a new database, where that is another one.
+ * table is before and after it. `row`: values that stay, there and back.
  */
 const CASES = {
     'a relation goes': {
@@ -88,25 +89,30 @@ const CASES = {
         was: { columns: ['code', 'id', 'kind', 'title'], indexes: ['idx_grbook_code(code)', 'ux_kind_code(kind,code)'], keys: [] },
         is: { columns: ['code', 'id', 'kind', 'title'], indexes: [], keys: [] },
     },
-    // The developer drops or adds the foreign key: the migration says so, and leaves it.
     'a relation goes, and its column stays': {
         before: book(`${AUTHOR} ${KEY}`), after: book(KEY), row: { author_id: 7 },
         was: { columns: ['author_id', 'id', 'title'], indexes: [], keys: [CASCADE] },
-        is: { columns: ['author_id', 'id', 'title'], indexes: [], keys: [CASCADE] },
-        fresh: { columns: ['author_id', 'id', 'title'], indexes: [], keys: [] },
-        says: /GrBook\.author_id stays, with its values\. .*take its foreign key away/,
+        is: { columns: ['author_id', 'id', 'title'], indexes: [], keys: [] },
     },
     'a relation comes to a column that is there': {
         before: book(KEY), after: book(`${KEY} ${AUTHOR}`), row: { author_id: 7 },
         was: { columns: ['author_id', 'id', 'title'], indexes: [], keys: [] },
+        is: { columns: ['author_id', 'id', 'title'], indexes: [], keys: [CASCADE] },
+    },
+    'a relation gets another rule': {
+        before: book(AUTHOR), after: book(AUTHOR.replace(';', `.onDelete('restrict');`)), row: { author_id: 7 },
+        was: { columns: ['author_id', 'id', 'title'], indexes: [], keys: [CASCADE] },
+        is: { columns: ['author_id', 'id', 'title'], indexes: [], keys: ['author_id -> GrAuthor, RESTRICT'] },
+    },
+    'a relation keeps its column, without a foreign key': {
+        before: book(AUTHOR), after: book(AUTHOR.replace(';', '.excludeForeignKeyFromMigrations();')), row: { author_id: 7 },
+        was: { columns: ['author_id', 'id', 'title'], indexes: [], keys: [CASCADE] },
         is: { columns: ['author_id', 'id', 'title'], indexes: [], keys: [] },
-        fresh: { columns: ['author_id', 'id', 'title'], indexes: [], keys: [CASCADE] },
-        says: /GrBook\.author_id stays, with its values\. .*add a foreign key to it/,
     },
     'a relation gets another name': {
-        before: book(AUTHOR), after: book(AUTHOR.replace('Author(', 'Writer(')), row: { author_id: 7 },
+        before: book(AUTHOR), after: book(`${AUTHOR.replace('Author(', 'Writer(')} pages(db){db.integer().nullable();}`), row: { author_id: 7 },
         was: { columns: ['author_id', 'id', 'title'], indexes: [], keys: [CASCADE] },
-        is: { columns: ['author_id', 'id', 'title'], indexes: [], keys: [CASCADE] },
+        is: { columns: ['author_id', 'id', 'pages', 'title'], indexes: [], keys: [CASCADE] },
     },
     'a relation gets an index': {
         before: book(AUTHOR), after: book(AUTHOR.replace(';', '.index();')),
@@ -125,11 +131,9 @@ const CASES = {
     },
 };
 
-const statementsOf = (file) => fs.readFileSync(file, 'utf8').split('\n').filter(l => l.trim() && !l.startsWith('--')).join('\n').split(/;\s*\n/).map(s => s.trim().replace(/;$/, '')).filter(Boolean);
-
 // One after the other on an engine, which has one database here; the engines side by side.
 describe('a generated migration that changes a relation or an index', { concurrency: true }, () => { for (const eng of engines('generated-migrations-relations')) {
-    describe(eng.name, { ...eng.opts, concurrency: 1 }, () => { for (const [name, { before, after, was, is, row, fresh = is, says }] of Object.entries(CASES)) {
+    describe(eng.name, { ...eng.opts, concurrency: 1 }, () => { for (const [name, { before, after, was, is, row }] of Object.entries(CASES)) {
         test(name, async (t) => {
             const p = await project(t, eng, ['GrBook', 'GrAuthor'], before);
             const state = async () => ({ columns: await p.columns('GrBook'), indexes: await named(p.db, 'GrBook'), keys: await foreignKeys(eng, p.db, 'GrBook') });
@@ -145,10 +149,9 @@ describe('a generated migration that changes a relation or an index', { concurre
 
             p.write(after);
             await p.run(['add-migration', 'Two', 'rowContext']);
-            if (says) assert.match(fs.readFileSync(path.join(p.folder, p.files()[1]), 'utf8'), says);
             const file = path.join(p.dir, 'two.sql');
             await p.run(['script', 'rowContext', '-o', file]);
-            for (const statement of statementsOf(file)) await p.db.execute(statement);
+            for (const statement of statementsOf(eng, file)) await p.db.execute(statement);
             assert.deepEqual(await state(), is, 'the script');
             assert.deepEqual(await rows(), kept, 'the row, after the script');
             await p.run(['update-database-down', 'rowContext']);
@@ -161,7 +164,7 @@ describe('a generated migration that changes a relation or an index', { concurre
             // A new database gets both, one after the other.
             for (const table of ['GrBook', 'GrAuthor', '_masterrecord_migrations']) await p.db.execute(`DROP TABLE ${eng.quote(table)}`);
             await p.run(['update-database', 'rowContext']);
-            assert.deepEqual(await state(), fresh, 'a new database');
+            assert.deepEqual(await state(), is, 'a new database');
         });
     } });
 } });
