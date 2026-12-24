@@ -54,7 +54,7 @@ test('groupBy + aggregate: count/sum/avg/min/max per group, filters + where appl
 
     // Misuse is loud
     assert.throws(() => ctx.Sale.groupBy('o => o.nope'), /is not a column of Sale/);
-    await assert.rejects(() => ctx.Sale.aggregate({ n: 'count' }), /must follow groupBy\(\)/);
+    assert.deepEqual(await ctx.Sale.ignoreQueryFilters().aggregate({ n: 'count' }), { n: 6 }, 'without groups: one object (1.62.0)');
     await assert.rejects(() => ctx.Sale.groupBy('status').aggregate({ x: ['median', 'amount'] }), /unknown aggregate 'median'/);
     await assert.rejects(() => ctx.Sale.groupBy('status').aggregate({ n: 'count' }, { having: { zzz: ['>', 1] } }), /unknown aggregate 'zzz'/);
 });

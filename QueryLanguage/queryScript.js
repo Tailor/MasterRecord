@@ -2,7 +2,7 @@
 
 import tools from '../Tools.js';
 import QueryParameters from './queryParameters.js';
-import { parseArithmetic } from './arithSql.js';
+import { parseArithmetic, columnsIn } from './arithSql.js';
 import { spellOperators, collapseSpaces, readConditions } from './conditionTree.js';
 import { ownPending } from './pendingSubqueries.js';
 import { assertLiteral, splitValues } from './literalSql.js';
@@ -89,6 +89,17 @@ class queryScript{
 
     where(text, entityName){
         this.buildScript(text, "where", this.script, entityName);
+        return this.script;
+    }
+
+    /** A condition that is a subquery of its own, EXISTS (token); `negate`: NOT EXISTS. */
+    exists(token, negate, entityName){
+        const { entity } = this.script.entityMap.find(m => m.name === entityName);
+        const condition = { entity, [entityName]: { query: { inside: '', entity, expressions: [{ field: '', func: 'EXISTS', arg: token, negate }] } } };
+        this.script.parentName = entityName;
+        // The first condition is the where(), as in __addCondition().
+        if(this.script.where) this.script.and.push(condition);
+        else this.script.where = condition;
         return this.script;
     }
 
@@ -283,6 +294,9 @@ class queryScript{
             if (close < 0) break;
             const query = text.slice(open + 1, close);
             const column = /[\w$]+$/.exec(text.slice(0, m.index));
+            if (!column && this.isFunction(fName)) {
+                throw new Error(`masterrecord: cannot read '${text.slice(0, m.index).split(/&&|\|\||=>/).pop().trim()}.${fName}(…)'. .${fName}() goes on a column: write the condition for each column, joined with ||.`);
+            }
             items.push({ name: fName, query: query, inside: query, parentFeild: column ? column[0] : "", input: text });
             // keep the dot: `x.k.func`
             text = text.slice(0, m.index + 1) + 'func' + text.slice(close + 1);
@@ -404,10 +418,10 @@ class queryScript{
         // Arithmetic (`b.used + b.held + $$ <= b.limit`) or a value on the
         // left (`$$ > b.used`). Throws for a condition it cannot read,
         // which the pattern below would otherwise cut short silently.
-        const arith = parseArithmetic(segment, entity);
+        const arith = parseArithmetic(segment, entity, this.quoted);
         if(arith){
             if(negate) arith.negate = true;
-            const col = arith.left.concat(arith.right).find(t => t.column);
+            const col = columnsIn(arith.left.concat(arith.right))[0];
             return { field: col ? col.column : 'id', func: 'arith', arg: undefined, arith };
         }
         const match = segment.match(exprPartRegExp);

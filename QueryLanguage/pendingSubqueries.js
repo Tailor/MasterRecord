@@ -11,9 +11,9 @@ import { onOneLine, outsideTexts } from './literalSql.js';
 
 const PENDING = Symbol('masterrecord.pendingSubqueries');
 
-/** Keep `sub` ({ script, entity, context }) for `token` of `script`. */
-export function keepSubquery(script, token, sub){
-    (script[PENDING] ||= []).push({ token, ...sub });
+/** Keep a subquery for `token` of `script`: `write(engine)` gives its { query, params }. */
+export function keepSubquery(script, token, write){
+    (script[PENDING] ||= []).push({ token, write });
 }
 
 /** Give `script`, a copy of another, a list of its own: writing the subqueries of one leaves the other's to write. */
@@ -26,9 +26,8 @@ export function ownPending(script){
 export function writeSubqueries(script, engine){
     const list = script && script[PENDING];
     if(!list || !list.length) return;
-    for(const { token, script: inner, entity, context } of list.splice(0)){
-        writeSubqueries(inner, engine);
-        const { query, params } = engine.buildQuery(inner, entity, context);
+    for(const { token, write } of list.splice(0)){
+        const { query, params } = write(engine);
         script.subqueries[token] = moveParameters(query, params, script.parameters);
     }
 }

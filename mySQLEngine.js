@@ -1,18 +1,18 @@
 // Version 1.0.0 - Complete MySQL implementation with mysql2/promise
 import { setClause } from './QueryLanguage/setterOps.js';
+import { placed } from './QueryLanguage/rowValue.js';
 import { isLikeFunc, likeSql } from './QueryLanguage/likeSql.js';
-import { arithSql } from './QueryLanguage/arithSql.js';
+import { arithSql, fieldOf } from './QueryLanguage/arithSql.js';
 import { aliasSql } from './QueryLanguage/aliasSql.js';
 import { groupSql } from './QueryLanguage/conditionTree.js';
 import { booleanSql, listSql, textSql } from './QueryLanguage/literalSql.js';
 import { hasTake } from './QueryLanguage/queryScript.js';
-import { aggregateSql } from './QueryLanguage/aggregateSql.js';
-import { orderTerm } from './QueryLanguage/orderSql.js';
+import { orderBySql } from './QueryLanguage/orderSql.js';
 import tools from './Tools.js';
 import crypto from 'node:crypto';
 import FieldTransformer from './Entity/fieldTransformer.js';
 import { columnForm } from './Entity/storedValue.js';
-import { logCommand } from './logging.js';
+import { logCommand, warnConversion } from './logging.js';
 import { checkFault } from './faults.js';
 import { isInside } from './transactionFlow.js';
 import { filterSql, ownParams, isRanked } from './QueryLanguage/filterSql.js';
@@ -118,7 +118,12 @@ class MySQLEngine {
         const whereParams = ownParams(query);
         const whereSql = filterSql(this, query, entity, whereParams);
         const setParams = [];
-        const setSql = setClause(setters, (c) => `\`${c}\``, (v) => { setParams.push(v); return '?'; });
+        const setSql = setClause(setters, {
+            db: 'mysql',
+            quote: (c) => `\`${c}\``,
+            place: (v) => { setParams.push(v); return '?'; },
+            write: (v) => placed(v.write(this, alias), setParams, 'mysql'),
+        });
         const sql = `UPDATE \`${entity.__name}\` AS ${alias} SET ${setSql} ${whereSql}`;
         return this.affectedRows(await this._runWithParams(sql, [...setParams, ...whereParams]));
     }
@@ -133,36 +138,8 @@ class MySQLEngine {
         return this.affectedRows(await this._runWithParams(sql, whereParams));
     }
 
-    /** Scalar aggregate over the query's rows (EF Sum/Average/Min/Max): fn in SUM|AVG|MIN|MAX. */
     /** Run a SELECT and return its rows as plain objects (joins, see QueryLanguage/joinQuery.js). */
     async selectRows(sql, params = []){
-        const rows = await this._runWithParams(sql, params);
-        return Array.isArray(rows) ? rows : [];
-    }
-
-    /** EF GroupBy + aggregates (see SQLite engine for the contract). */
-    async getGrouped(queryObject, entity, groups, aggs, having, orderBy){
-        const q = queryObject.script;
-        const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
-        const qi = (n) => this._qi(n);
-        const col = (c) => `${alias}.${qi(c)}`;
-        const of = (a) => (c) => this._averaged(col(c), a.fn, entity[c]);
-        const selParams = [];
-        const selPlace = (v) => { selParams.push(v); return '?'; };
-        const sel = [
-            ...groups.map(g => `${alias}.${qi(g.column)} AS ${qi(g.column)}`),
-            ...aggs.map(a => `${aggregateSql(a, col, selPlace, of(a))} AS ${qi(a.alias)}`),
-        ].join(', ');
-        const params = [...selParams, ...(q.parameters ? q.parameters.getParams() : [])];
-        const place = (v) => { params.push(v); return '?'; };
-        let sql = `SELECT ${sel} ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)} GROUP BY ${groups.map(g => `${alias}.${qi(g.column)}`).join(', ')}`;
-        if (having && having.length) {
-            sql += ' HAVING ' + having.map(h => { const e = aggregateSql(h.agg, col, place, of(h.agg)); return `${e} ${h.op} ${place(h.value)}`; }).join(' AND ');
-        }
-        sql += (orderBy && orderBy.length) ? ` ORDER BY ${orderBy.map(o => `${qi(o.name)}${o.desc ? ' DESC' : ' ASC'}`).join(', ')}` : ` ORDER BY ${groups.map(g => qi(g.column)).join(', ')}`;
-        const lim = typeof this.buildLimit === 'function' ? this.buildLimit(q) : (typeof this.buildTake === 'function' ? this.buildTake(q) : '');
-        const off = typeof this.buildSkip === 'function' ? this.buildSkip(q) : '';
-        sql += ` ${lim} ${off}`;
         const rows = await this._runWithParams(sql, params);
         return Array.isArray(rows) ? rows : [];
     }
@@ -187,7 +164,7 @@ class MySQLEngine {
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
         const col = `${alias}.\`${column}\``;
         const params = ownParams(q);
-        const sql = `SELECT LENGTH(${col}) AS size, SUBSTRING(${col}, ${start + 1}, ${length}) AS bytes ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)} ${this.buildOrderBy(q, entity)} LIMIT 1`;
+        const sql = `SELECT LENGTH(${col}) AS size, SUBSTRING(${col}, ${start + 1}, ${length}) AS bytes ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)} ${this.buildOrderBy(q, entity, params)} LIMIT 1`;
         const rows = await this._runWithParams(sql, params);
         return rows && rows[0] ? rows[0] : null;
     }
@@ -468,7 +445,7 @@ class MySQLEngine {
             select: this.buildSelect(query, entity),
             from: this.buildFrom(query, entity),
             where: filterSql(this, query, entity, params),
-            orderBy: this.buildOrderBy(query, entity),
+            orderBy: this.buildOrderBy(query, entity, params),
             take: this.buildTake(query),
             skip: this.buildSkip(query)
         };
@@ -495,39 +472,10 @@ class MySQLEngine {
     /**
      * Build ORDER BY clause from query.orderBy or query.orderByDesc.
      * Both are objects shaped like `{ selectFields: ['col1', 'col2'], ... }`
-     * (see QueryLanguage/queryScript.js buildScript()).
+     * (see QueryLanguage/queryScript.js buildScript() and QueryLanguage/orderSql.js).
      */
-    buildOrderBy(query, entity) {
-        let orderByType = "ASC";
-        let orderByEntity = query.orderBy;
-        if (orderByEntity === false || orderByEntity === undefined) {
-            orderByType = "DESC";
-            orderByEntity = query.orderByDesc;
-        }
-
-        // Security: Validate field exists in entity before interpolating into SQL.
-        if (entity && orderByEntity && orderByEntity.selectFields) {
-            for (const item in orderByEntity.selectFields) {
-                const field = orderByEntity.selectFields[item];
-                if (!entity[field]) {
-                    throw new Error(`Invalid ORDER BY field: ${field} not found in ${entity.__name || 'entity'}`);
-                }
-            }
-        }
-
-        const entityAlias = this.getEntity(query.parentName, query.entityMap);
-        const fieldList = [];
-        for (const item in (orderByEntity ? orderByEntity.selectFields : {})) {
-            fieldList.push(orderTerm(`${entityAlias}.\`${orderByEntity.selectFields[item]}\``, orderByType === 'DESC', query.orderNulls, 'mysql'));
-        }
-        let out = fieldList.length ? `ORDER BY ${fieldList.join(', ')}` : "";
-        // thenBy / thenByDescending (EF ThenBy)
-        const thenBy = Array.isArray(query.thenBy) ? query.thenBy : [];
-        if (thenBy.length) {
-            const extra = thenBy.map(t => orderTerm(`${entityAlias}.\`${t.field}\``, t.dir === 'DESC', t.nulls, 'mysql'));
-            out = out ? `${out}, ${extra.join(', ')}` : `ORDER BY ${extra.join(', ')}`;
-        }
-        return out;
+    buildOrderBy(query, entity, params) {
+        return orderBySql(this, query, entity, params, 'mysql');
     }
 
     buildTake(query) {
@@ -663,6 +611,7 @@ class MySQLEngine {
             // Preserve case for column-name emission — `.toLowerCase()` used
             // to turn `updatedAt` into `updatedat`, which doesn't match a
             // case-sensitive backtick-quoted column on Linux MySQL.
+            if (expr.func === 'EXISTS') return `${expr.negate ? 'NOT ' : ''}EXISTS (${$that._withSubqueries(expr.arg, query)})`;
             let field = expr.field;
             let ent = entityAlias;
             const nav = mainQuery[navKey(field)];
@@ -691,7 +640,7 @@ class MySQLEngine {
             }
             if(expr.func === 'arith' && expr.arith){
                 // b.used + b.held + $$ <= b.limit: arithmetic over this row's columns.
-                const sql = arithSql(expr.arith, (c) => `${ent}.${$that._qi(c)}`);
+                const sql = arithSql(expr.arith, { db: 'mysql', column: (t) => ({ sql: `${ent}.${$that._qi(t.column)}`, def: fieldOf(mainQuery, t.column) }), param: (p) => p });
                 return expr.arith.negate ? `NOT (${sql})` : sql;
             }
             if(expr.argColumn){
@@ -1058,11 +1007,11 @@ class MySQLEngine {
                     if (isNaN(parsed)) {
                         throw new Error(`Type mismatch for ${entityName}.${fieldName}: Expected integer, got string "${value}" which cannot be converted to a number`);
                     }
-                    console.warn(`⚠️  Field ${entityName}.${fieldName}: Auto-converting string "${value}" to integer ${parsed}`);
+                    warnConversion(`${entityName}.${fieldName}`, 'string', 'integer');
                     return parsed;
                 }
                 if (actualType === 'boolean') {
-                    console.warn(`⚠️  Field ${entityName}.${fieldName}: Auto-converting boolean ${value} to integer ${value ? 1 : 0}`);
+                    warnConversion(`${entityName}.${fieldName}`, 'boolean', 'integer');
                     return value ? 1 : 0;
                 }
                 if (actualType === 'bigint') return value;
@@ -1073,7 +1022,7 @@ class MySQLEngine {
                     return value;
                 }
                 if (['number', 'boolean', 'bigint'].includes(actualType)) {
-                    console.warn(`⚠️  Field ${entityName}.${fieldName}: Auto-converting ${actualType} ${value} to string "${String(value)}"`);
+                    warnConversion(`${entityName}.${fieldName}`, actualType, 'string');
                     return String(value);
                 }
                 throw new Error(`Type mismatch for ${entityName}.${fieldName}: Expected string, got ${actualType} with value ${tools.preview(value)}`);
@@ -1197,7 +1146,7 @@ class MySQLEngine {
         const conn = await this.pool.getConnection();
         try {
             if(level){ await conn.query(`SET TRANSACTION ISOLATION LEVEL ${level}`); }
-            await conn.beginTransaction();
+            await conn.query(options.readOnly ? 'START TRANSACTION READ ONLY' : 'START TRANSACTION');
         } catch (e) {
             conn.release();
             throw e;
@@ -1238,15 +1187,13 @@ class MySQLEngine {
      * `timeoutSeconds`, then throws.
      */
     async advisoryLock(name, timeoutSeconds = 60){
-        if(!this.inTransaction()){ throw new Error('masterrecord: advisoryLock() holds the lock until the transaction ends; call it inside ctx.transaction(...).'); }
         // MySQL lock names are at most 64 characters: hash longer ones.
         const key = name.length <= 64 ? name : 'mr:' + crypto.createHash('sha256').update(name).digest('hex').slice(0, 60);
         const { conn } = this._txn;
         const [rows] = await conn.query('SELECT GET_LOCK(?, ?) AS got', [key, timeoutSeconds]);
-        if(!rows || !rows[0] || Number(rows[0].got) !== 1){
-            throw new Error(`masterrecord: advisoryLock('${name}') timed out after ${timeoutSeconds}s.`);
-        }
+        if(!rows || !rows[0] || Number(rows[0].got) !== 1) return false;
         (conn.__mrAdvisoryLocks ||= []).push(key);
+        return true;
     }
 
     async _releaseAdvisoryLocks(conn){

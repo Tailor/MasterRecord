@@ -10,6 +10,7 @@ import { CONFIG_OF, triggerName } from '../QueryLanguage/postgresSearch.js';
 import { hasDefaultOf } from './liveDefault.js';
 import { advanceSequence } from '../QueryLanguage/postgresSequence.js';
 import { _poolKey } from '../context.js';
+import { assertDatabaseName } from './RelationalDatabaseCreator.js';
 import { wordsOf, mysqlColumnLine, mysqlDefinitionWithType, normalizeDropNotNullSpec, sqliteDropNotNull, mysqlDropNotNull, postgresDropNotNull } from './dropNotNull.js';
 import { checkClause, columnOf, defaultClause, fieldOf, fillEmpty, hasOwnColumn, sqliteCannotAdd } from './ddlClauses.js';
 import { TEMP, sqliteTable, withColumn, withChangedColumn, rebuildStatements, runRebuild, scriptStatements, isUniqueIn, withoutColumn } from './sqliteRebuild.js';
@@ -67,36 +68,29 @@ class schema{
     /**
      * Create MySQL database using stored config (no existing connection needed).
      * Used when the initial connection fails because the database doesn't exist.
+     * Throws when the server refuses it.
      */
     async _createDatabaseFromConfig(){
+        const config = this.context._dbConfig;
+        if(!config || !config.database){ return; }
+        const dbName = assertDatabaseName(config.database);
+        // Connect without specifying database
+        const adminConfig = { ...config };
+        delete adminConfig.database;
+        delete adminConfig.type;
+        const admin = new MySQLAsyncClient(adminConfig);
+        await admin.connect();
         try{
-            const config = this.context._dbConfig;
-            if(!config || !config.database){ return; }
-            const dbName = config.database;
-            // Validate database name
-            if(!/^[a-zA-Z0-9_-]+$/.test(dbName)){
-                throw new Error(`Invalid database name: ${dbName}. Only alphanumeric characters, underscores, and hyphens are allowed.`);
-            }
-            // Connect without specifying database
-            const adminConfig = { ...config };
-            delete adminConfig.database;
-            delete adminConfig.type;
-            const admin = new MySQLAsyncClient(adminConfig);
-            await admin.connect();
             const pool = admin.getPool();
-            if(!pool){ return; }
-            // Check and create
             const [rows] = await pool.execute(`SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ?`, [dbName]);
-            const exists = Array.isArray(rows) && rows.length > 0;
-            if(!exists){
-                await pool.execute(`CREATE DATABASE \`${dbName}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
+            if(!rows.length){
+                await pool.execute(`CREATE DATABASE IF NOT EXISTS \`${dbName}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
                 console.log(`[MySQL] Created database '${dbName}'`);
             }
+        }finally{
             await admin.close();
-            this._dbEnsured = true;
-        }catch(err){
-            console.error('[MySQL] Failed to create database:', err.message);
         }
+        this._dbEnsured = true;
     }
 
     /**
@@ -143,38 +137,35 @@ class schema{
     /**
      * Create PostgreSQL database using stored config (no existing connection needed).
      * Used when the initial connection fails because the database doesn't exist.
+     * Throws when the server refuses it.
      */
     async _createPostgresDatabaseFromConfig(){
+        const config = this.context._dbConfig;
+        if(!config || !config.database){ return; }
+        const dbName = assertDatabaseName(config.database);
+        // Connect to default 'postgres' database to run CREATE DATABASE
+        const adminPool = new Pool({
+            host: config.host || 'localhost',
+            port: config.port || 5432,
+            user: config.user,
+            password: config.password || undefined,
+            database: 'postgres',
+            ssl: config.ssl || false
+        });
         try{
-            const config = this.context._dbConfig;
-            if(!config || !config.database){ return; }
-            const dbName = config.database;
-            // Validate database name
-            if(!/^[a-zA-Z0-9_-]+$/.test(dbName)){
-                throw new Error(`Invalid database name: ${dbName}. Only alphanumeric characters, underscores, and hyphens are allowed.`);
-            }
-            // Connect to default 'postgres' database to run CREATE DATABASE
-            const adminConfig = {
-                host: config.host || 'localhost',
-                port: config.port || 5432,
-                user: config.user,
-                password: config.password,
-                database: 'postgres',
-                ssl: config.ssl || false
-            };
-            const adminPool = new Pool(adminConfig);
-            // Check if database exists
             const result = await adminPool.query(`SELECT 1 FROM pg_database WHERE datname = $1`, [dbName]);
             if(result.rows.length === 0){
                 // CREATE DATABASE cannot use parameterized queries, but name is validated above
-                await adminPool.query(`CREATE DATABASE "${dbName}" ENCODING 'UTF8'`);
-                console.log(`[PostgreSQL] Created database '${dbName}'`);
+                await adminPool.query(`CREATE DATABASE "${dbName}" ENCODING 'UTF8'`).then(
+                    () => console.log(`[PostgreSQL] Created database '${dbName}'`),
+                    // Another process made it meanwhile.
+                    (error) => { if(error.code !== '42P04' && error.code !== '23505') throw error; },
+                );
             }
+        }finally{
             await adminPool.end();
-            this._dbEnsured = true;
-        }catch(err){
-            console.error('[PostgreSQL] Failed to create database:', err.message);
         }
+        this._dbEnsured = true;
     }
 
     /**
@@ -718,9 +709,12 @@ class schema{
         }
     }
 
-    /** Create the database the context names, when the server does not have it. SQLite has nothing to create: its file is made on open. */
+    /**
+     * Create the database the context names, when the server does not have it, and connect to it. Throws when the server refuses
+     * (until 1.62.0 that was only a line in the log). SQLite has nothing to create: its file is made on open.
+     */
     async createDatabase(){
-        return this.context && this.context.isPostgres ? this._createPostgresDatabaseFromConfig() : this._createDatabaseFromConfig();
+        await this._ensureReady();
     }
 
     // Alias for consistency with user expectation

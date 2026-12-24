@@ -731,7 +731,7 @@ export class PlannedSchema {
     }
 }
 
-const NOTHING = { get: null, all: [], getCount: { count: 0 }, getGrouped: [], getAggregate: null, getByteSlice: null };
+const NOTHING = { get: null, all: [], getCount: { count: 0 }, getAggregate: null, getByteSlice: null };
 
 /**
  * An engine for a migration that is written down and not run. Every statement
@@ -766,7 +766,11 @@ function plannedEngine(plan, engine, write) {
         planned._runWithParams = async (sql, params, options) => (onlyReads(sql, plan.dialect) ? engine._runWithParams(sql, params, options) : put(sql, params));
     }
     planned.affectedRows = () => 1;
-    for (const name of ['executeUpdate', 'executeDelete']) planned[name] = async (...args) => { await engine[name].apply(planned, args); return 0; };
+    planned._runReturning = (sql, params) => { put(sql, params); return []; };
+    planned.selectRows = async (sql, ...more) => (await plan.readsNew(sql) ? [] : engine.selectRows(sql, ...more));
+    // Nothing is changed yet, so no row was reached: 0, and no rows for { returning }, their last argument.
+    planned.executeUpdate = async (query, entity, setters, returning) => { await engine.executeUpdate.call(planned, query, entity, setters, returning); return returning ? [] : 0; };
+    planned.executeDelete = async (query, entity, returning) => { await engine.executeDelete.call(planned, query, entity, returning); return returning ? [] : 0; };
     const refuseUnknownKey = (row) => {
         const key = tools.getPrimaryKeyObject(row.__entity);
         const value = key ? tools.dataValue(row, key) : null;

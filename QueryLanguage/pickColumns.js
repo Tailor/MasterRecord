@@ -109,3 +109,18 @@ export function pickValue(value, part, def, entityName, field){
     if(def.type === 'boolean') return value === true || value === 1 || value === '1' || value === 't' || value === 'true';
     return value;
 }
+
+/** Every column of a table, as pick() would name it: [{ name, column, field, part }]. */
+export function allColumns(entity){
+    const out = [];
+    for(const field of Object.keys(entity)){
+        if(field.startsWith('_')) continue;
+        const def = entity[field];
+        if(!def || typeof def !== 'object' || def.lifecycle === true) continue;
+        if(def.type === 'hasMany' || def.type === 'hasOne' || def.type === 'hasManyThrough') continue;
+        const column = (def.relationshipType === 'belongsTo' && def.foreignKey) ? def.foreignKey : def.name;
+        if(!column || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(column)) continue;
+        out.push({ name: column, column, field, part: null });
+    }
+    return out;
+}

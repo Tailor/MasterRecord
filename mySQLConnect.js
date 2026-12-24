@@ -1,6 +1,20 @@
 // Version 1.0.0 - MySQL async connection manager using mysql2/promise
 import mysql from 'mysql2/promise';
 
+/** Let the process end while the pool has nothing to do: a connection that nobody uses, and its timer, do not keep it. */
+function endsWhenIdle(pool) {
+    pool.on('release', (connection) => connection.stream.unref());
+    pool.on('acquire', (connection) => connection.stream.ref());
+    // The driver looks for idle connections each second, with a new timer each time.
+    let timer = pool.pool._removeIdleTimeoutConnectionsTimer;
+    timer?.unref();
+    Object.defineProperty(pool.pool, '_removeIdleTimeoutConnectionsTimer', {
+        configurable: true,
+        get: () => timer,
+        set: (next) => { timer = next; timer?.unref(); },
+    });
+}
+
 class MySQLAsyncClient {
     constructor(config) {
         this.config = {
@@ -34,7 +48,8 @@ class MySQLAsyncClient {
 
     async connect() {
         try {
-            this.pool = await mysql.createPool(this.config);
+            this.pool = mysql.createPool(this.config);
+            endsWhenIdle(this.pool);
             // Test connection
             const connection = await this.pool.getConnection();
             console.log('[MySQL] Connection pool initialized successfully');

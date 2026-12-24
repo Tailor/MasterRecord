@@ -9,6 +9,7 @@ import { createHistoryRepository } from './HistoryRepository.js';
 import Migrator from './Migrator.js';
 import HistoryRow from './HistoryRow.js';
 import { expressionsOf } from './indexKeys.js';
+import { quoteName } from '../QueryLanguage/aliasSql.js';
 
 const require = createRequire(import.meta.url);
 let PRODUCT_VERSION = null;
@@ -114,6 +115,15 @@ class DatabaseFacade {
     async hasTables() {
         await this._ready();
         return this.databaseCreator.hasTables();
+    }
+
+    /**
+     * Is there a database of this name on the server, or this file? (EF: IRelationalDatabaseCreator.Exists, 1.62.0)
+     * Throws when the server cannot be asked; canConnect() says false then.
+     */
+    async databaseExists() {
+        await this._ready();
+        return this.databaseCreator.exists();
     }
 
     /** Is the database reachable? (EF: CanConnect) */
@@ -603,20 +613,89 @@ class DatabaseFacade {
      * ctx.transaction(...). SQLite needs none: a write transaction already holds
      * the whole database, so it resolves at once. MySQL: GET_LOCK on the
      * transaction's connection, released when the transaction ends.
+     *
+     *   if (!await ctx.database.advisoryLock('nightly', { wait: 0 })) return;   // somebody else is at it (1.62.0)
+     *
+     * @param {string} name
+     * @param {{ wait?: number }} [options] - how many milliseconds to wait for it. Without, until it is
+     *   free; MySQL throws after a minute.
+     * @returns {Promise<boolean>} whether the lock is held: false only with `wait`
      */
-    async advisoryLock(name) {
+    async advisoryLock(name, { wait } = {}) {
         await this._ready();
         const key = String(name ?? '');
         if (!key) throw new TypeError('masterrecord: advisoryLock(name) needs a name.');
+        if (wait !== undefined && !(Number.isFinite(wait) && wait >= 0)) throw new TypeError(`masterrecord: advisoryLock(name, { wait }) takes a number of milliseconds, got ${JSON.stringify(wait)}.`);
         const db = this.__dbType();
-        if (db === 'sqlite') return;
+        if (db === 'sqlite') return true;
         const engine = this.context._SQLEngine;
-        if (db === 'mysql') return engine.advisoryLock(key);
-        if (db !== 'postgres') throw new Error('masterrecord: advisoryLock() is supported on PostgreSQL, MySQL and SQLite.');
         if (!engine.inTransaction()) {
             throw new Error('masterrecord: advisoryLock() holds the lock until the transaction ends; call it inside ctx.transaction(...).');
         }
-        await engine._runWithParams('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [key]);
+        if (wait === undefined) {
+            if (db === 'postgres') await engine._runWithParams('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [key]);
+            else if (!await engine.advisoryLock(key, 60)) throw new Error(`masterrecord: advisoryLock('${key}') timed out after 60s.`);
+            return true;
+        }
+        const take = db === 'mysql' ? () => engine.advisoryLock(key, 0)
+            : async () => (await engine._runWithParams('SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS got', [key])).rows[0].got;
+        for (const until = Date.now() + wait; ;) {
+            if (await take()) return true;
+            const left = until - Date.now();
+            if (left <= 0) return false;
+            await new Promise((resolve) => { setTimeout(resolve, Math.min(left, 50)); });
+        }
+    }
+
+    /**
+     * Rows of a table that no class describes, such as one that an older version of the app left (1.62.0). A table with
+     * a class is read through it.
+     *
+     *   await ctx.database.rows('old_users', { columns: ['id', 'email'], where: { active: 1 }, orderBy: ['id'], take: 100 });
+     *
+     * @param {string} table
+     * @param {object} [options]
+     * @param {string[]} [options.columns]          every column when left out
+     * @param {object} [options.where]              { column: value }; a list means one of them, null a row without a value
+     * @param {string|string[]} [options.orderBy]   'id', or 'id desc'
+     * @param {number} [options.take]
+     * @returns {Promise<object[]>} the rows as the driver gives them
+     */
+    async rows(table, { columns, where = {}, orderBy = [], take } = {}) {
+        await this._ready();
+        const db = this.__dbType();
+        const known = (await this.getColumns(table)).map((c) => c.name);
+        if (!known.length) throw new Error(`masterrecord: rows('${table}') — there is no such table.`);
+        const column = (name) => {
+            if (!known.includes(name)) throw new Error(`masterrecord: rows('${table}') — '${name}' is not a column (${known.join(', ')}).`);
+            return quoteName(name, db);
+        };
+        const params = [];
+        const place = (value) => { params.push(value); return db === 'postgres' ? `$${params.length}` : '?'; };
+        const conditions = Object.entries(where).map(([name, value]) => {
+            if (value === undefined) throw new Error(`masterrecord: rows('${table}') — where.${name} is undefined.`);
+            if (value === null) return `${column(name)} IS NULL`;
+            if (!Array.isArray(value)) return `${column(name)} = ${place(value)}`;
+            return value.length ? `${column(name)} IN (${value.map(place).join(', ')})` : '1 = 0';
+        });
+        const order = [].concat(orderBy).map((key) => {
+            const [, name, desc] = /^(.*?)(\s+desc)?$/i.exec(key);
+            return `${column(name)}${desc ? ' DESC' : ''}`;
+        });
+        if (take !== undefined && !(Number.isInteger(take) && take >= 0)) throw new TypeError(`masterrecord: rows('${table}') — take is a whole number, got ${JSON.stringify(take)}.`);
+        return this.__rows(`SELECT ${columns ? columns.map(column).join(', ') : '*'} FROM ${quoteName(table, db)}`
+            + (conditions.length ? ` WHERE ${conditions.join(' AND ')}` : '') + (order.length ? ` ORDER BY ${order.join(', ')}` : '') + (take === undefined ? '' : ` LIMIT ${take}`), params);
+    }
+
+    /**
+     * Whether another context works on the same database with the same connections (1.62.0): then what it does inside
+     * transaction(fn) of this one is part of it.
+     * @param {object} other a context
+     */
+    async isSameAs(other) {
+        await this._ready();
+        await other.database._ready();
+        return Boolean(this.context._SQLEngine) && this.context._SQLEngine === other._SQLEngine;
     }
 
     /**

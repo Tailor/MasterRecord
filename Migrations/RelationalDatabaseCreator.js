@@ -343,7 +343,7 @@ class PostgresDatabaseCreator extends RelationalDatabaseCreator {
             host: config.host || 'localhost',
             port: config.port || 5432,
             user: config.user,
-            password: config.password,
+            password: config.password || undefined,
             database: 'postgres',
             ssl: config.ssl || false,
         });
@@ -372,4 +372,5 @@ export {
     MySqlDatabaseCreator,
     PostgresDatabaseCreator,
     createDatabaseCreator,
+    assertDatabaseName,
 };

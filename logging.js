@@ -112,4 +112,14 @@ function logCommand(info) {
 /** General-purpose logging for non-command messages (cache, migrations, warnings). */
 function log(level, message, data) { emit(level, message, data); }
 
-export { configureLogging, getLoggingConfig, logCommand, log, redactParams };
+const conversions = new Set();
+
+/** A value that is saved in the form of its column. Said once for each column, and never with the value. */
+function warnConversion(column, from, to) {
+    const what = `${column}: a ${from} is saved as ${to === 'integer' ? 'an integer' : `a ${to}`}`;
+    if (conversions.has(what)) return;
+    conversions.add(what);
+    if (LEVELS[minimum()] <= LEVELS.warn) state.logger.warn(`⚠️  Field ${what} (said once)`);
+}
+
+export { configureLogging, getLoggingConfig, logCommand, warnConversion, log, redactParams };

@@ -149,7 +149,7 @@ const _liveContextFinalizer = global.__MR_LIVE_CTX_FIN_V2__ || (global.__MR_LIVE
     new FinalizationRegistry((ref) => { _liveContexts.delete(ref); }));
 
 function _poolKey(type, cfg) {
-    if (type === 'sqlite') return `sqlite:${cfg.completeConnection || cfg.connection}`;
+    if (type === 'sqlite') return `sqlite:${cfg.completeConnection || cfg.connection}${cfg.readonly ? '#readonly' : ''}`;
     const host = cfg.host || 'localhost';
     const port = cfg.port || (type === 'mysql' ? 3306 : 5432);
     let key = `${type}:${cfg.user}@${host}:${port}/${cfg.database}`;
@@ -694,7 +694,7 @@ class context {
     _openSqlite(options) {
         const file = options.completeConnection;
         this.__sqliteOptions = options;   // ensureCreated() after ensureDeleted() opens it again
-        fs.mkdirSync(path.dirname(file), { recursive: true });
+        if (!options.readonly) fs.mkdirSync(path.dirname(file), { recursive: true });
 
         const key = _poolKey('sqlite', options);
         const cached = _reusableSqliteEntry(key, file);
@@ -3633,6 +3633,9 @@ class context {
         if (outer && txOptions.isolation && !this.isSQLite && txOptions.isolation !== outer.isolation) {
             throw new Error(`masterrecord: cannot begin a '${txOptions.isolation}' transaction inside another context's transaction on the same connection — its isolation is set when it begins. Pass { isolation: '${txOptions.isolation}' } to the surrounding transaction.`);
         }
+        if (outer && txOptions.readOnly) {
+            throw new Error('masterrecord: cannot begin a read-only transaction inside another transaction on the same connection — whether it writes is set when it begins. Pass { readOnly: true } to the surrounding transaction.');
+        }
         tx.outer = outer;
         tx.scope = newScope(eng, outer ? outer.isolation : txOptions.isolation, _transactionScopes.getStore() || null);
         if (tx.followed) {
@@ -3680,13 +3683,19 @@ class context {
      *                 connection, then START TRANSACTION (this transaction only).
      *     SQLite:     accepted; a SQLite transaction is always serializable, which
      *                 meets each level.
+     *   readOnly: true (1.62.0)
+     *     A write in it is refused by the database: BEGIN READ ONLY, START
+     *     TRANSACTION READ ONLY, and PRAGMA query_only on SQLite.
+     *   lock: 'write' (1.62.0)
+     *     For a transaction that reads and then writes, on every engine. SQLite
+     *     takes the one write lock it has now (BEGIN IMMEDIATE), so another writer
+     *     waits at the begin and never fails halfway. PostgreSQL and MySQL lock
+     *     rows: read them with forUpdate().
      *   lock: 'deferred' | 'immediate' | 'exclusive'   (SQLite only)
      *     BEGIN DEFERRED (the default: the write lock is taken at the first write),
-     *     BEGIN IMMEDIATE (take the write lock now: another writer waits or gets
-     *     SQLITE_BUSY at begin, never halfway through), BEGIN EXCLUSIVE.
-     *     PostgreSQL and MySQL lock rows as statements write them and have no
-     *     database write lock, so `lock` throws there.
-     * @returns {{ isolation?: string, lock?: string }}
+     *     BEGIN IMMEDIATE (as 'write'), BEGIN EXCLUSIVE. They name what only SQLite
+     *     has, so they throw on the others.
+     * @returns {{ isolation?: string, readOnly?: boolean, lock?: string }}
      */
     _transactionOptions(options) {
         if (options === undefined || options === null) return {};
@@ -3694,6 +3703,7 @@ class context {
             throw new TypeError('masterrecord: transaction options must be an object, e.g. { isolation: \'repeatable read\' }.');
         }
         const out = {};
+        let writes = false;
         for (const key of Object.keys(options)) {
             const value = options[key];
             if (value === undefined) continue;
@@ -3705,17 +3715,22 @@ class context {
                 out.isolation = level;
             } else if (key === 'lock') {
                 const lock = typeof value === 'string' ? value.trim().toLowerCase() : value;
-                if (!['deferred', 'immediate', 'exclusive'].includes(lock)) {
-                    throw new Error(`masterrecord: unknown transaction lock ${JSON.stringify(value)} — use 'deferred', 'immediate' or 'exclusive' (SQLite).`);
+                if (!['write', 'deferred', 'immediate', 'exclusive'].includes(lock)) {
+                    throw new Error(`masterrecord: unknown transaction lock ${JSON.stringify(value)} — use 'write', or 'deferred', 'immediate' or 'exclusive' (SQLite).`);
                 }
-                if (!this.isSQLite) {
-                    throw new Error(`masterrecord: transaction lock '${lock}' is SQLite only — ${this.isPostgres ? 'PostgreSQL' : 'MySQL'} locks rows as statements write them; use { isolation: 'serializable' } or a compare-and-set update instead.`);
+                if (!this.isSQLite && lock !== 'write') {
+                    throw new Error(`masterrecord: transaction lock '${lock}' is SQLite only — ${this.isPostgres ? 'PostgreSQL' : 'MySQL'} locks rows as statements write them; use { lock: 'write' } with forUpdate(), { isolation: 'serializable' } or a compare-and-set update instead.`);
                 }
-                out.lock = lock;
+                if (this.isSQLite) out.lock = lock === 'write' ? 'immediate' : lock;
+                writes = lock === 'write' && lock;
+            } else if (key === 'readOnly') {
+                if (typeof value !== 'boolean') throw new Error(`masterrecord: transaction option readOnly is true or false, got ${JSON.stringify(value)}.`);
+                out.readOnly = value;
             } else {
-                throw new Error(`masterrecord: unknown transaction option '${key}' — use isolation or lock.`);
+                throw new Error(`masterrecord: unknown transaction option '${key}' — use isolation, readOnly or lock.`);
             }
         }
+        if (out.readOnly && (writes || (out.lock && out.lock !== 'deferred'))) throw new Error("masterrecord: a transaction with { readOnly: true } writes nothing, so it takes no { lock }.");
         return out;
     }
 
@@ -4683,6 +4698,9 @@ class context {
         // Whatever is asked of it from here on says that it is closed.
         this._ready = false;
         this.__closed = true;
+        // Closed while it still connects, as a request that is refused at once does: the connection that is on its way
+        // is taken and given back, or it would stay open with nobody to close it (1.62.0).
+        if (!this._SQLEngine && this._initPromise) await this._initPromise.catch(() => { /* it never connected */ });
 
         // Deregister from the live-context registry so it stops appearing in
         // cross-context checks and doesn't linger until GC.
