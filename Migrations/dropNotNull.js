@@ -53,11 +53,11 @@ export function normalizeDropNotNullSpec(spec) {
 }
 
 // ---------------------------------------------------------------------------
-// SQL text tokenizer, shared by the SQLite schema edit and the MySQL MODIFY.
+// SQL text tokenizer, shared by the SQLite schema edit, the MySQL MODIFY and plannedSchema.js.
 // Produces tokens with their source offsets; whitespace and comments are
 // skipped but never re-written (the text between tokens is kept verbatim).
 // ---------------------------------------------------------------------------
-function tokenize(sql, { backslashEscapes = false } = {}) {
+export function tokenize(sql, { backslashEscapes = false, brackets = true, dollarQuotes = false } = {}) {
     const tokens = [];
     let i = 0;
     const n = sql.length;
@@ -76,7 +76,15 @@ function tokenize(sql, { backslashEscapes = false } = {}) {
             i = end + 2;
             continue;
         }
-        if (c === "'" || c === '"' || c === '`' || c === '[') {
+        const tag = dollarQuotes && c === '$' && /^\$(?:[A-Za-z_]\w*)?\$/.exec(sql.slice(i, i + 65));
+        if (tag) {
+            const end = sql.indexOf(tag[0], i + tag[0].length);
+            if (end < 0) throw new Error('unterminated quoted text');
+            tokens.push({ kind: 'string', quoted: true, value: sql.slice(i + tag[0].length, end), start: i, end: end + tag[0].length });
+            i = end + tag[0].length;
+            continue;
+        }
+        if (c === "'" || c === '"' || c === '`' || (brackets && c === '[')) {
             const close = c === '[' ? ']' : c;
             let j = i + 1;
             for (;;) {
@@ -121,7 +129,7 @@ const isWord = (t, w) => t && t.kind === 'word' && t.value.toUpperCase() === w;
  * 0 relative to the definition). Returns [{ start, end }] source ranges that
  * cover `[CONSTRAINT name] NOT NULL [ON CONFLICT action]`.
  */
-function notNullRanges(tokens) {
+export function notNullRanges(tokens) {
     const ranges = [];
     let depth = 0;
     for (let k = 0; k < tokens.length; k++) {
@@ -313,7 +321,7 @@ const MYSQL_COLUMN_SQL = `SELECT COLUMN_NAME AS name, IS_NULLABLE AS is_nullable
 const mysqlShape = (c) => JSON.stringify([c.name, c.column_type, c.column_default, c.extra, c.charset, c.collation, c.comment, c.generation, Number(c.position)]);
 
 /** The column's definition line from SHOW CREATE TABLE (without the trailing comma). */
-function mysqlColumnLine(createSql, name) {
+export function mysqlColumnLine(createSql, name) {
     for (const line of createSql.split('\n')) {
         const m = /^\s*`((?:[^`]|``)+)`\s+(.*?),?\s*$/.exec(line);
         if (m && m[1].replace(/``/g, '`').toLowerCase() === name.toLowerCase()) {

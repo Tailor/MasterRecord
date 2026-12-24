@@ -14,6 +14,7 @@ import schema from './schema.js';
 import { instantiateReadyContext } from './contextInit.js';
 import Migrator from './Migrator.js';
 import MigrationsAssembly from './MigrationsAssembly.js';
+import { snapshotBefore, undoLine } from './snapshotUndo.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -300,8 +301,10 @@ program.hook('preAction', () => {
           return;
         }
         let contextSnapshot = null;
+        let before = null;
         try{
-          contextSnapshot = __normalizeSnapshotPaths(JSON.parse(fs.readFileSync(file, 'utf8')));
+          before = JSON.parse(fs.readFileSync(file, 'utf8'));
+          contextSnapshot = __normalizeSnapshotPaths(structuredClone(before));
         }catch(_){
           console.log(`Error - Cannot read context snapshot at '${file}'.`);
           return;
@@ -375,7 +378,7 @@ program.hook('preAction', () => {
         // update` never touches it). That is what makes each migration a delta between
         // authored states, so a fresh database can replay them in order. It also means
         // two add-migrations in a row no longer emit the same change twice.
-        migration.createSnapShot({
+        const after = migration.createSnapShot({
           file: contextAbs,
           executedLocation,
           context: contextInstance,
@@ -385,6 +388,7 @@ program.hook('preAction', () => {
           contextFileName,
           latestMigration: path.basename(outputFile),
         });
+        fs.appendFileSync(outputFile, undoLine(before, after));
         process.exit(0);
        }catch (e){
          console.log("Error - Cannot read or find file ", e);
@@ -735,90 +739,35 @@ program.hook('preAction', () => {
   program
   .command('update-database-restart <contextFileName>')
   .alias('udr')
-  .description('Apply pending migrations to database - up method call')
-  .action(async function(contextFileName){
-    const executedLocation = process.cwd();
-    contextFileName = contextFileName.toLowerCase();
-    const migration = new Migration();
-    var contextInstance = null;
-      try{
-         // find context snapshot (cwd-based glob)
-         const files = globSync(`**/*${contextFileName}_contextSnapShot.json`, { cwd: executedLocation, dot: true, windowsPathsNoEscape: true, nocase: true });
-         const file = files && files[0] ? path.resolve(executedLocation, files[0]) : null;
-         if(!file){
-           console.log(`Error - Cannot read or find Context snapshot '${contextFileName}_contextSnapShot.json' in '${executedLocation}'.`);
-           return;
-         }
-      let contextSnapshot;
-         try{
-           contextSnapshot = __normalizeSnapshotPaths(JSON.parse(fs.readFileSync(file, 'utf8')));
-         }catch(_){
-           console.log(`Error - Cannot read context snapshot at '${file}'.`);
-           return;
-         }
-      const snapDir = path.dirname(file);
-      const contextAbs = path.resolve(snapDir, contextSnapshot.contextLocation || '');
-      const migBase = path.resolve(snapDir, contextSnapshot.migrationFolder || '.');
-      let migrationFiles = globSync(`**/*_migration.js`, { cwd: migBase, dot: true, windowsPathsNoEscape: true });
-      migrationFiles = (migrationFiles || []).map(f => path.resolve(migBase, f));
-         if(!(migrationFiles && migrationFiles.length)){
-           console.log("Error - Cannot read or find migration file");
-           return;
-         }
-         // organize by time using filename timestamp or file mtime
-         const mFiles = migrationFiles.slice().sort(function(a, b){
-           return __getMigrationTimestamp(a) - __getMigrationTimestamp(b);
-         });
-         let ContextCtor;
-         try{
-           ContextCtor = await __loadUserModule(contextAbs);
-         }catch(err){
-           console.error(`\n❌ Error - Cannot load Context file at '${contextAbs}'`);
-           console.error(`\nDetails:`);
-           console.error(err.message);
-           if(err.stack){
-             console.error(`\nStack trace:`);
-             console.error(err.stack);
-           }
-           return;
-         }
-         var contextInstance;
-         try{
-           // Auto-create a missing MySQL/Postgres database (and await async
-           // init) via the schema layer before applying migrations.
-           contextInstance = await instantiateReadyContext(ContextCtor);
-         }catch(err){
-           console.error(`\n❌ Error - Failed to construct Context from '${contextAbs}'`);
-           console.error(`\nThis usually happens when:`);
-           console.error(`  • Environment configuration is missing or invalid`);
-           console.error(`  • Database connection settings are incorrect`);
-           console.error(`  • Required dependencies are not installed`);
-           console.error(`\nDetails:`);
-           console.error(err.message);
-           if(err.stack){
-             console.error(`\nStack trace:`);
-             console.error(err.stack);
-           }
-           return;
-         }
-         const cleanEntities = migration.cleanEntities(contextInstance.__entities);
-         for (let i = 0; i < mFiles.length; i++) {
-            const migFile = mFiles[i];
-            const migrationProjectFile = await __loadUserModule(migFile);
-            const newMigrationProjectInstance = new migrationProjectFile(ContextCtor);
-            const tableObj = migration.buildUpObject(contextSnapshot.schema, cleanEntities);
-            await newMigrationProjectInstance.up(tableObj);
-            if (typeof newMigrationProjectInstance.finalize === 'function') await newMigrationProjectInstance.finalize();
-         }
-         // EF: applying migrations never rewrites the snapshot (see add-migration).
-         console.log("✓ Database restarted and updated successfully");
-         await __cleanupAndExit(contextInstance, 0);
-
-        }
-        catch (e){
-          console.log("Error - Cannot read or find file ", e);
-          await __cleanupAndExit(contextInstance, 1);
-        }
+  .option('-f, --force', 'confirm that the tables of the migrations, and every row in them, may be destroyed')
+  .description('Take every applied migration back, newest first, and apply them all again. Requires --force.')
+  .action(async function(contextFileName, cmdOpts){
+    let contextInstance = null;
+    try {
+      const plan = await __resolveMigrationPlan(contextFileName);
+      if (!plan.mFiles.length) throw new Error(`no migration files in ${plan.migBase}`);
+      if (!(cmdOpts && cmdOpts.force)) {
+        console.error('❌ update-database-restart takes every migration back, which DROPS their tables and every row in them, and applies them again. Re-run with --force if that is what you want.');
+        process.exit(1);
+      }
+      contextInstance = await instantiateReadyContext(plan.ContextCtor);
+      const migrator = new Migrator({
+        context: contextInstance,
+        contextCtor: plan.ContextCtor,
+        snapshot: plan.contextSnapshot,
+        migrationsAssembly: new MigrationsAssembly({ files: plan.mFiles }),
+        historyRepository: contextInstance.database.historyRepository,
+        databaseCreator: contextInstance.database.databaseCreator,
+        loadMigration: __loadUserModule,
+      });
+      const { reverted } = await migrator.migrate(Migrator.InitialDatabase);
+      const { applied } = await migrator.migrate();
+      console.log(`✓ Database restarted: ${reverted.length} migration(s) taken back, ${applied.length} applied`);
+      await __cleanupAndExit(contextInstance, 0);
+    } catch (e) {
+      console.error(`❌ update-database-restart failed: ${e.message}`);
+      await __cleanupAndExit(contextInstance, 1);
+    }
   });
 
 
@@ -855,13 +804,13 @@ program.hook('preAction', () => {
   // EF `dotnet ef migrations remove`: delete the LATEST migration file. Like EF
   // it refuses when that migration has been applied to the database, unless
   // `--force`, which reverts it (down, in its own transaction) first. The
-  // snapshot moved on when the migration was written and there is no earlier copy
-  // to go back to, so the command says that the file has to be taken back.
+  // snapshot goes back to what it was before the migration, which the migration's
+  // own file says (snapshotUndo.js).
   program
   .command('remove-migration <contextFileName>')
   .alias('rm')
   .option('-f, --force', 'revert the migration if it has been applied, then remove it')
-  .description('Remove the latest migration file (EF: migrations remove); refuses an applied migration unless --force')
+  .description('Remove the latest migration and take the snapshot back (EF: migrations remove); refuses an applied migration unless --force')
   .action(async function(contextFileName, cmdOpts){
     let contextInstance = null;
     try {
@@ -897,20 +846,15 @@ program.hook('preAction', () => {
         });
         const mode = await removeMigrator.revertMigration(name);
         console.log(`↩  Reverted '${name}' (${mode})`);
-        // Snapshot follows the applied state: previous applied migration becomes the latest.
-        const remaining = plan.mFiles.filter(f => path.basename(f) !== name && appliedNames.has(path.basename(f)));
-        migration.createSnapShot({
-          file: plan.contextAbs, executedLocation: plan.executedLocation, context: contextInstance,
-          contextEntities: cleanEntities,
-          contextSeedData: contextInstance.__contextSeedData || {},
-          contextSeedConfig: contextInstance.__contextSeedConfig || {},
-          contextFileName: plan.contextFileName,
-          latestMigration: remaining.length ? path.basename(remaining[remaining.length - 1]) : null,
-        });
       }
+      const snapshot = JSON.parse(fs.readFileSync(plan.file, 'utf8'));
+      const before = snapshotBefore(snapshot, name, fs.readFileSync(latest, 'utf8'));
+      if (!before && (snapshot.latestMigration || name) === name) snapshot.latestMigration = plan.mFiles.length > 1 ? path.basename(plan.mFiles.at(-2)) : null;
+      fs.writeFileSync(plan.file, JSON.stringify(before || snapshot, null, 2));
       fs.unlinkSync(latest);
       console.log(`✓ Removed migration '${name}'`);
-      console.log(`⚠️  The snapshot still holds the changes of '${name}', so the next add-migration leaves them out. Take back ${plan.contextFileName}_contextSnapShot.json from version control as it was before that migration.`);
+      if (before) console.log('✓ The snapshot is as it was before that migration');
+      else console.log(`⚠️  The snapshot still holds the changes of '${name}', so the next add-migration leaves them out. Take back ${plan.contextFileName}_contextSnapShot.json from version control as it was before that migration.`);
       await __cleanupAndExit(contextInstance, 0);
     } catch (e) {
       console.error(`❌ remove-migration failed: ${e.message}`);
@@ -930,6 +874,8 @@ program.hook('preAction', () => {
      const plan = await __resolveMigrationPlan(contextFileName);
      contextInstance = await instantiateReadyContext(plan.ContextCtor);
      const applied = await contextInstance.database.getAppliedMigrations();
+     // What a migration says goes beside the SQL, not into it.
+     console.log = console.error;
 
      // EF: `dotnet ef migrations script` is a shell over IMigrator.GenerateScript().
      const scriptMigrator = new Migrator({
@@ -950,7 +896,7 @@ program.hook('preAction', () => {
      const out = [
        `-- masterrecord migration script for '${plan.contextFileName}'`,
        `-- generated ${new Date().toISOString()} — ${pendingCount} pending migration(s). This script was NOT applied.`,
-       `-- Introspection (table/column checks) ran against the live database; statements below are what update-database would execute.`,
+       `-- It continues from what this database has now; the statements below are what update-database would execute.`,
        '',
        result.sql,
      ].join('\n');
@@ -958,7 +904,7 @@ program.hook('preAction', () => {
      if (cmdOpts && cmdOpts.output) {
        const target = path.resolve(cmdOpts.output);
        fs.writeFileSync(target, out, 'utf8');
-       console.log(`✓ SQL script for ${pendingCount} pending migration(s) written to ${target}`);
+       console.error(`✓ SQL script for ${pendingCount} pending migration(s) written to ${target}`);
      } else {
        process.stdout.write(out + '\n');
      }
@@ -1143,8 +1089,11 @@ program.hook('preAction', () => {
       for(const snapRel of snapshotFiles){
         try{
           const snapFile = path.resolve(executedLocation, snapRel);
-          let cs;
-          try{ cs = __normalizeSnapshotPaths(JSON.parse(fs.readFileSync(snapFile, 'utf8'))); }catch(_){ continue; }
+          let cs, before;
+          try{
+            before = JSON.parse(fs.readFileSync(snapFile, 'utf8'));
+            cs = __normalizeSnapshotPaths(structuredClone(before));
+          }catch(_){ continue; }
           const snapDir = path.dirname(snapFile);
           const contextAbs = path.resolve(snapDir, cs.contextLocation || '');
           const migBase = path.resolve(snapDir, cs.migrationFolder || '.');
@@ -1192,7 +1141,7 @@ program.hook('preAction', () => {
           fs.writeFileSync(outputFile, newEntity, 'utf8');
           // The snapshot moves on with the migration, as in add-migration: the
           // next one starts from here instead of writing the same changes again.
-          migration.createSnapShot({
+          const after = migration.createSnapShot({
             file: contextAbs,
             executedLocation,
             context: contextInstance,
@@ -1202,6 +1151,7 @@ program.hook('preAction', () => {
             contextFileName: path.basename(snapFile).replace(/_contextSnapShot\.json$/i, ''),
             latestMigration: path.basename(outputFile),
           });
+          fs.appendFileSync(outputFile, undoLine(before, after));
           console.log(`Created migration '${path.basename(outputFile)}' for ${path.basename(contextAbs)}`);
           created++;
         }catch(err){

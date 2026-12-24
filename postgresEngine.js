@@ -24,7 +24,6 @@ class postgresEngine {
         this.pool = null;
         this.db = null;
         this.dbType = 'postgres';
-        this.unsupportedWords = ["order"];
         // The open transaction, or null: { client, followed, ended }. Its client
         // runs every statement of the code inside it (see transactionFlow.js).
         this._txn = null;
@@ -238,10 +237,6 @@ class postgresEngine {
      */
     async insert(queryObject) {
         const sqlObject = this._buildSQLInsertObjectParameterized(queryObject, queryObject.__entity);
-        if (sqlObject === -1) {
-            throw new Error('INSERT failed: No columns to insert');
-        }
-
         // Get primary key name for RETURNING clause
         const primaryKey = tools.getPrimaryKeyObject(queryObject.__entity);
         // An entity without a primary key (1.43.0): nothing to return; the caller
@@ -301,7 +296,7 @@ class postgresEngine {
         const groups = [];
         let lastKey;
         for (const row of rows) {
-            const key = `${row.sql.tableName} ${row.sql.columns}`;
+            const key = `${row.sql.tableName} ${row.sql.columns} ${row.sql.params.length}`;
             if (groups.length === 0 || key !== lastKey) {
                 groups.push([]);
                 lastKey = key;
@@ -320,7 +315,7 @@ class postgresEngine {
             let paramIndex = 1;
             for (const row of group) {
                 const placeholders = row.sql.params.map(() => `$${paramIndex++}`).join(', ');
-                valueGroups.push(`(${placeholders})`);
+                valueGroups.push(`(${placeholders || row.sql.placeholders})`);
                 allParams.push(...row.sql.params);
             }
 
@@ -714,7 +709,7 @@ class postgresEngine {
             if (func === 'exists' && typeof arg === 'undefined') {
                 return `${entityRef}.${$that._q(field)} IS ${expr.negate === true ? '' : 'NOT '}NULL`;
             }
-            if (arg === "null") {
+            if (arg === "null" && !expr.quoted) {
                 if (func === "=") func = "IS";
                 if (func === "!=") func = "IS NOT";
                 tools.assertSafeOperator(func);
@@ -732,14 +727,14 @@ class postgresEngine {
                 return `${entityRef}.${$that._q(field)} ${func} ${entityRef}.${$that._q(expr.argColumn)}`;
             }
             if(isLikeFunc(func)){
-                return likeSql(`${entityRef}.${$that._q(field)}`, func, arg, 'postgres');
+                return likeSql(`${entityRef}.${$that._q(field)}`, func, arg, 'postgres', expr.quoted);
             }
             if (func === "IN" || func === "NOT IN") {
                 return `${entityRef}.${$that._q(field)} ${func} ${$that._withSubqueries(arg, query)}`;
             }
             tools.assertSafeOperator(func);
             // A parameterized placeholder ($1, $2, …) stays bare.
-            if (arg === '?' || /^\$\d+$/.test(arg)) {
+            if (!expr.quoted && (arg === '?' || /^\$\d+$/.test(arg))) {
                 return `${entityRef}.${$that._q(field)} ${func} ${arg}`;
             }
             if (typeof arg === 'boolean') {
@@ -1076,8 +1071,9 @@ class postgresEngine {
             }
         }
 
+        // Nothing is given: the row takes the defaults of its columns.
         if (columnNames.length === 0) {
-            return -1;
+            return { tableName: modelEntity.__name, columns: $that._q(tools.columnOfEmptyRow(modelEntity)), placeholders: 'DEFAULT', params, explicitAutoKey };
         }
 
         // Generate PostgreSQL placeholders: $1, $2, $3...

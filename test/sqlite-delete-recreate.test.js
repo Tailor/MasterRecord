@@ -103,3 +103,29 @@ test('the same file still shares one pooled connection between contexts', async 
     await a.close();
     await b.close();
 });
+
+// Until 1.56.0: "This context is closed".
+test('ensureDeleted(), then ensureCreated() on the same context: a new, empty database', async () => {
+    const file = path.join(root, 'f.sqlite');
+    const Cls = class extends context { constructor() { super(); this.env({ type: 'better-sqlite3', connection: file }); this.dbset(DrNote); } };
+    const ctx = new Cls();
+    const heard = [];
+    ctx.on('command', (c) => heard.push(c.sql));
+    for (let round = 1; round <= 2; round++) {
+        assert.equal(await ctx.database.ensureCreated(), true);
+        assert.equal(await ctx.database.ensureCreated(), false);
+        await ctx.DrNote.insert({ body: 'one' });
+        const row = ctx.DrNote.new();
+        row.body = 'two';
+        await ctx.saveChanges();
+        assert.equal(await ctx.DrNote.count(), 2, `round ${round}`);
+        assert.ok(heard.some(sql => /INSERT/.test(sql)), 'its listeners hear the new connection');
+        heard.length = 0;
+        assert.equal(await ctx.database.ensureDeleted(), true);
+        assert.equal(fs.existsSync(file), false);
+        assert.equal(await ctx.database.ensureDeleted(), false);
+        await assert.rejects(async () => ctx.DrNote.toList(), /closed/);
+    }
+    await ctx.close();
+    assert.equal(poolEntries(file).length, 0);
+});

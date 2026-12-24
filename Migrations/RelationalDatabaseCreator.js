@@ -18,23 +18,10 @@ function assertDatabaseName(name) {
 }
 
 let _schemaCtor = null;
-let _queryBuilders = null;
 
 async function loadSchema() {
     if (!_schemaCtor) { _schemaCtor = (await import('./schema.js')).default; }
     return _schemaCtor;
-}
-
-async function loadQueryBuilders() {
-    if (!_queryBuilders) {
-        const [sqlite, mysql, postgres] = await Promise.all([
-            import('./migrationSQLiteQuery.js'),
-            import('./migrationMySQLQuery.js'),
-            import('./migrationPostgresQuery.js'),
-        ]);
-        _queryBuilders = { sqlite: sqlite.default, mysql: mysql.default, postgres: postgres.default };
-    }
-    return _queryBuilders;
 }
 
 /**
@@ -131,20 +118,18 @@ class RelationalDatabaseCreator {
 
     /** The DDL that ensureCreated would run, as a script (EF: GenerateCreateScript). */
     async generateCreateScript() {
-        const builder = await this._queryBuilder();
-        const schema = await this.getSchema();
+        const { PlannedSchema, planOn, statementText } = await import('./plannedSchema.js');
+        await this.context._ensureReady();
+        // The same calls as createTables(), on a stand-in for the context that
+        // writes them down: this one goes on working meanwhile.
+        const context = Object.create(this.context);
+        const plan = new PlannedSchema(this.context, { empty: true });
         const statements = [];
-        for (const entity of this.model) {
-            if (typeof schema._foreignKeysFor === 'function') {
-                try {
-                    Object.defineProperty(entity, '__foreignKeys', {
-                        value: schema._foreignKeysFor(entity),
-                        enumerable: false, writable: true, configurable: true,
-                    });
-                } catch (_) { /* definition already carries them */ }
-            }
-            statements.push(builder.createTable(entity));
-        }
+        planOn(context, plan, (sql, params) => statements.push(statementText(sql, params, plan.dialect)));
+        const schema = Object.assign(Object.create((await loadSchema()).prototype), { context, _dbEnsured: false, _ready: true });
+        for (const entity of this.model) await schema.createTable(entity);
+        await schema.finalize();
+        await plan.settled();
         return statements.join('\n') + (statements.length ? '\n' : '');
     }
 
@@ -155,13 +140,6 @@ class RelationalDatabaseCreator {
         } catch (_) {
             return false;
         }
-    }
-
-    async _queryBuilder() {
-        const b = await loadQueryBuilders();
-        if (this.context.isSQLite) return new b.sqlite();
-        if (this.context.isMySQL) return new b.mysql();
-        return new b.postgres();
     }
 
     async _executeRows(sql) {
@@ -210,9 +188,11 @@ class SqliteDatabaseCreator extends RelationalDatabaseCreator {
     }
 
     async create() {
-        // Opening the connection creates the file; masterrecord opens it when the
-        // context is constructed, so there is nothing further to do.
-        return undefined;
+        // Opening the connection makes the file. It is open since the context was
+        // made, unless delete() closed it: then this context gets a new one.
+        if (this.context._SQLEngine || !this.context.__sqliteOptions) return;
+        this.context._openSqlite(this.context.__sqliteOptions);
+        await this.context._reopened();
     }
 
     async hasTables() {
@@ -225,6 +205,7 @@ class SqliteDatabaseCreator extends RelationalDatabaseCreator {
         const path = this.dataSource;
         if (this.isMemory || !path) return;
         try { await this.context.close(); } catch (_) { /* already closed */ }
+        try { await this.context.constructor.closeDatabase(path); } catch (_) { /* another context is open on it */ }
         if (fs.existsSync(path)) fs.rmSync(path);
         for (const suffix of ['-wal', '-shm']) {
             if (fs.existsSync(path + suffix)) fs.rmSync(path + suffix);
@@ -251,15 +232,15 @@ class MySqlDatabaseCreator extends RelationalDatabaseCreator {
     }
 
     /**
-     * Re-open the context's pool now that the database exists, and mark the context
-     * ready — its original _initPromise rejected (the database was missing) and
-     * _ensureReady() would otherwise keep re-awaiting that stale rejection.
+     * Re-open the context's pool now that the database exists, and tell the context:
+     * its original _initPromise rejected (the database was missing), or it was closed
+     * by delete().
      */
     async _reconnect() {
         const schema = await this.getSchema();
         if (typeof schema._retryMySQLInit === 'function') {
             await schema._retryMySQLInit();
-            this.context._ready = true;
+            await this.context._reopened();
         }
     }
 
@@ -321,15 +302,15 @@ class PostgresDatabaseCreator extends RelationalDatabaseCreator {
     }
 
     /**
-     * Re-open the context's pool now that the database exists, and mark the context
-     * ready — its original _initPromise rejected (the database was missing) and
-     * _ensureReady() would otherwise keep re-awaiting that stale rejection.
+     * Re-open the context's pool now that the database exists, and tell the context:
+     * its original _initPromise rejected (the database was missing), or it was closed
+     * by delete().
      */
     async _reconnect() {
         const schema = await this.getSchema();
         if (typeof schema._retryPostgresInit === 'function') {
             await schema._retryPostgresInit();
-            this.context._ready = true;
+            await this.context._reopened();
         }
     }
 

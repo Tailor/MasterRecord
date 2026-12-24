@@ -51,9 +51,9 @@ test('builders render DEFAULT <expr>, GENERATED ALWAYS AS (…) STORED|VIRTUAL a
     const def = entityDef(ctx, 'Product');
 
     const sqlite = new SQLiteQuery().createTable(def);
-    assert.match(sqlite, /createdAt TEXT DEFAULT CURRENT_TIMESTAMP/);
-    assert.match(sqlite, /priceCents INTEGER GENERATED ALWAYS AS \(CAST\(ROUND\(price \* 100\) AS INTEGER\)\) STORED/);
-    assert.match(sqlite, /qty INTEGER DEFAULT 0 CONSTRAINT CK_Product_qty CHECK \(qty >= 0\)/);
+    assert.match(sqlite, /\[createdAt\] TEXT DEFAULT CURRENT_TIMESTAMP/);
+    assert.match(sqlite, /\[priceCents\] INTEGER GENERATED ALWAYS AS \(CAST\(ROUND\(price \* 100\) AS INTEGER\)\) STORED/);
+    assert.match(sqlite, /\[qty\] INTEGER DEFAULT 0 CONSTRAINT \[CK_Product_qty\] CHECK \(qty >= 0\)/);
 
     const mysql = new MySQLQuery().createTable(def);
     assert.match(mysql, /`createdAt` TEXT DEFAULT \(CURRENT_TIMESTAMP\)/, 'MySQL: expression defaults on TEXT must be parenthesized');

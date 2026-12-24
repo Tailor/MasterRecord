@@ -10,6 +10,7 @@ import { CONFIG_OF, triggerName } from '../QueryLanguage/postgresSearch.js';
 import { _poolKey } from '../context.js';
 import { normalizeDropNotNullSpec, sqliteDropNotNull, mysqlDropNotNull, postgresDropNotNull } from './dropNotNull.js';
 import { hasOwnColumn } from './ddlClauses.js';
+import { linkToOwner } from '../parentLinks.js';
 import { normalizeGuardSpec, createGuardStatements, dropGuardStatements, normalizeIndexPredicate, predicateSql } from './guards.js';
 
 const { Pool } = pg;
@@ -245,7 +246,11 @@ class schema{
         await this._readyFor('dropNotNull');
         const { tableName, names } = normalizeDropNotNullSpec(spec);
         let result;
-        if(this.context.isSQLite){
+        const planned = this.context._SQLEngine && this.context._SQLEngine.planned;
+        if(planned){
+            // A script: the statements only (plannedSchema.js).
+            result = await planned.dropNotNull(tableName, names, (sql) => this.context._execute(sql));
+        } else if(this.context.isSQLite){
             const db = this.context._SQLEngine && this.context._SQLEngine.db;
             if(!db || typeof db.prepare !== 'function'){
                 throw new Error('masterrecord: dropNotNull — the SQLite connection is not open.');
@@ -722,7 +727,7 @@ class schema{
             if(leftovers && leftovers.length){
                 // A previous run died mid-rebuild. Its data is the real data.
                 await this.context._execute(queryBuilder.dropTable(tableName));
-                await this.context._execute(`ALTER TABLE ${TEMP} RENAME TO ${tableName}`);
+                await this.context._execute(queryBuilder.renameTable({ tableName: TEMP, newName: tableName }));
             }
 
             // Foreign keys must be off for the duration. The rebuild drops the
@@ -755,9 +760,9 @@ class schema{
                     // Computed (generated) columns cannot be inserted into — the
                     // rebuilt table derives them again.
                     const copyable = common.filter(d => !(d.col && d.col.computedSql));
-                    const cols = copyable.map(d => d.name).join(',');
+                    const cols = copyable.map(d => `[${d.name}]`).join(',');
                     const selects = copyable.map(d => {
-                        if(d.col.nullable !== false) return d.name;
+                        if(d.col.nullable !== false) return `[${d.name}]`;
                         let fallback = d.col.default;
                         if(fallback == null){
                             const t = String(d.col.type || '').toLowerCase();
@@ -765,15 +770,15 @@ class schema{
                         } else if(typeof fallback === 'string'){
                             fallback = `'${fallback.replace(/'/g, "''")}'`;
                         }
-                        return `COALESCE(${d.name}, ${fallback})`;
+                        return `COALESCE([${d.name}], ${fallback})`;
                     }).join(',');
-                    await this.context._execute(`INSERT INTO ${tableName} (${cols}) SELECT ${selects} FROM ${TEMP}`);
+                    await this.context._execute(`INSERT INTO [${tableName}] (${cols}) SELECT ${selects} FROM ${TEMP}`);
                 }
                 await this.context._execute(queryBuilder.dropTable(TEMP));
             } catch(err) {
                 // Put the table back exactly as it was, then report.
                 try { await this.context._execute(queryBuilder.dropTable(tableName)); } catch { /* never created */ }
-                await this.context._execute(`ALTER TABLE ${TEMP} RENAME TO ${tableName}`);
+                await this.context._execute(queryBuilder.renameTable({ tableName: TEMP, newName: tableName }));
                 throw err;
             } finally {
                 if(fkWasOn) await this.context._execute('PRAGMA foreign_keys = ON');
@@ -912,8 +917,8 @@ class schema{
     /**
      * FK descriptor for ONE belongsTo column (or null): { tableName, column,
      * refTable, refColumn, onDelete, name }. Honors `onDelete(...)`,
-     * `stopCascadeOnDelete()` (→ SET NULL if nullable else RESTRICT) and
-     * `excludeForeignKeyFromMigrations()`.
+     * `stopCascadeOnDelete()` (→ SET NULL if nullable else RESTRICT), here or on
+     * the hasMany()/hasOne() of the parent, and `excludeForeignKeyFromMigrations()`.
      */
     _fkRefFor(col, tableName){
         if(!col || typeof col !== 'object') return null;
@@ -924,9 +929,23 @@ class schema{
         const refColumn = this._primaryKeyOf(refTable);
         let onDelete = col.onDelete;
         if(!onDelete){
-            onDelete = (col.cascadeOnDelete === false) ? (col.nullable ? 'SET NULL' : 'RESTRICT') : 'CASCADE';
+            onDelete = (col.cascadeOnDelete === false || this._parentStopsCascade(refTable, tableName, column)) ? (col.nullable ? 'SET NULL' : 'RESTRICT') : 'CASCADE';
         }
         return { tableName, column, refTable, refColumn, onDelete, name: `fk_${tableName}_${column}` };
+    }
+
+    /** Does the parent's hasMany() or hasOne() of the rows with this key say stopCascadeOnDelete()? */
+    _parentStopsCascade(parentName, childName, column){
+        const ents = (this.context && this.context.__entities) || [];
+        const parent = ents.find(e => e && e.__name === parentName);
+        const child = ents.find(e => e && e.__name === childName);
+        if(!parent || !child) return false;
+        const named = (name) => name === childName || (this.context.tablePrefix || '') + name === childName;
+        return Object.keys(parent).some(key => {
+            const list = parent[key];
+            if(key.startsWith('__') || !list || list.cascadeOnDelete !== false || (list.type !== 'hasMany' && list.type !== 'hasOne')) return false;
+            return named(list.foreignTable || key) && linkToOwner(parent, child, list)?.column === column;
+        });
     }
 
     /** All FK descriptors for a table definition. */

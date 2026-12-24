@@ -43,7 +43,7 @@ test('owned(Class) and owned(): JSON column, hydrated class on read, nested muta
     const ctx = await makeCtx();
     const def = ctx.__entities.find(e => e.__name === 'Customer');
     assert.equal(def.address.type, 'json'); assert.equal(def.address.owned, true); assert.equal(def.address.ownedType, Address);
-    assert.match(new SQLiteQuery().createTable(def), /address TEXT/);
+    assert.match(new SQLiteQuery().createTable(def), /\[address\] TEXT/);
     const db = ctx._SQLEngine.db;
 
     const c = new Customer(); c.name = 'ann';

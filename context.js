@@ -25,6 +25,7 @@ import MySQLEngine from './mySQLEngine.js';
 import insertManager from './insertManager.js';
 import { carriedRows, insertWaves, joinNewParents } from './insertOrder.js';
 import { fieldsToWrite, forgetParents, linkToOwner, relationOfColumn } from './parentLinks.js';
+import { editsSinceSent, forgetSent } from './Entity/sentValues.js';
 import deleteManager from './deleteManager.js';
 import EntityTrackerModel from './Entity/entityTrackerModel.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
@@ -486,14 +487,7 @@ class context {
         this._SQLEngine = null;  // Will be set during database initialization
         this.__trackedEntitiesMap = new Map();  // Initialize Map for O(1) lookups
 
-        // Register this instance for cross-context change-tracking detection
-        // (see _liveContexts). The registry holds a WeakRef to an entry that
-        // shares this context's dirty index and must never reference the context
-        // itself (see _liveContexts for why); removed on close() and pruned on GC.
-        this.__liveEntry = { dirty: this.__dirtyEntities };
-        this.__liveRef = new WeakRef(this.__liveEntry);
-        _liveContexts.add(this.__liveRef);
-        _liveContextFinalizer.register(this.__liveEntry, this.__liveRef, this.__liveRef);
+        this._registerLive();
 
         // Track if this is the first instance of this context class
         // Used to determine if duplicate warnings should be shown
@@ -542,6 +536,20 @@ class context {
      */
     get $$() {
         return '$$';
+    }
+
+    /**
+     * Register this instance for cross-context change-tracking detection
+     * (see _liveContexts). The registry holds a WeakRef to an entry that
+     * shares this context's dirty index and must never reference the context
+     * itself (see _liveContexts for why); removed on close() and pruned on GC.
+     */
+    _registerLive() {
+        if (this.__liveRef) return;
+        this.__liveEntry = { dirty: this.__dirtyEntities };
+        this.__liveRef = new WeakRef(this.__liveEntry);
+        _liveContexts.add(this.__liveRef);
+        _liveContextFinalizer.register(this.__liveEntry, this.__liveRef, this.__liveRef);
     }
 
     /**
@@ -658,6 +666,41 @@ class context {
                 }
             );
         }
+    }
+
+    /**
+     * Open the SQLite file of these settings: the connection that another
+     * context has on it, or a new one. Makes the folder and the file.
+     *
+     * @private
+     * @param {object} options - The settings, with the path in completeConnection
+     */
+    _openSqlite(options) {
+        const file = options.completeConnection;
+        this.__sqliteOptions = options;   // ensureCreated() after ensureDeleted() opens it again
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+
+        const key = _poolKey('sqlite', options);
+        const cached = _reusableSqliteEntry(key, file);
+        if (cached) {
+            cached.refCount++;
+            cached.idleSince = null;
+            this.db = cached.db;
+            this._SQLEngine = cached.engine;
+            return;
+        }
+        this.db = this.__SQLiteInit(options, 'better-sqlite3');
+        this._SQLEngine.setDB(this.db, 'better-sqlite3');
+        _pools.set(key, { db: this.db, engine: this._SQLEngine, refCount: 1, dbType: 'sqlite', file, fileId: _sqliteFileId(file) });
+    }
+
+    /** The connection is there again after close(): ensureCreated() after ensureDeleted(), or a database that was missing. */
+    async _reopened() {
+        this._initPromise = null;   // what came of the first attempt
+        this._ready = false;
+        this.__closed = false;
+        this._registerLive();
+        await this._ensureReady();
     }
 
     /**
@@ -1182,28 +1225,7 @@ class context {
                 // Resolve database path using extracted method
                 const dbPath = this._resolveDatabasePath(options.connection, rootFolder, contextName);
 
-                // Ensure database directory exists
-                const dbDir = path.dirname(dbPath);
-                if (!fs.existsSync(dbDir)) {
-                    fs.mkdirSync(dbDir, { recursive: true });
-                }
-
-                const sqliteOptions = { ...options, completeConnection: dbPath };
-
-                const sqliteKey = _poolKey('sqlite', sqliteOptions);
-                const cached = _reusableSqliteEntry(sqliteKey, dbPath);
-                if (cached) {
-                    cached.refCount++;
-                    cached.idleSince = null;
-                    this.db = cached.db;
-                    this._SQLEngine = cached.engine;
-                    return this;
-                }
-
-                this.db = this.__SQLiteInit(sqliteOptions, 'better-sqlite3');
-                this._SQLEngine.setDB(this.db, 'better-sqlite3');
-
-                _pools.set(sqliteKey, { db: this.db, engine: this._SQLEngine, refCount: 1, dbType: 'sqlite', file: dbPath, fileId: _sqliteFileId(dbPath) });
+                this._openSqlite({ ...options, completeConnection: dbPath });
                 return this;
             }
 
@@ -1346,28 +1368,7 @@ class context {
 
             // Resolve database path using extracted method (eliminates duplicate code)
             const dbPath = this._resolveDatabasePath(options.connection, file.rootFolder, contextName);
-            options.completeConnection = dbPath;
-
-            // Ensure database directory exists
-            const dbDirectory = path.dirname(dbPath);
-            if (!fs.existsSync(dbDirectory)) {
-                fs.mkdirSync(dbDirectory, { recursive: true });
-            }
-
-            const sqliteKey = _poolKey('sqlite', options);
-            const cached = _reusableSqliteEntry(sqliteKey, dbPath);
-            if (cached) {
-                cached.refCount++;
-                cached.idleSince = null;
-                this.db = cached.db;
-                this._SQLEngine = cached.engine;
-                return this;
-            }
-
-            this.db = this.__SQLiteInit(options, 'better-sqlite3');
-            this._SQLEngine.setDB(this.db, 'better-sqlite3');
-
-            _pools.set(sqliteKey, { db: this.db, engine: this._SQLEngine, refCount: 1, dbType: 'sqlite', file: dbPath, fileId: _sqliteFileId(dbPath) });
+            this._openSqlite({ ...options, completeConnection: dbPath });
             return this;
         } catch (error) {
             // Preserve original error if it's already a ContextError
@@ -3057,6 +3058,10 @@ class context {
         // _reconcileFlushed after the transaction commits — not here.
         const tracker = new EntityTrackerModel();
         for (const entity of inserted) {
+            // An edit made during the INSERT on a row of add(): db.set() converts it, as it did what was sent.
+            const edited = (editsSinceSent(entity) || []).map(e => e.field)
+                .filter(f => typeof entity.__entity[f].set === 'function' && !tools.isSetterResult(entity, f));
+            for (const field of edited) entity[field] = entity.__entity[field].set(entity[field]);
             try {
                 tracker.attachTrackingTo(entity);
             } catch (attachErr) {
@@ -3997,6 +4002,10 @@ class context {
      * is what stranded deletes as replaying "zombies").
      *
      * For each committed entity:
+     *   - Inserted: its values are compared with what the INSERT sent (see
+     *     Entity/sentValues.js). What differs was changed since then and is
+     *     pending, as an UPDATE of those columns.
+     *   - Deleted while it was written: the delete is pending.
      *   - Re-mutated in flight (generation changed): a NEW change arrived during
      *     the async write. Leave the entity in its current pending state so the
      *     next saveChanges() persists it — never reset it, or that change is lost.
@@ -4012,12 +4021,21 @@ class context {
         const detach = [];
         for (const [entity, { generation, wasDelete }] of rows) {
             forgetParents(entity);
-            if ((entity.__version || 0) !== generation) {
-                // A mutation landed during the flush; keep the new pending change.
-                // A new row is in the database now, so what is left to write is an UPDATE.
-                if (entity.__state === 'insert') entity.__state = 'modified';
+            const edits = editsSinceSent(entity);
+            forgetSent(entity);
+            if (entity.__state === 'delete' && !wasDelete) {
+                this.__markDirty(entity);
                 continue;
             }
+            if (edits && edits.length > 0) {
+                entity.__state = 'modified';
+                entity.__dirtyFields = edits.map(e => e.field);
+                this._refreshOriginalValues(entity);
+                for (const { column, value } of edits) entity.__originalValues[column] = value;
+                this.__markDirty(entity);
+                continue;
+            }
+            if (!edits && (entity.__version || 0) !== generation) continue;     // changed while its UPDATE ran: still pending
             if (!wasDelete) {
                 entity.__state = 'track';
                 entity.__dirtyFields = [];

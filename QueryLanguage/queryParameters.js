@@ -3,6 +3,7 @@
 // Provides SQL injection protection through proper parameterization
 
 import { types } from 'node:util';
+import tools from '../Tools.js';
 import { isoText } from '../Entity/dates.js';
 
 class QueryParameters {
@@ -125,7 +126,7 @@ class QueryParameters {
         }
 
         // Allow primitives
-        if (type === 'string' || type === 'number' || type === 'boolean') {
+        if (type === 'string' || type === 'number' || type === 'boolean' || type === 'bigint') {
             return true;
         }
 
@@ -143,7 +144,7 @@ class QueryParameters {
         throw new Error(
             `Invalid parameter type: ${type}. ` +
             `Only primitives, null, Date, and Buffer are allowed. ` +
-            `Received: ${JSON.stringify(value)}`
+            `Received: ${tools.preview(value)}`
         );
     }
 }

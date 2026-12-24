@@ -25,6 +25,7 @@
  */
 
 import { storedDate } from './dates.js';
+import tools from '../Tools.js';
 
 class FieldTransformer {
 
@@ -131,7 +132,7 @@ class FieldTransformer {
             // Wrap external errors with context
             throw new Error(
                 `Transform error for ${entityName}.${fieldName}: ${err.message}\n` +
-                `Original value: ${JSON.stringify(value)}\n` +
+                `Original value: ${tools.preview(value)}\n` +
                 `Stack: ${err.stack}`
             );
         }
@@ -201,7 +202,7 @@ class FieldTransformer {
             // Wrap external errors with context
             throw new Error(
                 `Transform error for ${entityName}.${fieldName}: ${err.message}\n` +
-                `Original value: ${JSON.stringify(value)}\n` +
+                `Original value: ${tools.preview(value)}\n` +
                 `Stack: ${err.stack}`
             );
         }

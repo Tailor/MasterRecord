@@ -1,0 +1,551 @@
+// The tables a script makes, for the migrations that come after them.
+//
+// A script is written without running it. A migration asks which tables and
+// columns there are before it changes them, and the answer must be what the
+// statements before it leave behind, not what the database has now. So these
+// classes read the statements a migration gives, and answer from them. What the
+// statements did not touch is read from the database.
+
+import tools from '../Tools.js';
+import { tokenize, notNullRanges, mysqlDefinitionWithNull, mysqlColumnLine } from './dropNotNull.js';
+
+const syntax = (dialect) => ({ backslashEscapes: dialect === 'mysql', brackets: dialect === 'sqlite', dollarQuotes: dialect === 'postgres' });
+
+/** The tokens of a statement; [] when it cannot be read. */
+function tokensOf(sql, dialect) {
+    try { return tokenize(String(sql), syntax(dialect)); } catch { return []; }
+}
+
+const isPunct = (t, value) => !!t && t.kind === 'punct' && t.value === value;
+const isWord = (t, ...words) => !!t && t.kind === 'word' && words.includes(t.value.toUpperCase());
+
+/** Tokens split at a sign that is not inside parentheses. */
+function split(tokens, sign) {
+    const parts = [[]];
+    let depth = 0;
+    for (const t of tokens) {
+        if (isPunct(t, '(')) depth++;
+        else if (isPunct(t, ')')) depth--;
+        if (depth === 0 && isPunct(t, sign)) parts.push([]);
+        else parts.at(-1).push(t);
+    }
+    return parts.filter(p => p.length);
+}
+
+/** Does a statement only read? */
+function onlyReads(sql, dialect) {
+    const tokens = tokensOf(sql, dialect);
+    const [first] = tokens;
+    if (isWord(first, 'SELECT')) return !isWord(tokens[1], 'SETVAL', 'NEXTVAL');
+    if (isWord(first, 'WITH')) return !tokens.some((t, i) => isWord(t, 'INSERT', 'DELETE') || (isWord(t, 'UPDATE') && !isWord(tokens[i - 1], 'FOR')));
+    if (isWord(first, 'PRAGMA')) return !tokens.some(t => isPunct(t, '='));
+    return isWord(first, 'SHOW', 'EXPLAIN', 'DESCRIBE', 'DESC', 'VALUES', 'TABLE');
+}
+
+const two = (n, width = 2) => String(n).padStart(width, '0');
+
+/** A value as SQL text; undefined for one that has no safe text. */
+function literal(value, dialect) {
+    if (value === null || value === undefined) return 'NULL';
+    if (typeof value === 'boolean') return dialect === 'postgres' ? String(value).toUpperCase() : value ? '1' : '0';
+    if (typeof value === 'number' && !Number.isFinite(value)) return undefined;
+    if (typeof value === 'number' || typeof value === 'bigint') return value < 0 ? `(${value})` : String(value);
+    if (typeof value === 'string') return `'${(dialect === 'mysql' ? value.replace(/\\/g, '\\\\') : value).replace(/'/g, "''")}'`;
+    if (ArrayBuffer.isView(value)) {
+        const hex = Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('hex');
+        return dialect === 'postgres' ? `'\\x${hex}'::bytea` : `X'${hex}'`;
+    }
+    if (value instanceof Date && !Number.isNaN(value.getTime())) {
+        if (dialect !== 'mysql') return `'${value.toISOString()}'`;
+        // As the driver sends it: the local time.
+        return `'${two(value.getFullYear(), 4)}-${two(value.getMonth() + 1)}-${two(value.getDate())} ${two(value.getHours())}:${two(value.getMinutes())}:${two(value.getSeconds())}.${two(value.getMilliseconds(), 3)}'`;
+    }
+    return undefined;
+}
+
+/**
+ * A statement as a script has it: on one line where that changes nothing, with
+ * its values in place, and with a `;`. A value that has no safe text leaves the
+ * placeholders, and the values in a comment.
+ */
+export function statementText(sql, params, dialect) {
+    const text = String(sql);
+    const values = (Array.isArray(params) ? params : []).map(v => literal(v, dialect));
+    const inPlace = !values.includes(undefined);
+    const tokens = tokensOf(text, dialect);
+    while (isPunct(tokens.at(-1), ';')) tokens.pop();
+    let out = '';
+    let at = 0;
+    let given = 0;
+    for (const t of tokens) {
+        if (out && t.start > at) out += ' ';
+        at = t.end;
+        let value;
+        if (inPlace && values.length) {
+            if (dialect === 'postgres' && t.kind === 'word' && /^\$\d+$/.test(t.value)) value = values[Number(t.value.slice(1)) - 1];
+            else if (dialect !== 'postgres' && isPunct(t, '?')) value = values[given++];
+        }
+        out += value === undefined ? text.slice(t.start, t.end) : value;
+    }
+    if (!out) out = text.trim().replace(/;$/, '');
+    return inPlace ? `${out};` : `${out}; -- params: ${tools.preview(params)}`;
+}
+
+/** Reads a statement word by word. */
+class Reader {
+    constructor(sql, tokens, dialect) { this.sql = sql; this.tokens = tokens; this.dialect = dialect; this.at = 0; }
+    get next() { return this.tokens[this.at]; }
+    /** Go past these words when they come next. */
+    take(...words) {
+        if (!words.every((w, i) => isWord(this.tokens[this.at + i], w))) return false;
+        this.at += words.length;
+        return true;
+    }
+    /** Go past any of these words. */
+    skip(...words) { while (isWord(this.next, ...words)) this.at++; }
+    /** A name without its schema; PostgreSQL has one without quotes in lower case. */
+    name() {
+        let t = this.tokens[this.at++];
+        while (isPunct(this.next, '.')) { this.at++; t = this.tokens[this.at++]; }
+        if (!t || t.kind === 'punct') return null;
+        return this.dialect === 'postgres' && !t.quoted ? t.value.toLowerCase() : t.value;
+    }
+    /** What stands between the next parentheses. */
+    group() {
+        if (!isPunct(this.next, '(')) return null;
+        let depth = 0;
+        const from = this.at + 1;
+        for (; this.at < this.tokens.length; this.at++) {
+            if (isPunct(this.next, '(')) depth++;
+            else if (isPunct(this.next, ')') && --depth === 0) return this.tokens.slice(from, this.at++);
+        }
+        return null;
+    }
+    rest() { return this.tokens.slice(this.at); }
+    on(tokens) { return new Reader(this.sql, tokens, this.dialect); }
+    text(tokens) { return tokens.length ? this.sql.slice(tokens[0].start, tokens.at(-1).end) : ''; }
+}
+
+const AFTER_TYPE = ['NOT', 'NULL', 'DEFAULT', 'PRIMARY', 'UNIQUE', 'CHECK', 'REFERENCES', 'COLLATE', 'GENERATED', 'AS', 'AUTO_INCREMENT', 'AUTOINCREMENT', 'CONSTRAINT', 'COMMENT', 'CHARACTER', 'ON', 'FIRST', 'AFTER', 'USING'];
+const NO_COLUMN = ['CONSTRAINT', 'PRIMARY', 'UNIQUE', 'CHECK', 'FOREIGN', 'KEY', 'INDEX', 'FULLTEXT', 'SPATIAL', 'EXCLUDE', 'LIKE', 'PARTITION'];
+
+/** The text of the value after DEFAULT, or null. */
+function defaultText(r) {
+    const from = r.at;
+    if (isPunct(r.next, '(')) return r.text(r.group() || []);
+    if (isPunct(r.next, '-') || isPunct(r.next, '+')) r.at++;
+    r.at++;
+    if (isPunct(r.next, '(')) r.group();
+    while (isPunct(r.next, ':')) { r.at++; if (r.next && r.next.kind !== 'punct') r.at++; }
+    const text = r.text(r.tokens.slice(from, r.at));
+    return /^NULL$/i.test(text) ? null : text;
+}
+
+/** One column definition as getTableInfo() of every engine would list it. */
+function columnFrom(r) {
+    const name = r.name();
+    const body = r.rest();
+    let end = body.findIndex(t => isWord(t, ...AFTER_TYPE));
+    if (end < 0) end = body.length;
+    const type = r.text(body.slice(0, end));
+    const key = body.some((t, i) => isWord(t, 'PRIMARY') && isWord(body[i + 1], 'KEY'));
+    const required = notNullRanges(body).length > 0;
+    const at = body.findIndex(t => isWord(t, 'DEFAULT'));
+    const reader = r.on(body);
+    reader.at = at + 1;
+    return {
+        name, type, data_type: type.toLowerCase(),
+        notnull: required ? 1 : 0, is_nullable: required || key ? 'NO' : 'YES',
+        dflt_value: at < 0 ? null : defaultText(reader), pk: key ? 1 : 0, hidden: 0,
+        definition: r.text(body),
+    };
+}
+
+const setNullable = (column, nullable) => {
+    column.notnull = nullable ? 0 : 1;
+    column.is_nullable = nullable ? 'YES' : 'NO';
+};
+
+/**
+ * The tables as they are after the statements given to follow().
+ *
+ * @param {object} context - A context of the database the script is for
+ * @param {{ empty?: boolean }} [options] - empty: the script is for a database without tables, whatever this one has
+ */
+export class PlannedSchema {
+    constructor(context, { empty = false } = {}) {
+        this.dialect = context.isSQLite ? 'sqlite' : context.isMySQL ? 'mysql' : 'postgres';
+        this.empty = empty;
+        this._engine = context._SQLEngine;
+        this._facade = context.database;
+        this._tables = new Map();              // key of a name -> the table; null once it is dropped
+        this._followed = Promise.resolve();    // statements are read one after the other
+    }
+
+    _key(name) { return this.dialect === 'postgres' ? String(name) : String(name).toLowerCase(); }
+
+    /** The table as it is by now, or null. */
+    async _table(name) {
+        const key = this._key(name);
+        if (this._tables.has(key)) return this._tables.get(key);
+        if (this.empty || !(await this._engine.tableExists(String(name)))) return null;
+        const table = {
+            name: String(name), made: false, changed: false,
+            // `from`: where the database has the column, whatever the script calls it by now.
+            columns: (await this._engine.getTableInfo(String(name))).map(c => ({ ...c, from: { table: String(name), column: c.name } })),
+            indexes: await this._facade.listIndexes(String(name)),
+        };
+        this._tables.set(key, table);
+        return table;
+    }
+
+    async _changed(name) {
+        const table = name && await this._table(name);
+        if (table) table.changed = true;
+        return table;
+    }
+
+    /** Read a statement: what it makes, changes or drops is so from here on. */
+    follow(sql) {
+        const text = String(sql);
+        const tokens = tokensOf(text, this.dialect);
+        this._followed = this._followed.then(async () => {
+            for (const statement of split(tokens, ';')) await this._statement(new Reader(text, statement, this.dialect));
+        });
+        this._followed.catch(() => {});        // told to whoever asks next, and to settled()
+        return this._followed;
+    }
+
+    /** Every statement given so far is read; throws when the database could not be asked about one. */
+    async settled() {
+        await this._followed;
+    }
+
+    async _statement(r) {
+        if (r.take('CREATE')) {
+            r.skip('OR', 'REPLACE', 'TEMP', 'TEMPORARY', 'UNLOGGED', 'VIRTUAL');
+            if (r.take('TABLE')) return this._createTable(r);
+            const unique = r.take('UNIQUE');
+            r.skip('FULLTEXT', 'SPATIAL');
+            if (r.take('INDEX')) return this._createIndex(r, unique);
+        } else if (r.take('DROP')) {
+            if (r.take('TABLE')) {
+                r.take('IF', 'EXISTS');
+                for (const part of split(r.rest(), ',')) {
+                    const name = r.on(part).name();
+                    if (name) this._tables.set(this._key(name), null);
+                }
+            } else if (r.take('INDEX')) {
+                r.take('CONCURRENTLY');
+                r.take('IF', 'EXISTS');
+                const index = r.name();
+                return this._dropIndex(index, r.take('ON') ? r.name() : null);
+            }
+        } else if (r.take('ALTER', 'TABLE')) {
+            r.take('IF', 'EXISTS');
+            r.take('ONLY');
+            const table = await this._changed(r.name());
+            if (table) for (const action of split(r.rest(), ',')) this._alter(table, r.on(action));
+        } else if (r.take('RENAME', 'TABLE')) {
+            for (const part of split(r.rest(), ',')) {
+                const one = r.on(part);
+                const table = await this._changed(one.name());
+                if (table && one.take('TO')) this._rename(table, one.name());
+            }
+        }
+    }
+
+    async _createTable(r) {
+        r.take('IF', 'NOT', 'EXISTS');
+        const name = r.name();
+        if (!name || await this._table(name)) return;
+        const table = { name, made: true, changed: true, columns: [], indexes: [] };
+        this._tables.set(this._key(name), table);
+        if (r.take('USING')) return;                              // a virtual table
+        if (r.take('LIKE')) {
+            const from = await this._table(r.name());
+            if (from) table.columns = from.columns.map(c => ({ ...c }));
+            return;
+        }
+        for (const definition of split(r.group() || [], ',')) {
+            if (!isWord(definition[0], ...NO_COLUMN)) { table.columns.push(columnFrom(r.on(definition))); continue; }
+            const at = definition.findIndex((t, i) => isWord(t, 'PRIMARY') && isWord(definition[i + 1], 'KEY'));
+            if (at < 0) continue;
+            const key = r.on(definition.slice(at + 2));
+            for (const part of split(key.group() || [], ',')) {
+                const column = this._column(table, r.on(part).name());
+                if (column) Object.assign(column, { pk: 1, is_nullable: 'NO' });
+            }
+        }
+    }
+
+    _column(table, name) {
+        return name && table.columns.find(c => this._key(c.name) === this._key(name));
+    }
+
+    async _createIndex(r, unique) {
+        r.take('CONCURRENTLY');
+        r.take('IF', 'NOT', 'EXISTS');
+        const name = r.name();
+        if (!r.take('ON')) return;
+        r.take('ONLY');
+        const table = await this._changed(r.name());
+        if (table && r.take('USING')) r.name();
+        if (table) this._addIndex(table, name, unique, r);
+    }
+
+    _addIndex(table, name, unique, r) {
+        if (table.indexes.some(i => i.name === name)) return;
+        const keys = split(r.group() || [], ',').map(part => {
+            const column = r.on(part).name();
+            return { column, order: part.some(t => isWord(t, 'DESC')) ? 'desc' : 'asc', collation: null, prefixLength: null };
+        });
+        const where = r.take('WHERE') ? r.text(r.rest()) : null;
+        table.indexes.push({
+            name, table: table.name, unique, columns: keys.map(k => k.column), keys,
+            partial: where !== null, predicate: where, valid: true, ready: true, origin: 'index',
+        });
+    }
+
+    async _dropIndex(name, tableName) {
+        if (tableName) await this._changed(tableName);
+        else if (!this.empty) {
+            const live = (await this._facade.listIndexes()).find(i => i.name === name);
+            if (live) await this._changed(live.table);
+        }
+        for (const table of this._tables.values()) {
+            if (table && (!tableName || this._key(table.name) === this._key(tableName))) table.indexes = table.indexes.filter(i => i.name !== name);
+        }
+    }
+
+    _rename(table, name) {
+        if (!name) return;
+        this._tables.set(this._key(table.name), null);
+        table.name = name;
+        table.made = true;                       // the database has no table of this name
+        for (const index of table.indexes) index.table = name;
+        this._tables.set(this._key(name), table);
+    }
+
+    _alter(table, r) {
+        if (r.take('RENAME')) {
+            if (r.take('TO')) return this._rename(table, r.name());
+            if (isWord(r.next, 'CONSTRAINT', 'INDEX', 'KEY')) return;
+            r.take('COLUMN');
+            const from = r.name();
+            const column = this._column(table, from);
+            if (r.take('TO')) this._renameColumn(table, column, r.name());
+        } else if (r.take('ADD')) {
+            const unique = r.take('UNIQUE');
+            r.skip('FULLTEXT', 'SPATIAL');
+            if (r.take('INDEX') || r.take('KEY')) { const name = r.name(); return this._addIndex(table, name, unique, r); }
+            if (unique || (!r.take('COLUMN') && isWord(r.next, ...NO_COLUMN))) return;
+            r.take('IF', 'NOT', 'EXISTS');
+            const column = columnFrom(r);
+            if (column.name && !this._column(table, column.name)) table.columns.push(column);
+        } else if (r.take('DROP')) {
+            if (r.take('INDEX') || r.take('KEY')) { const name = r.name(); table.indexes = table.indexes.filter(i => i.name !== name); return; }
+            if (!r.take('COLUMN') && isWord(r.next, ...NO_COLUMN)) return;
+            r.take('IF', 'EXISTS');
+            const column = this._column(table, r.name());
+            if (!column) return;
+            table.columns = table.columns.filter(c => c !== column);
+            table.indexes = table.indexes.filter(i => !i.columns.includes(column.name));
+        } else if (r.take('MODIFY') || isWord(r.next, 'CHANGE')) {
+            const renamed = r.take('CHANGE');
+            r.take('COLUMN');
+            const old = this._column(table, renamed ? r.name() : r.next?.value);
+            const column = columnFrom(r);
+            if (!old) return;
+            if (renamed) this._renameColumn(table, old, column.name);
+            Object.assign(old, column, { pk: old.pk || column.pk });
+        } else if (r.take('ALTER')) {
+            r.take('COLUMN');
+            const column = this._column(table, r.name());
+            if (!column) return;
+            if (r.take('SET', 'NOT', 'NULL')) setNullable(column, false);
+            else if (r.take('DROP', 'NOT', 'NULL')) setNullable(column, true);
+            else if (r.take('SET', 'DEFAULT')) column.dflt_value = defaultText(r);
+            else if (r.take('DROP', 'DEFAULT')) column.dflt_value = null;
+            else if (r.take('TYPE') || r.take('SET', 'DATA', 'TYPE')) {
+                const end = r.rest().findIndex(t => isWord(t, 'USING', 'COLLATE'));
+                column.type = r.text(end < 0 ? r.rest() : r.rest().slice(0, end));
+                column.data_type = column.type.toLowerCase();
+            }
+        }
+    }
+
+    _renameColumn(table, column, name) {
+        if (!column || !name) return;
+        for (const index of table.indexes) {
+            index.columns = index.columns.map(c => (c === column.name ? name : c));
+            index.keys = index.keys.map(k => (k.column === column.name ? { ...k, column: name } : k));
+        }
+        column.name = name;
+    }
+
+    // ---- What a migration asks ------------------------------------------
+
+    async tableExists(name) {
+        await this._followed;
+        const table = await this._table(name);
+        // SQLite is asked for the exact name, as its engine asks.
+        return !!table && (this.dialect !== 'sqlite' || table.name === String(name));
+    }
+
+    async getTableInfo(name) {
+        await this._followed;
+        const table = await this._table(name);
+        return table ? table.columns.map(({ definition: _definition, from: _from, ...column }) => column) : [];
+    }
+
+    async listTables() {
+        await this._followed;
+        const live = this.empty ? [] : (await this._facade.listTables()).filter(name => !this._tables.has(this._key(name)));
+        return [...live, ...[...this._tables.values()].filter(Boolean).map(t => t.name)].sort();
+    }
+
+    async getColumns(name) {
+        await this._followed;
+        const table = await this._table(name);
+        if (table && !table.changed) return this._facade.getColumns(name);
+        return (table ? table.columns : []).map(c => {
+            const type = String(c.type || c.data_type || '').toLowerCase();
+            const length = /char(?:acter)?(?:\s+varying)?\s*\(\s*(\d+)\s*\)/.exec(type);
+            const value = c.dflt_value === null || c.dflt_value === undefined ? null : String(c.dflt_value);
+            const quoted = value === null ? null : /^'((?:[^']|'')*)'/.exec(value);
+            return {
+                name: c.name, type: type.replace(/\s*\(.*$/, ''), nullable: c.is_nullable ? c.is_nullable === 'YES' : !c.notnull,
+                primaryKey: Number(c.pk) > 0, default: quoted ? quoted[1].replace(/''/g, "'") : value, rawDefault: value,
+                maxLength: length ? Number(length[1]) : null,
+            };
+        });
+    }
+
+    async listIndexes(name = null) {
+        await this._followed;
+        const copy = (table) => (table ? table.indexes.map(i => ({ ...i })) : []);
+        if (name) return copy(await this._table(name));
+        const live = this.empty ? [] : (await this._facade.listIndexes()).filter(i => !this._tables.has(this._key(i.table)));
+        return [...live, ...[...this._tables.values()].flatMap(copy)].sort((a, b) => (a.table + a.name).localeCompare(b.table + b.name));
+    }
+
+    /** Is this a table that only the script has? It has no rows yet. */
+    async isNew(name) {
+        await this._followed;
+        return this.empty || !!this._tables.get(this._key(name))?.made;
+    }
+
+    /** Does a statement read a table that only the script has? */
+    async readsNew(sql) {
+        await this._followed;
+        const made = new Set([...this._tables].filter(([, table]) => table?.made).map(([key]) => key));
+        return made.size > 0 && tokensOf(sql, this.dialect).some(t => (t.kind === 'word' || t.kind === 'ident') && made.has(this._key(t.value)));
+    }
+
+    /** schema.dropNotNull() for a script: the statements, given to `execute`. */
+    async dropNotNull(tableName, names, execute) {
+        await this._followed;
+        const table = await this._table(tableName);
+        const result = { tableName, changed: [], skipped: [], method: this.dialect === 'mysql' ? 'modify' : 'alter' };
+        const todo = [];
+        for (const name of names) {
+            const column = table && this._column(table, name);
+            if (!column) result.skipped.push({ name, reason: table ? 'column does not exist' : 'table does not exist' });
+            else if (Number(column.pk) > 0) throw new Error(`masterrecord: dropNotNull — '${tableName}.${name}' is part of the primary key; a key column cannot be made optional.`);
+            else if (column.is_nullable ? column.is_nullable === 'YES' : !column.notnull) result.skipped.push({ name, reason: 'already nullable' });
+            else todo.push(column);
+        }
+        if (!todo.length) return result;
+        if (this.dialect === 'mysql') {
+            const parts = [];
+            for (const column of todo) {
+                let definition = column.definition;
+                if (definition === undefined) {
+                    const rows = await this._engine.query(`SHOW CREATE TABLE \`${column.from.table}\``, []);
+                    definition = mysqlColumnLine(String(rows[0] && (rows[0]['Create Table'] || Object.values(rows[0])[1])), column.from.column)?.definition;
+                }
+                const relaxed = definition && mysqlDefinitionWithNull(definition);
+                if (!relaxed) throw new Error(`masterrecord: dropNotNull — the MySQL definition of '${tableName}.${column.name}' was not recognised.`);
+                parts.push(`MODIFY COLUMN \`${column.name}\` ${relaxed}`);
+            }
+            await execute(`ALTER TABLE \`${tableName}\` ${parts.join(', ')}`);
+        } else if (this.dialect === 'postgres') {
+            await execute(`ALTER TABLE "${tableName}" ${todo.map(c => `ALTER COLUMN "${c.name}" DROP NOT NULL`).join(', ')}`);
+        } else {
+            for (const column of todo) await execute(`ALTER TABLE "${tableName}" ALTER COLUMN "${column.name}" DROP NOT NULL`);
+        }
+        result.changed.push(...todo.map(c => c.name));
+        return result;
+    }
+}
+
+const NOTHING = { get: null, all: [], getCount: { count: 0 }, getGrouped: [], getAggregate: null, getByteSlice: null };
+
+/**
+ * An engine for a migration that is written down and not run. Every statement
+ * that changes something goes to `write(sql, params)`; the questions a migration
+ * asks about tables are answered by the plan, and rows are read from the
+ * database. A table that only the script has gives no rows.
+ */
+function plannedEngine(plan, engine, write) {
+    const planned = Object.create(engine);
+    const nothingChanged = () => (plan.dialect === 'sqlite' ? { changes: 0, lastInsertRowid: 0 }
+        : plan.dialect === 'mysql' ? { affectedRows: 0, changedRows: 0, insertId: 0 } : { rowCount: 0, rows: [] });
+    // "Nothing changed" ends a loop that goes on until no row is left.
+    const put = (sql, params) => { write(sql, params); plan.follow(sql); return nothingChanged(); };
+
+    planned.planned = plan;
+    planned.tableExists = (name) => plan.tableExists(name);
+    planned.getTableInfo = (name) => plan.getTableInfo(name);
+    planned._execute = put;
+    planned._executeUnprepared = async (sql) => put(sql);
+    planned.query = async (sql, params) => {
+        if (onlyReads(sql, plan.dialect)) return await plan.readsNew(sql) ? [] : engine.query(sql, params);
+        const result = put(sql, params);
+        return plan.dialect === 'postgres' || /\bRETURNING\b/i.test(sql) ? [] : result;
+    };
+    planned.exec = planned.query;
+
+    // Rows written through the model.
+    if (plan.dialect === 'sqlite') {
+        planned._executeWithParams = planned._run = planned._runWithParams = put;
+    } else {
+        planned._runWithParams = async (sql, params, options) => (onlyReads(sql, plan.dialect) ? engine._runWithParams(sql, params, options) : put(sql, params));
+    }
+    planned.affectedRows = () => 1;
+    for (const name of ['executeUpdate', 'executeDelete']) planned[name] = async (...args) => { await engine[name].apply(planned, args); return 0; };
+    const refuseUnknownKey = (row) => {
+        const key = tools.getPrimaryKeyObject(row.__entity);
+        const value = key ? tools.dataValue(row, key) : null;
+        if (key && row.__entity[key].auto && (value === null || value === undefined)) {
+            throw new Error(`a row of ${row.__entity.__name} is added through the model, and the database gives its ${key} when it is written. Use this.seed() or this.context.execute() for it.`);
+        }
+    };
+    planned.insert = async (row) => { refuseUnknownKey(row); return engine.insert.call(planned, row); };
+    planned.bulkInsert = async (rows) => { for (const row of rows || []) refuseUnknownKey(row); return engine.bulkInsert.call(planned, rows); };
+    for (const [name, nothing] of Object.entries(NOTHING)) {
+        planned[name] = async (query, entity, ...more) => (await plan.isNew(entity.__name) ? structuredClone(nothing) : engine[name](query, entity, ...more));
+    }
+    return planned;
+}
+
+/**
+ * Let a context write down what it is asked to do. Returns the function that
+ * gives it its own engine back.
+ */
+export function planOn(context, plan, write) {
+    const engine = context._SQLEngine;
+    const facade = context.database;
+    const own = ['_SQLEngine', '__database'].map(key => [key, Object.getOwnPropertyDescriptor(context, key)]);
+    context._SQLEngine = plannedEngine(plan, engine, write);
+    context.__database = Object.create(facade);
+    for (const name of ['listTables', 'getColumns', 'listIndexes']) context.__database[name] = (table) => plan[name](table);
+    context.__database.context = context;
+    return () => {
+        for (const [key, before] of own) {
+            if (before) Object.defineProperty(context, key, before);
+            else delete context[key];
+        }
+    };
+}

@@ -252,6 +252,8 @@ In these cases a cached result stays old until its TTL is over or `endRequest()`
 - Raw SQL changed it: `db.execute('UPDATE …')`. Call `db.clearQueryCache()` after it
 - A related table changed. `db.Categories.include(c => c.Products).cache()` is dropped when `Categories` changes, not when `Products` changes. The same goes for a table used only in a subquery
 
+Since 1.58.0, rows that were read before a change and arrive after it are not kept: the next query reads them again.
+
 Since 1.55.0:
 
 - Inside a transaction, `.cache()` reads from the database and keeps nothing, so a rollback leaves no wrong rows behind

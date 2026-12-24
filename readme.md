@@ -917,7 +917,7 @@ masterrecord migrations-status AppContext
 # The SQL of the waiting migrations, without running it
 masterrecord script AppContext -o changes.sql
 
-# Delete the latest migration file
+# Take the latest migration back out of the project
 masterrecord remove-migration AppContext
 
 # Multi-context commands
@@ -1349,7 +1349,7 @@ db.setQueryCacheEnabled(true);
 
 #### Redis-Based Distributed Caching (Production)
 
-Several processes can share a cache in Redis. The client needs the methods of `ioredis` (`setex`, `keys`, `del`, `publish`, `duplicate`):
+Several processes can share a cache in Redis. The client needs the methods of `ioredis` (`get`, `setex`, `keys`, `del`, `publish`, `subscribe`, `duplicate`, `on`):
 
 ```javascript
 import Redis from 'ioredis';
@@ -1376,8 +1376,8 @@ class AppContext extends context {
 }
 ```
 
-- Every process also keeps a copy in memory for up to 30 seconds. After a change made by another process it can still answer with the old rows for that long.
-- A row that comes from Redis is a plain object: no `save()`, no relations, and without the key of a `belongsTo()`.
+- A row that comes from Redis is a row like any other: `save()`, relations and the key of a `belongsTo()` work (1.58.0; before, it was a plain object).
+- A change made by one process is told to the others, which then drop their copies. A process that missed the message can answer with the old rows for up to 30 seconds.
 - When Redis does not answer, the query goes to the database.
 
 #### Cache Invalidation Strategy
@@ -1647,7 +1647,7 @@ Convert a MasterRecord entity to a plain JavaScript object, removing all interna
 
 **Parameters:**
 - `options.includeRelationships` (boolean, default: `true`) - Include the related rows that are loaded, by `include()` or by `await user.Posts`
-- `options.depth` (number, default: `1`) - Maximum depth for relationship traversal
+- `options.depth` (number, default: `1`) - How many relations deep the object goes: `0` gives the columns only, `2` also the related rows of the related rows
 
 **Examples:**
 
@@ -1744,7 +1744,8 @@ class User {
 class Post {
     id(db) { db.integer().primary().auto(); }
 
-    // The posts go with the user. To keep them: .nullable().stopCascadeOnDelete(), which empties user_id
+    // The posts go with the user. To keep them: .nullable().stopCascadeOnDelete(), which empties user_id.
+    // On the hasMany() above it does the same (1.58.0), as long as user_id is nullable here
     User(db) { db.belongsTo('User'); }
 }
 

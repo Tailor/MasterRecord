@@ -1,5 +1,13 @@
 import { defaultSqlClause, computedClause, checkClause, assertDdlOptions, compositePrimaryKeyClause, hasOwnColumn, seedText } from "./ddlClauses.js";
 
+/**
+ * A name in brackets, so that a table or column named order, group or index is
+ * a name and no SQL word. A caller may also give what is no plain name, which
+ * stays as it is: a name with quotes of its own, main.T, or, for the column of
+ * an index, an expression such as lower(email).
+ */
+const q = (name) => (/^[\p{L}_][\p{L}\p{N}_$]*$/u.test(name) ? `[${name}]` : name);
+
 // verison 0.0.7
 class migrationSQLiteQuery {
 
@@ -17,7 +25,7 @@ class migrationSQLiteQuery {
                 if(hasOwnColumn(table, key)) continue;
                 // Map belongsTo to its foreignKey name
                 const name = (col.relationshipType === 'belongsTo' && col.foreignKey) ? col.foreignKey : col.name;
-                columnList.push(name);
+                columnList.push(q(name));
             }
         }
         return columnList.join(',');
@@ -50,6 +58,7 @@ class migrationSQLiteQuery {
         if(table.relationshipType === 'belongsTo' && table.foreignKey){
             colName = table.foreignKey;
         }
+        colName = q(colName);
         // DEFAULT clause
         let defaultClause = "";
         if(table.default !== undefined && table.default !== null){
@@ -70,9 +79,9 @@ class migrationSQLiteQuery {
         assertDdlOptions(table);
         if (table.computedSql) {
             // DB-generated: no default / PK / autoincrement; the ORM never writes it.
-            return `${colName} ${type}${computedClause(table, 'sqlite')}${nullName}${unique}${checkClause(table)}`;
+            return `${colName} ${type}${computedClause(table, 'sqlite')}${nullName}${unique}${checkClause(table, q)}`;
         }
-        return `${colName} ${type}${nullName}${defaultClause || defaultSqlClause(table, 'sqlite')}${checkClause(table)}${unique}${primaryKey}${auto}`;
+        return `${colName} ${type}${nullName}${defaultClause || defaultSqlClause(table, 'sqlite')}${checkClause(table, q)}${unique}${primaryKey}${auto}`;
     }
 
     // Public accessor for the resolved SQLite column type (affinity) of a
@@ -138,7 +147,7 @@ class migrationSQLiteQuery {
         // If a full column spec is provided, map it to a proper SQLite column definition
         if(table.column){
             const def = this.#columnMapping(table.column);
-            return `ALTER TABLE ${table.tableName}
+            return `ALTER TABLE ${q(table.tableName)}
         ADD COLUMN ${def}`;
         }
         // Fixed: Support direct column definitions (when table itself IS the column spec)
@@ -149,12 +158,12 @@ class migrationSQLiteQuery {
             // allows REFERENCES on ADD COLUMN; the column must default to NULL
             // when foreign keys are enforced, which schema.js ensures).
             if (table.__fkRef) def += this.columnReferencesClause(table.__fkRef);
-            return `ALTER TABLE ${table.tableName}
+            return `ALTER TABLE ${q(table.tableName)}
         ADD COLUMN ${def}`;
         }
-        // Fallback legacy behavior: raw name provided must include full definition if caller wants type/constraints
-        return `ALTER TABLE ${table.tableName}
-        ADD COLUMN ${table.name}`;
+        // Only a name: a column without a type. Or a whole definition ('note TEXT NOT NULL'), which stays as it is.
+        return `ALTER TABLE ${q(table.tableName)}
+        ADD COLUMN ${q(table.name)}`;
 
         /*
             column definations
@@ -178,13 +187,13 @@ class migrationSQLiteQuery {
     }
 
     insertInto(name, table){
-        return `INSERT INTO ${name} (${this.#getTableColumns(table)})
+        return `INSERT INTO ${q(name)} (${this.#getTableColumns(table)})
         SELECT ${this.#getTableColumns(table)} FROM ${this.#tempTableName}`;
     }
 
     createTable(table){
         let queryVar = "";
-        const compositePk = compositePrimaryKeyClause(table);   // '' unless 2+ primary columns
+        const compositePk = compositePrimaryKeyClause(table, q);   // '' unless 2+ primary columns
         for (const key in table) {
             // Skip metadata properties (indexes, __compositeIndexes, __name, etc.)
             if(key === 'indexes' || key.startsWith('__')){
@@ -247,7 +256,7 @@ class migrationSQLiteQuery {
     }
 
     renameColumn(table){
-        return `ALTER TABLE ${table.tableName} RENAME COLUMN ${table.name} TO ${table.newName}`
+        return `ALTER TABLE ${q(table.tableName)} RENAME COLUMN ${q(table.name)} TO ${q(table.newName)}`
     }
 
     /** Table-level FOREIGN KEY clause (inline in CREATE TABLE). */
@@ -274,25 +283,25 @@ class migrationSQLiteQuery {
         // `where` is a raw, developer-authored SQL predicate (like the table/
         // column identifiers), not user input.
         const whereClause = indexInfo.where ? ` WHERE ${indexInfo.where}` : '';
-        return `CREATE ${uniqueKeyword}INDEX IF NOT EXISTS ${indexName} ON ${indexInfo.tableName}(${indexInfo.columnName})${whereClause}`;
+        return `CREATE ${uniqueKeyword}INDEX IF NOT EXISTS ${q(indexName)} ON ${q(indexInfo.tableName)}(${q(indexInfo.columnName)})${whereClause}`;
     }
 
     dropIndex(indexInfo){
         const indexName = indexInfo.indexName === true
             ? `idx_${indexInfo.tableName.toLowerCase()}_${indexInfo.columnName.toLowerCase()}`
             : indexInfo.indexName;
-        return `DROP INDEX IF EXISTS ${indexName}`;
+        return `DROP INDEX IF EXISTS ${q(indexName)}`;
     }
 
     createCompositeIndex(indexInfo){
-        const columns = indexInfo.columnsSql || indexInfo.columns.join(', ');
+        const columns = indexInfo.columnsSql || indexInfo.columns.map(q).join(', ');
         const uniqueKeyword = indexInfo.unique ? 'UNIQUE ' : '';
         const whereClause = indexInfo.where ? ` WHERE ${indexInfo.where}` : '';
-        return `CREATE ${uniqueKeyword}INDEX IF NOT EXISTS ${indexInfo.indexName} ON ${indexInfo.tableName}(${columns})${whereClause}`;
+        return `CREATE ${uniqueKeyword}INDEX IF NOT EXISTS ${q(indexInfo.indexName)} ON ${q(indexInfo.tableName)}(${columns})${whereClause}`;
     }
 
     dropCompositeIndex(indexInfo){
-        return `DROP INDEX IF EXISTS ${indexInfo.indexName}`;
+        return `DROP INDEX IF EXISTS ${q(indexInfo.indexName)}`;
     }
 
     /**
@@ -311,7 +320,7 @@ class migrationSQLiteQuery {
      */
     createFullTextIndex(info){
         const ftsTable = info.ftsTableName || `${info.tableName}_fts`;
-        const cols = info.columns.join(', ');
+        const cols = info.columns.map(q).join(', ');
         const newCols = info.columns.map(c => `new.[${c}]`).join(', ');
         const oldCols = info.columns.map(c => `old.[${c}]`).join(', ');
 
@@ -386,10 +395,10 @@ class migrationSQLiteQuery {
             return `'${escaped}'`;
         });
 
-        const columnList = columns.join(', ');
+        const columnList = columns.map(q).join(', ');
         const valueList = values.join(', ');
 
-        return `INSERT INTO ${tableName} (${columnList}) VALUES (${valueList})`;
+        return `INSERT INTO ${q(tableName)} (${columnList}) VALUES (${valueList})`;
     }
 
     /**
@@ -405,7 +414,7 @@ class migrationSQLiteQuery {
 
         const firstRow = dataArray[0];
         const columns = Object.keys(firstRow).filter(k => !k.startsWith('__'));
-        const columnList = columns.join(', ');
+        const columnList = columns.map(q).join(', ');
 
         const valueRows = dataArray.map(data => {
             const values = columns.map(col => {
@@ -425,7 +434,7 @@ class migrationSQLiteQuery {
             return `(${values.join(', ')})`;
         });
 
-        return `INSERT INTO ${tableName} (${columnList}) VALUES ${valueRows.join(', ')}`;
+        return `INSERT INTO ${q(tableName)} (${columnList}) VALUES ${valueRows.join(', ')}`;
     }
 
     /**
@@ -441,16 +450,16 @@ class migrationSQLiteQuery {
             .map(col => {
                 const val = data[col];
                 if(val === null || val === undefined){
-                    return `${col} = NULL`;
+                    return `${q(col)} = NULL`;
                 }
                 if(typeof val === 'boolean'){
-                    return `${col} = ${val ? '1' : '0'}`;
+                    return `${q(col)} = ${val ? '1' : '0'}`;
                 }
                 if(typeof val === 'number'){
-                    return `${col} = ${val}`;
+                    return `${q(col)} = ${val}`;
                 }
                 const escaped = seedText(val);
-                return `${col} = '${escaped}'`;
+                return `${q(col)} = '${escaped}'`;
             })
             .join(', ');
 
@@ -458,20 +467,20 @@ class migrationSQLiteQuery {
             .map(col => {
                 const val = where[col];
                 if(val === null || val === undefined){
-                    return `${col} IS NULL`;
+                    return `${q(col)} IS NULL`;
                 }
                 if(typeof val === 'boolean'){
-                    return `${col} = ${val ? '1' : '0'}`;
+                    return `${q(col)} = ${val ? '1' : '0'}`;
                 }
                 if(typeof val === 'number'){
-                    return `${col} = ${val}`;
+                    return `${q(col)} = ${val}`;
                 }
                 const escaped = seedText(val);
-                return `${col} = '${escaped}'`;
+                return `${q(col)} = '${escaped}'`;
             })
             .join(' AND ');
 
-        return `UPDATE ${tableName} SET ${setClause} WHERE ${whereClause}`;
+        return `UPDATE ${q(tableName)} SET ${setClause} WHERE ${whereClause}`;
     }
 
     /**
@@ -485,20 +494,20 @@ class migrationSQLiteQuery {
             .map(col => {
                 const val = where[col];
                 if(val === null || val === undefined){
-                    return `${col} IS NULL`;
+                    return `${q(col)} IS NULL`;
                 }
                 if(typeof val === 'boolean'){
-                    return `${col} = ${val ? '1' : '0'}`;
+                    return `${q(col)} = ${val ? '1' : '0'}`;
                 }
                 if(typeof val === 'number'){
-                    return `${col} = ${val}`;
+                    return `${q(col)} = ${val}`;
                 }
                 const escaped = seedText(val);
-                return `${col} = '${escaped}'`;
+                return `${q(col)} = '${escaped}'`;
             })
             .join(' AND ');
 
-        return `DELETE FROM ${tableName} WHERE ${whereClause}`;
+        return `DELETE FROM ${q(tableName)} WHERE ${whereClause}`;
     }
 
 
