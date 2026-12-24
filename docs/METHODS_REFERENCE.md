@@ -128,6 +128,7 @@ The version in brackets is the one a method came in, from 1.33 on.
 | `await ctx.database.explain(() => reads)` | `ToQueryString` + `EXPLAIN` | How the database runs each read the function sends: `[{ sql, params, plan }]`, the plan in the engine's own words; takes no SQL text (1.48.0) |
 | `await ctx.database.analyze('Card')` | — | `ANALYZE`: refresh the planner's statistics after loading many rows (1.48.0) |
 | `await ctx.database.pragma(name, value?)` | connection string keywords | Read or set a SQLite pragma on this connection; throws on other engines (1.48.0) |
+| `await ctx.database.size()` | `pg_database_size()` | Bytes the database takes on disk, on every engine (1.62.0) |
 | `await ctx.database.backup(file)` | `SqliteConnection.BackupDatabase` | Copy the SQLite database into a new file while it is in use: one moment of it, with what is still in the `-wal` file and nothing of an open transaction. Never over a file that exists; throws on other engines (1.62.0) |
 | `await ctx.database.now()` | `DateTime.UtcNow` inside a query | The database server's clock in milliseconds (1.45.0) |
 | `ctx.injectFault({ op, table, column, when, error, times })` / `ctx.clearFaults()` | `IDbCommandInterceptor` throwing | Tests: fail the next matching statement `before` it runs or `after` it ran, without touching internals; returns `{ hits, remaining, remove() }` (1.43.0) |

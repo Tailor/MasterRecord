@@ -1,5 +1,5 @@
 /**
- * ctx.database.explain(fn), analyze(table) and pragma(name, value), new in 1.48.
+ * ctx.database.explain(fn), analyze(table) and pragma(name, value), new in 1.48, and size(), new in 1.62.
  *
  * SQLite always runs; MySQL and PostgreSQL run when MR_TEST_MYSQL_URL / MR_TEST_PG_URL are set (see engineTargets.js).
  */
@@ -30,7 +30,7 @@ const ENGINES = [
 after(async () => { await masterrecord.context.closeAll(); fs.rmSync(root, { recursive: true, force: true }); });
 
 for (const eng of ENGINES) {
-    test(`${eng.name}: explain, analyze and pragma`, { skip: eng.target ? false : `set ${eng.envVar} to run` }, async () => {
+    test(`${eng.name}: explain, analyze, pragma and size`, { skip: eng.target ? false : `set ${eng.envVar} to run` }, async () => {
         class plansContext extends masterrecord.context { constructor() { super(); this.env(eng.target); this.dbset(PlNote); } }
         const ctx = new plansContext();
         await ctx.database.ensureCreated();
@@ -56,6 +56,9 @@ for (const eng of ENGINES) {
             await assert.rejects(ctx.database.explain(async () => { throw new Error('from the reads'); }), /from the reads/);
             await assert.rejects(ctx.database.analyze('Nothing'), /does not exist/);
             await assert.rejects(ctx.database.analyze('PlNote"; DROP TABLE "PlNote'), /identifiers/);
+
+            const bytes = await ctx.database.size();
+            assert.ok(Number.isInteger(bytes) && bytes >= 16384, `size(): ${bytes}`);
 
             if (eng.name !== 'sqlite') { await assert.rejects(ctx.database.pragma('cache_size'), /SQLite setting/); return; }
             const ids = async () => (await ctx.PlNote.where((n) => n.id < $$, 4).toObjectList()).map((n) => n.id);

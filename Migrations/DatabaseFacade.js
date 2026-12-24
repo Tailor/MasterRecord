@@ -809,6 +809,22 @@ class DatabaseFacade {
         }
     }
 
+    /**
+     * How many bytes the database takes on disk, tables and indexes together (1.62.0).
+     *
+     * SQLite: the file without its `-wal`. PostgreSQL: the whole database, every schema of it. MySQL: what its statistics say,
+     * which may lag behind (`analyze()` refreshes them).
+     * @returns {Promise<number>}
+     */
+    async size() {
+        await this._ready();
+        const db = this.__dbType();
+        const rows = db === 'postgres' ? await this.__rows('SELECT pg_database_size(current_database()) AS bytes')
+            : db === 'mysql' ? await this.__rows('SELECT COALESCE(SUM(data_length + index_length), 0) AS bytes FROM information_schema.tables WHERE table_schema = DATABASE()')
+                : await this.__rows('SELECT page_count * page_size AS bytes FROM pragma_page_count(), pragma_page_size()');
+        return Number(rows[0].bytes);
+    }
+
     /** Migration ids recorded as applied, oldest first (EF: GetAppliedMigrations). */
     async getAppliedMigrations() {
         await this._ready();

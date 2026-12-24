@@ -1213,6 +1213,7 @@ const plans = await db.database.explain(() => db.Post.where(p => p.author_id == 
 plans[0].plan;                                      // the plan, in the engine's own words; also .sql and .params
 
 await db.database.analyze('Post');                  // refresh the planner's statistics after a large load
+await db.database.size();                           // bytes on disk
 await db.database.pragma('journal_mode', 'WAL');    // SQLite only: read or set a pragma
 await db.database.backup('/backups/cards.sqlite3'); // SQLite only: a safe copy while the database is in use
 ```
