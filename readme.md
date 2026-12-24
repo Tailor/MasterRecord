@@ -1110,7 +1110,7 @@ const orderId = await db.transaction(async () => {
 });     // commits; if the function throws, everything in it is undone and the error is yours
 ```
 
-Without a function: `await db.beginTransaction()`, then `await db.commit()` or `await db.rollback()`. Inside a transaction,
+Without a function: `await db.beginTransaction()`, then `await db.commit()` or `await db.rollback()`. A context that closes before either is rolled back. Inside a transaction,
 `createSavepoint(name)` marks a point. `rollbackToSavepoint(name)` undoes what came after it, `releaseSavepoint(name)` keeps it; both end the savepoint.
 
 ### Transaction options: isolation and SQLite's write lock (1.42.0)

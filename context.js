@@ -4667,6 +4667,12 @@ class context {
      * db.close();  // Close connections
      */
     async close() {
+        // A beginTransaction() that nobody finished is taken back (EF's Dispose does the same). Left open, it would keep
+        // its rows and the shared connection, and every later write would wait for it. transaction(fn) ends itself.
+        const unfinished = this.__userTx;
+        if (unfinished && !unfinished.followed && !unfinished.ending) {
+            await this._end('rollback', unfinished).catch(() => { /* the connection is gone, and the transaction with it */ });
+        }
         // Release the change tracker (EF's Dispose clears the ChangeTracker):
         // detach every tracked entity and drop the dirty index so a request-
         // scoped context frees all its entities immediately on close, instead of

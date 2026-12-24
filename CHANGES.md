@@ -7,6 +7,7 @@ Tested on SQLite, PostgreSQL 16 and MySQL 8.4.
 - **`await ctx.database.backup(file)`** copies the SQLite database into a new file while others read and write it: one moment of it, with the rows that are still in the `-wal` file and nothing of a transaction that is open. It never writes over a file, and it leaves no half file when it fails. On PostgreSQL and MySQL it is an error that names `pg_dump` and `mysqldump`.
 - **`await ctx.database.size()`** says how many bytes the database takes on disk, on every engine.
 - **`upsert()` of rows that come with their own ids, on PostgreSQL:** the next new row failed with `duplicate key value`. It gets a free id now, as after `insert()`. Moving rows from one database to another needs no statement of your own for that any more.
+- **`close()` with a `beginTransaction()` that was neither committed nor rolled back** takes it back. It stayed open on the shared connection, and every later write of the app waited for it until a restart. `transaction(fn)` always ended itself.
 
 ## v1.61.0 — every fault that we know of, in one version
 
