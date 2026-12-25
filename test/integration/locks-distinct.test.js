@@ -72,7 +72,8 @@ for (const eng of ENGINES) {
         assert.equal(await c.LkJob.where('j => j.state == $$', 'ready').sum('j => j.id'), 6);
         assert.deepEqual([await c.LkJob.min((j) => j.id), await c.LkJob.max((j) => j.id), await c.LkJob.avg((j) => j.id)], [1, 4, 2.5]);
         assert.equal(await c.LkJob.sumLength((j) => j.user_ref), 9);
-        await assert.rejects(() => c.LkJob.sum((j) => j.id + 1), /names one column/);
+        assert.equal(Number(await c.LkJob.sum((j) => j.id + 1)), 14, 'a value worked out from the row');
+        await assert.rejects(async () => c.LkJob.sum('j => j.id.toFixed()'), /toFixed|names one column/);
         await assert.rejects(() => c.LkJob.countDistinct((j) => j.nope), /'nope' is not a column of LkJob/);
         const groups = await c.LkJob.groupBy('j => j.team')
             .aggregate({ people: ['countDistinct', 'j => j.user_ref'], n: 'count' }, { orderBy: [['team', 'asc']], having: { n: ['>=', 1] } });
@@ -117,7 +118,7 @@ for (const eng of ENGINES) {
         const teams = await c.LkJob.where('j => j.id > $$', 0).groupBy('j => j.team')
             .aggregate({ annJobs: ['count', null, { when: { user_ref: 'ann' } }] }, { having: { annJobs: ['>', 1] } });
         assert.deepEqual(teams.map((t) => t.team), ['a']);
-        await assert.rejects(() => c.LkJob.groupBy('j => j.team').aggregate({ x: ['count', null, { when: {} }] }), /when: needs an object/);
+        await assert.rejects(() => c.LkJob.groupBy('j => j.team').aggregate({ x: ['count', null, { when: {} }] }), /when: needs a condition such as .*, or an object of/);
         await assert.rejects(() => c.LkJob.groupBy('j => j.team').aggregate({ x: ['count', null, { when: { nope: 1 } }] }), /'nope' is not a column/);
     });
 

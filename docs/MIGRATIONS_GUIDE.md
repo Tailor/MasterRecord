@@ -285,6 +285,7 @@ await this.dropForeignKey({ tableName: 'Post', column: 'author_id', withIndex: t
 - A default that the class does not have goes.
 - A column that the class does not have stays, with its values. Before 1.61.0 SQLite dropped it when it had to make the table again.
 - Rules, indexes and foreign keys of columns that are there stay as they are, and so does the expression of a computed column.
+  A `check()` that the class has and the table has not is named in the log (1.62.0); `addCheck()` adds it.
 
 ### Making a column optional in place: `dropNotNull`
 
@@ -363,6 +364,8 @@ await schema.createGuard({ tableName: 'WorkspaceMessage', name: 'no_inserts', on
 | Condition | Means |
 |---|---|
 | `{ column, equals: v }` / `{ column, notEquals: v }` | `NEW.column = v` / `<> v`; `v` is a string, finite number or boolean. SQL rules: a NULL column matches neither |
+| `{ column, greaterThan: v }`, `atLeast`, `lessThan`, `atMost` | `>`, `>=`, `<`, `<=` (1.62.0) |
+| `{ column, in: [v, …] }` / `{ column, notIn: [v, …] }` | `NEW.column [NOT] IN (…)`; a NULL column matches neither (1.62.0) |
 | `{ column, isNull: true \| false }` | `NEW.column IS [NOT] NULL` |
 | `{ exists: { tableName, match: { theirColumn: 'newRowColumn' } } }` | a row of `tableName` matches on every pair; `notExists` for none |
 | `{ all: [...] }` / `{ any: [...] }` / `{ not: cond }` | AND / OR / NOT |
@@ -407,6 +410,27 @@ unchanged for older migrations; it is SQL text, so new code uses the condition.
 
 The same `where` works on an index that the context or the entity class declares (1.55.0). Before, `createTable()` and `ensureCreated()` made such an index
 without it, so a unique one held for all rows; a table that has it keeps it until a migration drops it and makes it again.
+
+### An index over what a row counts as (1.62.0)
+
+A key of `createCompositeIndex()`, `compositeIndex()` and `static compositeIndexes` may be more than a column:
+
+```javascript
+await this.createCompositeIndex({ tableName: 'Tag', indexName: 'ux_tag_name', unique: true, columns: [
+    { column: 'tenant_id', ifNull: 0 },                        // COALESCE(tenant_id, 0)
+    { column: 'matter_id', ifNull: [{ column: 'person_id' }, 0] },   // the first of them that has a value
+    { column: 'name', lower: true },                           // lower(name)
+] });
+```
+
+- `ifNull` takes a text, a finite number, a boolean, `{ column }`, or a list of them with the value last. Give a value
+  of the column's type that no row has: in a unique index a row without a value and a row with that value are the same.
+- `lower` works together with `ifNull`. `order` and `collation` may stand beside them.
+- A query uses such an index when its condition has the same expression. For a unique rule that does not matter.
+- MySQL needs 8.0.13 or newer. It refuses an expression that names an `AUTO_INCREMENT` column or gives a `text()`; a `string()` is fine.
+- When a column that an expression names is dropped, the index goes with it. When it is renamed, the index follows.
+- `ctx.database.listIndexes()` reports such a key as `{ column: null, …, expression: 'lower(name)' }`, in the words of the
+  database; `columns` has only the keys that are a column.
 
 ### Reading the schema (`ctx.database`)
 

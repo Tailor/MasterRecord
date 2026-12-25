@@ -1,12 +1,13 @@
 // Version 0.1.0 - Complete PostgreSQL implementation with pg 8.16.3
 import { setClause } from './QueryLanguage/setterOps.js';
+import { placed } from './QueryLanguage/rowValue.js';
 import { isLikeFunc, likeSql } from './QueryLanguage/likeSql.js';
-import { arithSql } from './QueryLanguage/arithSql.js';
+import { arithSql, fieldOf } from './QueryLanguage/arithSql.js';
 import { aliasSql } from './QueryLanguage/aliasSql.js';
 import { groupSql } from './QueryLanguage/conditionTree.js';
 import { booleanSql, listSql, textSql } from './QueryLanguage/literalSql.js';
 import { hasTake } from './QueryLanguage/queryScript.js';
-import { aggregateSql } from './QueryLanguage/aggregateSql.js';
+import { orderBySql } from './QueryLanguage/orderSql.js';
 import tools from './Tools.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
 import { columnForm } from './Entity/storedValue.js';
@@ -14,19 +15,15 @@ import { isDateColumn, postgresDateText } from './Entity/dates.js';
 import { logCommand } from './logging.js';
 import { checkFault } from './faults.js';
 import { isInside } from './transactionFlow.js';
-import { relationOfColumn } from './parentLinks.js';
-import pg from 'pg';
 import { filterSql, ownParams, isRanked } from './QueryLanguage/filterSql.js';
 import { searchSql } from './QueryLanguage/postgresSearch.js';
 import { advanceSequence } from './QueryLanguage/postgresSequence.js';
-
-const { Pool } = pg;
 
 const WHOLE_TYPES = new Set(['integer', 'int', 'bigint']);
 
 /** Whether a column holds whole numbers; a foreign key is known by its own name or by the relation's. */
 function isWhole(entity, name) {
-    const def = entity[name] || entity[relationOfColumn(entity, name)?.field];
+    const def = fieldOf(entity, name);
     return Boolean(def) && WHOLE_TYPES.has(def.type);
 }
 
@@ -62,33 +59,6 @@ class postgresEngine {
         // Already-quoted identifiers pass through unchanged.
         if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) return s;
         return `"${s.replace(/"/g, '""')}"`;
-    }
-
-    /**
-     * Initialize PostgreSQL connection pool
-     * @param {Object} config - PostgreSQL connection config
-     */
-    async initialize(config) {
-        this.pool = new Pool({
-            host: config.host || 'localhost',
-            port: config.port || 5432,
-            database: config.database,
-            user: config.user,
-            password: config.password,
-            max: config.max || 20,
-            idleTimeoutMillis: config.idleTimeoutMillis || 30000,
-            connectionTimeoutMillis: config.connectionTimeoutMillis || 2000,
-        });
-
-        // Test connection
-        try {
-            const client = await this.pool.connect();
-            console.log('PostgreSQL connected successfully');
-            client.release();
-        } catch (err) {
-            console.error('PostgreSQL connection error:', err);
-            throw err;
-        }
     }
 
     /**
@@ -155,58 +125,35 @@ class postgresEngine {
     // The compiled WHERE already holds $1..$n; SET parameters continue from n+1
     // (Postgres placeholders are numbered, not positional, so text order is free).
 
-    async executeUpdate(query, entity, setters){
+    async executeUpdate(query, entity, setters, returning){
         const alias = this.getEntity(entity.__name, query.entityMap) || entity.__name;
-        const whereParams = ownParams(query);
-        const whereSql = filterSql(this, query, entity, whereParams);
-        const params = [...whereParams];
-        const setSql = setClause(setters, (c) => this._q(c), (v) => { params.push(v); return `$${params.length}`; });
-        const sql = `UPDATE ${this._q(entity.__name)} AS ${alias} SET ${setSql} ${whereSql}`;
-        return this.affectedRows(await this._runWithParams(sql, params));
+        const params = ownParams(query);
+        const whereSql = filterSql(this, query, entity, params);
+        const setSql = setClause(setters, {
+            db: 'postgres',
+            quote: (c) => this._q(c),
+            place: (v, cast = '') => { params.push(v); return `$${params.length}${cast}`; },
+            write: (v) => placed(v.write(this, alias), params, 'postgres'),
+        });
+        return this._written(`UPDATE ${this._q(entity.__name)} AS ${alias} SET ${setSql} ${whereSql}`, params, returning);
     }
 
-    async executeDelete(query, entity){
+    async executeDelete(query, entity, returning){
         const alias = this.getEntity(entity.__name, query.entityMap) || entity.__name;
-        const whereParams = ownParams(query);
-        const whereSql = filterSql(this, query, entity, whereParams);
-        const sql = `DELETE FROM ${this._q(entity.__name)} AS ${alias} ${whereSql}`;
-        return this.affectedRows(await this._runWithParams(sql, whereParams));
+        const params = ownParams(query);
+        const whereSql = filterSql(this, query, entity, params);
+        return this._written(`DELETE FROM ${this._q(entity.__name)} AS ${alias} ${whereSql}`, params, returning);
+    }
+
+    /** Run a set-based write: how many rows it reached, or with `returning` the rows. */
+    async _written(sql, params, returning){
+        if(!returning) return this.affectedRows(await this._runWithParams(sql, params));
+        return (await this._runWithParams(`${sql} RETURNING ${returning.sql}`, params)).rows;
     }
 
     /** Scalar aggregate over the query's rows (EF Sum/Average/Min/Max): fn in SUM|AVG|MIN|MAX. */
     /** Run a SELECT and return its rows as plain objects (joins, see QueryLanguage/joinQuery.js). */
     async selectRows(sql, params = []){
-        const result = await this._runWithParams(sql, params);
-        return result && result.rows ? result.rows : [];
-    }
-
-    /** EF GroupBy + aggregates (see SQLite engine for the contract). Positional params continue after the WHERE's. */
-    async getGrouped(queryObject, entity, groups, aggs, having, orderBy){
-        const q = queryObject.script;
-        const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
-        const qi = (n) => this._q(n);
-        // WHERE is numbered $1..$k first; aggregate and HAVING values continue from $k+1.
-        const params = q.parameters ? [...q.parameters.getParams()] : [];
-        const place = (v, column) => {
-            params.push(v);
-            const placeholder = `$${params.length}`;
-            return column && isWhole(entity, column) ? this._wideEnough(v, placeholder) : placeholder;
-        };
-        const col = (c) => `${alias}.${qi(c)}`;
-        const of = (c) => this._numeric(col(c), entity[c]);
-        const whole = (a) => a.fn === 'COUNT' || isWhole(entity, a.column) || entity[a.column]?.type === 'boolean';
-        const sel = [
-            ...groups.map(g => `${alias}.${qi(g.column)} AS ${qi(g.column)}`),
-            // COUNT is bigint on Postgres; cast it to int so the driver returns a number
-            // (EF/Npgsql does the same). SUM/AVG must NOT be cast — they can be fractional.
-            ...aggs.map(a => `${aggregateSql(a, col, place, of)}${a.fn === 'COUNT' ? '::int' : ''} AS ${qi(a.alias)}`),
-        ].join(', ');
-        let sql = `SELECT ${sel} ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)} GROUP BY ${groups.map(g => `${alias}.${qi(g.column)}`).join(', ')}`;
-        if (having && having.length) {
-            sql += ' HAVING ' + having.map(h => { const e = aggregateSql(h.agg, col, place, of); return `${e} ${h.op} ${whole(h.agg) ? this._wideEnough(h.value, place(h.value)) : place(h.value)}`; }).join(' AND ');
-        }
-        sql += (orderBy && orderBy.length) ? ` ORDER BY ${orderBy.map(o => `${qi(o.name)}${o.desc ? ' DESC' : ' ASC'}`).join(', ')}` : ` ORDER BY ${groups.map(g => qi(g.column)).join(', ')}`;
-        sql += ` ${this.buildLimit(q)} ${this.buildSkip(q)}`;
         const result = await this._runWithParams(sql, params);
         return result && result.rows ? result.rows : [];
     }
@@ -232,7 +179,7 @@ class postgresEngine {
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
         const col = `${alias}.${this._q(column)}`;
         const params = ownParams(q);
-        const sql = `SELECT OCTET_LENGTH(${col}) AS size, SUBSTRING(${col} FROM ${start + 1} FOR ${length}) AS bytes ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)} ${this.buildOrderBy(q, entity)} LIMIT 1`;
+        const sql = `SELECT OCTET_LENGTH(${col}) AS size, SUBSTRING(${col} FROM ${start + 1} FOR ${length}) AS bytes ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)} ${this.buildOrderBy(q, entity, params)} LIMIT 1`;
         const result = await this._runWithParams(sql, params);
         return result && result.rows && result.rows[0] ? result.rows[0] : null;
     }
@@ -552,7 +499,7 @@ class postgresEngine {
         // The previous order placed LIMIT/OFFSET before ORDER BY, which Postgres rejects as a syntax error.
         let selectClause = this.buildSelectString(query, entity);
         const whereClause = filterSql(this, query, entity, params);
-        let orderByClause = this.buildOrderBy(query, entity);
+        let orderByClause = this.buildOrderBy(query, entity, params);
 
         // A search adds its rank as __rank and sorts by it, unless the query
         // has an order of its own.
@@ -717,6 +664,7 @@ class postgresEngine {
         const placeholder = (name) => (p) => (whole(name) ? $that._wideEnough(valueOf(p), p) : p);
 
         const exprToSql = (expr) => {
+            if (expr.func === 'EXISTS') return `${expr.negate ? 'NOT ' : ''}EXISTS (${$that._withSubqueries(expr.arg, query)})`;
             // Use the field name verbatim for SQL emission so it matches the
             // actual column case. The capitalized form is only used for the
             // navigational-relationship lookup (PascalCase keys like `User`).
@@ -742,11 +690,12 @@ class postgresEngine {
                 return `${entityRef}.${$that._q(field)} ${func} ${arg}`;
             }
             if(expr.func === 'arith' && expr.arith){
-                // b.used + b.held + $$ <= b.limit: arithmetic over this row's columns.
-                const columns = [...expr.arith.left, ...expr.arith.right].filter((t) => t.column).map((t) => t.column);
-                // Two integers can come to more than an integer holds, and PostgreSQL then refuses the query.
-                const column = (c, reckoned) => `${entityRef}.${$that._q(c)}${reckoned && whole(c) ? '::bigint' : ''}`;
-                const sql = arithSql(expr.arith, column, columns.length && columns.every(whole) ? placeholder(columns[0]) : undefined);
+                // b.used + b.held + $$ <= b.limit: worked out from this row's columns.
+                const sql = arithSql(expr.arith, {
+                    db: 'postgres',
+                    column: (t) => ({ sql: `${entityRef}.${$that._q(t.column)}`, def: fieldOf(mainQuery, t.column) }),
+                    param: (p, about) => (about.whole ? $that._wideEnough(valueOf(p), p) : p),
+                });
                 return expr.arith.negate ? `NOT (${sql})` : sql;
             }
             if(expr.argColumn){
@@ -835,37 +784,8 @@ class postgresEngine {
      * implementation treated `query.orderBy` as a plain string and silently
      * dropped the clause because the fluent API never produces that shape.
      */
-    buildOrderBy(query, entity) {
-        let orderByType = "ASC";
-        let orderByEntity = query.orderBy;
-        if (orderByEntity === false || orderByEntity === undefined) {
-            orderByType = "DESC";
-            orderByEntity = query.orderByDesc;
-        }
-
-        // Security: Validate field exists in entity before interpolating into SQL.
-        if (entity && orderByEntity && orderByEntity.selectFields) {
-            for (const item in orderByEntity.selectFields) {
-                const field = orderByEntity.selectFields[item];
-                if (!entity[field]) {
-                    throw new Error(`Invalid ORDER BY field: ${field} not found in ${entity.__name || 'entity'}`);
-                }
-            }
-        }
-
-        const entityStr = this.getEntity(query.parentName, query.entityMap);
-        const fieldList = [];
-        for (const item in (orderByEntity ? orderByEntity.selectFields : {})) {
-            fieldList.push(`${entityStr}.${this._q(orderByEntity.selectFields[item])} ${orderByType}`);
-        }
-        let out = fieldList.length ? `ORDER BY ${fieldList.join(', ')}` : "";
-        // thenBy / thenByDescending (EF ThenBy)
-        const thenBy = Array.isArray(query.thenBy) ? query.thenBy : [];
-        if (thenBy.length) {
-            const extra = thenBy.map(t => `${entityStr}.${this._q(t.field)} ${t.dir === 'DESC' ? 'DESC' : 'ASC'}`);
-            out = out ? `${out}, ${extra.join(', ')}` : `ORDER BY ${extra.join(', ')}`;
-        }
-        return out;
+    buildOrderBy(query, entity, params) {
+        return orderBySql(this, query, entity, params, 'postgres');
     }
 
     getEntity(name, list) {
@@ -1312,7 +1232,7 @@ class postgresEngine {
         if(options && options.isolation && !level){ throw new Error(`masterrecord: unknown transaction isolation ${JSON.stringify(options.isolation)}`); }
         const client = await this.pool.connect();
         try {
-            await client.query(level ? `BEGIN ISOLATION LEVEL ${level}` : 'BEGIN');
+            await client.query(`BEGIN${level ? ` ISOLATION LEVEL ${level}` : ''}${options.readOnly ? ' READ ONLY' : ''}`);
         } catch (e) {
             client.release();
             throw e;

@@ -136,9 +136,7 @@ export async function joinNewParents(context, rows, onAdded, inSave = []) {
         round = [];
         for (const { parent, set } of found) {
             if (saved.has(parent)) {
-                for (const [name, value] of [['__entity', set.__entity], ['__state', 'track']]) {
-                    Object.defineProperty(parent, name, { value, writable: true, enumerable: false, configurable: true });
-                }
+                tools.note(parent, { __entity: set.__entity, __state: 'track' });
                 continue;
             }
             set.add(parent);

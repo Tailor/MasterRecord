@@ -11,6 +11,7 @@ import { tokenize, syntaxOf, notNullRanges, mysqlDefinitionWithNull, mysqlColumn
 import { foreignKeysOf, sqliteForeignKeys } from './sqliteForeignKeys.js';
 import { targetIn } from './foreignKeys.js';
 import { sqliteTable } from './sqliteRebuild.js';
+import { expressionIn } from './indexKeys.js';
 import { checksOf, clausesOf, columnsOf, isAuto, mysqlChecks, nameOfCheck, postgresObjects, withNames } from './checks.js';
 
 /** The tokens of a statement; [] when it cannot be read. */
@@ -192,7 +193,9 @@ export class PlannedSchema {
         this.dialect = context.isSQLite ? 'sqlite' : context.isMySQL ? 'mysql' : 'postgres';
         this.empty = empty;
         this._engine = context._SQLEngine;
-        this._facade = context.database;
+        // Its questions go to the database itself, also while planOn() has the planned engine in the context: that one
+        // waits until every statement is read, and reading a statement can be what asks.
+        this._facade = Object.create(context.database, { context: { value: Object.create(context, { _SQLEngine: { value: this._engine } }) } });
         this._tables = new Map();              // key of a name -> the table; null once it is dropped
         this._followed = Promise.resolve();    // statements are read one after the other
         this._texts = [];                      // SQLite: those that change what there is, as they were given
@@ -419,13 +422,14 @@ export class PlannedSchema {
     _addIndex(table, name, unique, r, tail = '') {
         if (table.indexes.some(i => i.name === name)) return;
         const keys = split(r.group() || [], ',').map(part => {
-            const column = r.on(part).name();
-            return { column, order: part.some(t => isWord(t, 'DESC')) ? 'desc' : 'asc', collation: null, prefixLength: null };
+            const expression = expressionIn(r.sql, part, this.dialect);
+            const column = expression ? null : r.on(part).name();
+            return { column, order: part.some(t => isWord(t, 'DESC')) ? 'desc' : 'asc', collation: null, prefixLength: null, ...(expression ? { expression } : {}) };
         });
         const where = r.take('WHERE') ? r.text(r.rest()) : null;
-        this._keyIndexGoes(table, keys[0]?.column);
+        if (keys[0]?.column) this._keyIndexGoes(table, keys[0].column);
         table.indexes.push({
-            name, table: table.name, unique, columns: keys.map(k => k.column), keys,
+            name, table: table.name, unique, columns: keys.map(k => k.column).filter(column => column !== null), keys,
             partial: where !== null, predicate: where, valid: true, ready: true, origin: 'index',
             ...(this.dialect === 'postgres' ? { tail, uses: columnsOf(tail, table.columns.map(c => c.name), this.dialect) } : {}),
         });
@@ -550,14 +554,16 @@ export class PlannedSchema {
 
     _renameColumn(table, column, name) {
         if (!column || !name) return;
+        const called = new Map([[column.name.toLowerCase(), name]]);
+        const text = (sql) => withNames(sql, called, this.dialect);
         for (const index of table.indexes) {
             index.columns = index.columns.map(c => (c === column.name ? name : c));
-            index.keys = index.keys.map(k => (k.column === column.name ? { ...k, column: name } : k));
+            index.keys = index.keys.map(k => (k.column === column.name ? { ...k, column: name } : k.expression ? { ...k, expression: text(k.expression) } : k));
+            index.predicate = text(index.predicate);
         }
-        const called = new Map([[column.name.toLowerCase(), name]]);
         const now = (columns) => columns.map(c => (called.has(c) ? name.toLowerCase() : c));
-        for (const index of table.indexes) if (index.uses) Object.assign(index, { uses: now(index.uses), tail: withNames(index.tail, called, this.dialect) });
-        for (const rule of table.constraints) Object.assign(rule, { columns: now(rule.columns), ...(rule.type === 'c' ? { sql: withNames(rule.sql, called, this.dialect) } : {}) });
+        for (const index of table.indexes) if (index.uses) Object.assign(index, { uses: now(index.uses), tail: text(index.tail) });
+        for (const rule of table.constraints) Object.assign(rule, { columns: now(rule.columns), ...(rule.type === 'c' ? { sql: text(rule.sql) } : {}) });
         for (const key of table.foreignKeys) {
             if (key.columns) key.columns = key.columns.map(c => (c === column.name ? name : c));
             else if (key.column === column.name) key.column = name;
@@ -727,7 +733,7 @@ export class PlannedSchema {
     }
 }
 
-const NOTHING = { get: null, all: [], getCount: { count: 0 }, getGrouped: [], getAggregate: null, getByteSlice: null };
+const NOTHING = { get: null, all: [], getCount: { count: 0 }, getAggregate: null, getByteSlice: null };
 
 /**
  * An engine for a migration that is written down and not run. Every statement
@@ -762,7 +768,11 @@ function plannedEngine(plan, engine, write) {
         planned._runWithParams = async (sql, params, options) => (onlyReads(sql, plan.dialect) ? engine._runWithParams(sql, params, options) : put(sql, params));
     }
     planned.affectedRows = () => 1;
-    for (const name of ['executeUpdate', 'executeDelete']) planned[name] = async (...args) => { await engine[name].apply(planned, args); return 0; };
+    planned._runReturning = (sql, params) => { put(sql, params); return []; };
+    planned.selectRows = async (sql, ...more) => (await plan.readsNew(sql) ? [] : engine.selectRows(sql, ...more));
+    // Nothing is changed yet, so no row was reached: 0, and no rows for { returning }, their last argument.
+    planned.executeUpdate = async (query, entity, setters, returning) => { await engine.executeUpdate.call(planned, query, entity, setters, returning); return returning ? [] : 0; };
+    planned.executeDelete = async (query, entity, returning) => { await engine.executeDelete.call(planned, query, entity, returning); return returning ? [] : 0; };
     const refuseUnknownKey = (row) => {
         const key = tools.getPrimaryKeyObject(row.__entity);
         const value = key ? tools.dataValue(row, key) : null;

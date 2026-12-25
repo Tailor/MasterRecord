@@ -10,10 +10,12 @@ import { CONFIG_OF, triggerName } from '../QueryLanguage/postgresSearch.js';
 import { hasDefaultOf } from './liveDefault.js';
 import { advanceSequence } from '../QueryLanguage/postgresSequence.js';
 import { _poolKey } from '../context.js';
+import { assertDatabaseName } from './RelationalDatabaseCreator.js';
 import { wordsOf, mysqlColumnLine, mysqlDefinitionWithType, normalizeDropNotNullSpec, sqliteDropNotNull, mysqlDropNotNull, postgresDropNotNull } from './dropNotNull.js';
 import { checkClause, columnOf, defaultClause, fieldOf, fillEmpty, hasOwnColumn, sqliteCannotAdd } from './ddlClauses.js';
 import { TEMP, sqliteTable, withColumn, withChangedColumn, rebuildStatements, runRebuild, scriptStatements, isUniqueIn, withoutColumn } from './sqliteRebuild.js';
 import { checksIn, columnsOf, findChecks, hasCheck, isAuto, mysqlChecks, postgresObjects, withCheck, withNames, withoutChecks } from './checks.js';
+import { namesIn, readKey } from './indexKeys.js';
 import { sqliteForeignKeys, sqliteDropForeignKeys } from './sqliteForeignKeys.js';
 import { foreignKeyOf, foreignKeysOfClass, keysIn, targetIn, withClause, withoutKeys } from './foreignKeys.js';
 import { normalizeGuardSpec, createGuardStatements, dropGuardStatements, normalizeIndexPredicate, predicateSql, withColumns } from './guards.js';
@@ -66,36 +68,29 @@ class schema{
     /**
      * Create MySQL database using stored config (no existing connection needed).
      * Used when the initial connection fails because the database doesn't exist.
+     * Throws when the server refuses it.
      */
     async _createDatabaseFromConfig(){
+        const config = this.context._dbConfig;
+        if(!config || !config.database){ return; }
+        const dbName = assertDatabaseName(config.database);
+        // Connect without specifying database
+        const adminConfig = { ...config };
+        delete adminConfig.database;
+        delete adminConfig.type;
+        const admin = new MySQLAsyncClient(adminConfig);
+        await admin.connect();
         try{
-            const config = this.context._dbConfig;
-            if(!config || !config.database){ return; }
-            const dbName = config.database;
-            // Validate database name
-            if(!/^[a-zA-Z0-9_-]+$/.test(dbName)){
-                throw new Error(`Invalid database name: ${dbName}. Only alphanumeric characters, underscores, and hyphens are allowed.`);
-            }
-            // Connect without specifying database
-            const adminConfig = { ...config };
-            delete adminConfig.database;
-            delete adminConfig.type;
-            const admin = new MySQLAsyncClient(adminConfig);
-            await admin.connect();
             const pool = admin.getPool();
-            if(!pool){ return; }
-            // Check and create
             const [rows] = await pool.execute(`SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ?`, [dbName]);
-            const exists = Array.isArray(rows) && rows.length > 0;
-            if(!exists){
-                await pool.execute(`CREATE DATABASE \`${dbName}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
+            if(!rows.length){
+                await pool.execute(`CREATE DATABASE IF NOT EXISTS \`${dbName}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
                 console.log(`[MySQL] Created database '${dbName}'`);
             }
+        }finally{
             await admin.close();
-            this._dbEnsured = true;
-        }catch(err){
-            console.error('[MySQL] Failed to create database:', err.message);
         }
+        this._dbEnsured = true;
     }
 
     /**
@@ -142,38 +137,35 @@ class schema{
     /**
      * Create PostgreSQL database using stored config (no existing connection needed).
      * Used when the initial connection fails because the database doesn't exist.
+     * Throws when the server refuses it.
      */
     async _createPostgresDatabaseFromConfig(){
+        const config = this.context._dbConfig;
+        if(!config || !config.database){ return; }
+        const dbName = assertDatabaseName(config.database);
+        // Connect to default 'postgres' database to run CREATE DATABASE
+        const adminPool = new Pool({
+            host: config.host || 'localhost',
+            port: config.port || 5432,
+            user: config.user,
+            password: config.password || undefined,
+            database: 'postgres',
+            ssl: config.ssl || false
+        });
         try{
-            const config = this.context._dbConfig;
-            if(!config || !config.database){ return; }
-            const dbName = config.database;
-            // Validate database name
-            if(!/^[a-zA-Z0-9_-]+$/.test(dbName)){
-                throw new Error(`Invalid database name: ${dbName}. Only alphanumeric characters, underscores, and hyphens are allowed.`);
-            }
-            // Connect to default 'postgres' database to run CREATE DATABASE
-            const adminConfig = {
-                host: config.host || 'localhost',
-                port: config.port || 5432,
-                user: config.user,
-                password: config.password,
-                database: 'postgres',
-                ssl: config.ssl || false
-            };
-            const adminPool = new Pool(adminConfig);
-            // Check if database exists
             const result = await adminPool.query(`SELECT 1 FROM pg_database WHERE datname = $1`, [dbName]);
             if(result.rows.length === 0){
                 // CREATE DATABASE cannot use parameterized queries, but name is validated above
-                await adminPool.query(`CREATE DATABASE "${dbName}" ENCODING 'UTF8'`);
-                console.log(`[PostgreSQL] Created database '${dbName}'`);
+                await adminPool.query(`CREATE DATABASE "${dbName}" ENCODING 'UTF8'`).then(
+                    () => console.log(`[PostgreSQL] Created database '${dbName}'`),
+                    // Another process made it meanwhile.
+                    (error) => { if(error.code !== '42P04' && error.code !== '23505') throw error; },
+                );
             }
+        }finally{
             await adminPool.end();
-            this._dbEnsured = true;
-        }catch(err){
-            console.error('[PostgreSQL] Failed to create database:', err.message);
         }
+        this._dbEnsured = true;
     }
 
     /**
@@ -431,8 +423,8 @@ class schema{
             if (this.context.database && typeof this.context.database.listIndexes === 'function') {
                 for (const index of await this.context.database.listIndexes(table.tableName)) {
                     // An index a UNIQUE constraint made (sqlite_autoindex_*) cannot be dropped on its own.
-                    // A partial index can name the column in its condition alone.
-                    if (index.origin === 'index' && (index.columns.includes(table.name) || (index.predicate && wordsOf(index.predicate).has(table.name.toLowerCase())))) {
+                    // An index can name the column in its condition or in an expression alone.
+                    if (index.origin === 'index' && (index.columns.includes(table.name) || namesIn(index, this._guardDialect()).has(table.name.toLowerCase()))) {
                         if (!/^[A-Za-z0-9_]+$/.test(index.name)) throw new Error(`masterrecord: cannot drop index '${index.name}'.`);
                         await this.context._execute(`DROP INDEX IF EXISTS [${index.name}]`);
                     }
@@ -458,10 +450,11 @@ class schema{
                 if (key.column.toLowerCase() === table.name.toLowerCase()) await this.dropForeignKey({ tableName: table.tableName, name: key.name });
             }
             // MySQL keeps a unique index over the columns that stay, and refuses the drop
-            // when their values repeat. PostgreSQL and SQLite take such an index along.
+            // when their values repeat. It refuses too while an expression of an index has the
+            // column. PostgreSQL and SQLite take such an index along.
             if (this.context.database && typeof this.context.database.listIndexes === 'function') {
                 for (const index of await this._mysqlIndexes(table.tableName)) {
-                    if (index.unique && index.columns.length > 1 && index.columns.includes(table.name)) await this.dropIndex({ tableName: table.tableName, indexName: index.name });
+                    if ((index.unique && index.keys.length > 1 && index.columns.includes(table.name)) || namesIn(index, this._guardDialect()).has(table.name.toLowerCase())) await this.dropIndex({ tableName: table.tableName, indexName: index.name });
                 }
             }
             var queryBuilder = new sqlquery();
@@ -620,6 +613,13 @@ class schema{
             if(isMySQL || field.computedSql || Number(there.get(field.name.toLowerCase()).hidden)) await this.alterColumn(field);
             else await this._postgresFollow(tableName, field, there.get(field.name.toLowerCase()));
         }
+
+        // A rule does not come by itself: rows that are there may break it. The log says which one is missing.
+        const ruled = process.env.MR_SILENT_MIGRATIONS === 'true' ? [] : fields.filter(field => field.check && !added.includes(field));
+        const rules = ruled.length ? await this._checksOf(tableName) : [];
+        for(const { name, check, checkName } of ruled){
+            if(!hasCheck(rules, { check, checkName }, [...there.values()].map(c => c.name), this._guardDialect())) console.log(`[masterrecord:sync] ${tableName}.${name} has a rule in its class that the table does not have: ${check}. addCheck() adds it`);
+        }
     }
 
     /** PostgreSQL: may a column be empty, and what is its default? Its type stays. */
@@ -716,9 +716,12 @@ class schema{
         }
     }
 
-    /** Create the database the context names, when the server does not have it. SQLite has nothing to create: its file is made on open. */
+    /**
+     * Create the database the context names, when the server does not have it, and connect to it. Throws when the server refuses
+     * (until 1.62.0 that was only a line in the log). SQLite has nothing to create: its file is made on open.
+     */
     async createDatabase(){
-        return this.context && this.context.isPostgres ? this._createPostgresDatabaseFromConfig() : this._createDatabaseFromConfig();
+        await this._ensureReady();
     }
 
     // Alias for consistency with user expectation
@@ -901,8 +904,8 @@ class schema{
     }
 
     /**
-     * MySQL lets go of no column that a rule or a computed column names, and renames none. So those stand
-     * aside while `work` runs, with their indexes, and come back with the new name in them.
+     * MySQL lets go of no column that a rule, a computed column or an expression of an index names, and renames
+     * none. So those stand aside while `work` runs, with their indexes, and come back with the new name in them.
      * goes: the column itself is dropped and made again, so its own indexes too.
      */
     async _mysqlAside(tableName, column, work, { newName = column, goes = false } = {}){
@@ -926,7 +929,8 @@ class schema{
         }
         const gone = new Set([...(goes ? [column] : []), ...computed.map(c => c.name)].map(small));
         const rules = (await this._checksOf(tableName)).filter(rule => columnsOf(rule.sql, names, 'mysql').some(name => name === small(column) || gone.has(name)));
-        const indexes = gone.size ? (await this._mysqlIndexes(tableName)).filter(index => index.columns.some(name => gone.has(small(name)))) : [];
+        const indexes = (await this._mysqlIndexes(tableName)).filter(index => index.columns.some(name => gone.has(small(name)))
+            || [...namesIn(index, 'mysql')].some(name => name === small(column) || gone.has(name)));
         const text = (sql) => withNames(sql, new Map([[small(column), newName]]), 'mysql');
         for(const rule of rules) await this._mysqlDropRule(tableName, rule);
         for(const { name } of indexes) await this.dropIndex({ tableName, indexName: name });
@@ -934,7 +938,7 @@ class schema{
         await work();
         const now = (name) => (small(name) === small(column) ? newName : name);
         for(const { name, text: definition, before } of computed) await run(`ALTER TABLE ${q(tableName)} ADD COLUMN ${q(name)} ${text(definition)} ${before ? `AFTER ${q(now(before))}` : 'FIRST'}`);
-        for(const { name, unique, keys } of indexes) await run(`CREATE ${unique ? 'UNIQUE ' : ''}INDEX ${q(name)} ON ${q(tableName)} (${keys.map(k => `${q(now(k.column))}${k.prefixLength ? `(${k.prefixLength})` : ''}${k.order === 'desc' ? ' DESC' : ''}`).join(', ')})`);
+        for(const { name, unique, keys } of indexes) await run(`CREATE ${unique ? 'UNIQUE ' : ''}INDEX ${q(name)} ON ${q(tableName)} (${keys.map(k => `${k.expression ? `(${text(k.expression)})` : q(now(k.column))}${k.prefixLength ? `(${k.prefixLength})` : ''}${k.order === 'desc' ? ' DESC' : ''}`).join(', ')})`);
         for(const { name, sql } of rules) await run(new sqlquery().addCheck({ tableName, check: text(sql.replace(/^CHECK \((.*)\)$/s, '$1')), checkName: name || undefined }));
     }
 
@@ -956,7 +960,7 @@ class schema{
         const indexes = await this._mysqlIndexes(tableName);
         for(const key of await this.context._SQLEngine.getForeignKeys(tableName)){
             const serves = (index) => small(index.keys[0].column) === small(key.column) && index.keys[0].prefixLength === null;
-            const own = indexes.find(index => small(index.name) === small(key.name) && !index.unique && index.columns.length === 1 && serves(index));
+            const own = indexes.find(index => small(index.name) === small(key.name) && !index.unique && index.keys.length === 1 && serves(index));
             if(own && indexes.some(index => index !== own && serves(index))) await this.context._execute(new sqlquery().dropIndex({ tableName, indexName: own.name }));
         }
     }
@@ -1296,7 +1300,7 @@ class schema{
             const names = [`fk_${tableName}_${of}`, ...(await this._namesBefore(tableName, of)).map(one => `ix_${tableName}_${one}`), ...(name ? [name] : [])].map(small);
             const indexes = this.context.isMySQL ? await this._mysqlIndexes(tableName) : await this.context.database.listIndexes(tableName);
             for(const index of indexes){
-                if(!index.unique && !index.predicate && index.columns.length === 1 && small(index.columns[0]) === small(of) && names.includes(small(index.name))) await this.dropIndex({ tableName, indexName: index.name });
+                if(!index.unique && !index.predicate && index.keys.length === 1 && small(index.columns[0]) === small(of) && names.includes(small(index.name))) await this.dropIndex({ tableName, indexName: index.name });
             }
         }
     }
@@ -1398,39 +1402,26 @@ class schema{
 
     /**
      * createCompositeIndex columns may name a sort order and a collation per
-     * key (1.43.0): 'col' or { column: 'col', order: 'asc' | 'desc', collation: 'NOCASE' }.
-     * Names are checked identifiers; MySQL takes order, not collation (an index
-     * uses its column's collation there).
+     * key (1.43.0): 'col' or { column: 'col', order: 'asc' | 'desc', collation: 'NOCASE' },
+     * and what a row counts as (1.62.0): { column, ifNull: 0 }, { column, lower: true }.
+     * See indexKeys.js. MySQL takes no collation (an index uses its column's collation there).
      */
     _indexKeys(indexInfo){
         if(!Array.isArray(indexInfo.columns) || !indexInfo.columns.some(c => c && typeof c === 'object')) return indexInfo;
-        const ident = /^[A-Za-z_][A-Za-z0-9_]*$/;
-        const dialect = this._guardDialect();
-        const q = dialect === 'mysql' ? (n) => `\`${n}\`` : (n) => `"${n}"`;
-        const parts = indexInfo.columns.map(c => {
-            const key = typeof c === 'string' ? { column: c } : c;
-            if(!key || typeof key !== 'object') throw new Error(`masterrecord: index '${indexInfo.indexName}' columns are names or { column, order, collation }.`);
-            for(const k of Object.keys(key)) if(!['column', 'order', 'collation'].includes(k)) throw new Error(`masterrecord: index key has no option '${k}'.`);
-            if(typeof key.column !== 'string' || !ident.test(key.column)) throw new Error(`masterrecord: index column must be an identifier, got ${JSON.stringify(key.column)}.`);
-            const order = key.order === undefined ? 'asc' : String(key.order).toLowerCase();
-            if(!['asc', 'desc'].includes(order)) throw new Error(`masterrecord: index key order is 'asc' or 'desc', got ${JSON.stringify(key.order)}.`);
-            let sql = q(key.column);
-            if(key.collation !== undefined && key.collation !== null){
-                if(typeof key.collation !== 'string' || !ident.test(key.collation)) throw new Error(`masterrecord: index key collation must be an identifier, got ${JSON.stringify(key.collation)}.`);
-                if(dialect === 'mysql') throw new Error('masterrecord: MySQL indexes use their column\'s collation; an index key cannot name one.');
-                sql += ` COLLATE "${key.collation}"`;
-            }
-            if(order === 'desc') sql += ' DESC';
-            return { name: key.column, sql };
-        });
-        return { ...indexInfo, columns: parts.map(p => p.name), columnsSql: parts.map(p => p.sql).join(', ') };
+        const keys = indexInfo.columns.map(c => readKey(c, indexInfo.indexName, this._guardDialect()));
+        return {
+            ...indexInfo, columns: [...new Set(keys.flatMap(key => key.names))], columnsSql: keys.map(key => key.sql).join(', '),
+            // Those that the database lists as columns of the index.
+            plainColumns: keys.filter(key => key.plain).map(key => key.names[0]),
+        };
     }
 
     /**
      * Create a single-column index. `where` makes it partial (SQLite and
      * PostgreSQL): a condition over the row's own columns, as createGuard's
      * refuseWhen without exists — { column, isNull: false },
-     * { column, equals | notEquals: value }, { all | any: [...] }, { not }.
+     * { column, equals | notEquals | greaterThan | atLeast | lessThan | atMost: value },
+     * { column, in | notIn: [...] }, { all | any: [...] }, { not }.
      *
      * @example
      * await this.createIndex({ tableName: 'OrgCredit', columnName: 'idempotency_key',
@@ -1520,7 +1511,7 @@ class schema{
 
     /** An index with the names that its columns have now; null when one of them never comes. */
     async _indexNow(indexInfo, op){
-        const { tableName, columnName, columns, columnsSql, where } = indexInfo;
+        const { tableName, columnName, columns, columnsSql, plainColumns, where } = indexInfo;
         const now = await this._columnsNow(tableName, columns || [columnName], [where]);
         if(now.gone) return now.skip(op) ?? null;
         // In a new database a column can have a type of today that has no index: a long text or a JSON on MySQL, a
@@ -1535,7 +1526,7 @@ class schema{
             }
         }
         const changed = { ...indexInfo };
-        if(columns) Object.assign(changed, { columns: columns.map(now.name), ...(columnsSql ? { columnsSql: now.text(columnsSql) } : {}) });
+        if(columns) Object.assign(changed, { columns: columns.map(now.name), ...(columnsSql ? { columnsSql: now.text(columnsSql), plainColumns: plainColumns.map(now.name) } : {}) });
         else if(now.name(columnName) !== columnName){
             // It keeps the name it has where the column still has its old one.
             Object.assign(changed, { columnName: now.name(columnName), ...(indexInfo.indexName === true ? { indexName: `idx_${tableName}_${columnName}`.toLowerCase() } : {}) });
@@ -1546,7 +1537,7 @@ class schema{
             const small = (word) => String(word).toLowerCase();
             const name = small(changed.indexName === true ? `idx_${tableName}_${changed.columnName}` : changed.indexName);
             const over = (list) => JSON.stringify(list.map(small));
-            const other = (await this.context.database.listIndexes(tableName)).find(i => i.origin === 'index' && small(i.name) === name && over(i.columns) !== over(changed.columns || [changed.columnName]));
+            const other = (await this.context.database.listIndexes(tableName)).find(i => i.origin === 'index' && small(i.name) === name && over(i.columns) !== over(changed.plainColumns || changed.columns || [changed.columnName]));
             if(other) await this.dropIndex({ tableName, indexName: other.name });
         }
         return changed;
@@ -1627,7 +1618,13 @@ class schema{
 
     /**
      * Create an index over several columns; `where` as in createIndex. A
-     * column may be { column, order: 'desc', collation: 'NOCASE' } (1.43.0).
+     * column may be { column, order: 'desc', collation: 'NOCASE' } (1.43.0),
+     * { column, ifNull: 0 } and { column, lower: true } (1.62.0).
+     *
+     * @example
+     * // One tag of a name per tenant, in any letter case, and one for "no tenant".
+     * await this.createCompositeIndex({ tableName: 'Tag', indexName: 'ux_tag_name', unique: true,
+     *     columns: [{ column: 'tenant_id', ifNull: 0 }, { column: 'name', lower: true }] });
      */
     async createCompositeIndex(indexInfo){
         await this._readyFor('createCompositeIndex');

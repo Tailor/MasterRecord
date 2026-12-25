@@ -1,5 +1,6 @@
 // version 0.0.3
 
+import { namesOfKeys } from '../Migrations/indexKeys.js';
 import modelDB from './entityModel.js';
 
 // creates new instance if entity model and calls inner functions to build out a valid entity
@@ -99,7 +100,7 @@ class EntityModelBuilder {
         return indexes.map((index, _i) => {
             // Simple array: ['col1', 'col2'] -> auto-generate name
             if (Array.isArray(index)) {
-                const colNames = index.join('_');
+                const colNames = namesOfKeys(index).join('_');
                 return {
                     columns: index,
                     name: `idx_${tableName.toLowerCase()}_${colNames}`,
@@ -113,7 +114,7 @@ class EntityModelBuilder {
             }
 
             const name = index.name ||
-                `idx_${tableName.toLowerCase()}_${index.columns.join('_')}`;
+                `idx_${tableName.toLowerCase()}_${namesOfKeys(index.columns).join('_')}`;
 
             const normalized = {
                 columns: index.columns,

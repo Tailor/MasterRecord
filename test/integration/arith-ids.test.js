@@ -104,7 +104,6 @@ for (const eng of ENGINES) {
         await assert.rejects(async () => ctx.ArBudget.where('b => b.used / b.held > 1').toList(), /cannot read the condition/);
         await assert.rejects(async () => ctx.ArBudget.where('b => b.used + other.x > 1').toList(), /cannot read the condition/);
         await assert.rejects(async () => ctx.ArBudget.where("b => b.used + 'x' > 1").toList(), /cannot read the condition/);
-        await assert.rejects(async () => ctx.ArBudget.where('b => (b.used + b.held) > 1').toList(), /cannot read the condition/);
         // negated arithmetic is NOT (...)
         assert.deepEqual(names(await ctx.ArBudget.where('b => !(b.used + b.held >= b.limit_tokens)').toList()), ['a', 'b']);
         // plain conditions still read the usual way

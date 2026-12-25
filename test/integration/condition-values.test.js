@@ -137,7 +137,7 @@ for (const eng of engines('condition-values')) {
 
     test(`[${eng.name}] a JavaScript function in a condition throws an Error`, eng.opts, async () => {
         const db = await start();
-        assert.throws(() => db.CvRow.where(r => r.name.toLowerCase() == 'b'), (e) => e instanceof Error && /name\.toLowerCase/.test(e.message));
+        assert.throws(() => db.CvRow.where(r => r.name.trim() == 'b'), (e) => e instanceof Error && /name\.trim/.test(e.message));
         assert.throws(() => db.CvRow.where('r => r.name.startsWith($$)', 'b'), (e) => e instanceof Error && /name\.startsWith/.test(e.message));
     });
 

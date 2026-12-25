@@ -2,11 +2,14 @@
 // Extensions/RelationalDatabaseFacadeExtensions.cs and Infrastructure/DatabaseFacade.cs.
 // See THIRD-PARTY-NOTICES.md.
 
+import { existsSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createDatabaseCreator } from './RelationalDatabaseCreator.js';
 import { createHistoryRepository } from './HistoryRepository.js';
 import Migrator from './Migrator.js';
 import HistoryRow from './HistoryRow.js';
+import { expressionsOf } from './indexKeys.js';
+import { quoteName } from '../QueryLanguage/aliasSql.js';
 
 const require = createRequire(import.meta.url);
 let PRODUCT_VERSION = null;
@@ -112,6 +115,15 @@ class DatabaseFacade {
     async hasTables() {
         await this._ready();
         return this.databaseCreator.hasTables();
+    }
+
+    /**
+     * Is there a database of this name on the server, or this file? (EF: IRelationalDatabaseCreator.Exists, 1.62.0)
+     * Throws when the server cannot be asked; canConnect() says false then.
+     */
+    async databaseExists() {
+        await this._ready();
+        return this.databaseCreator.exists();
     }
 
     /** Is the database reachable? (EF: CanConnect) */
@@ -408,7 +420,8 @@ class DatabaseFacade {
      *               (1.43.0): column null for an expression; collation null when the
      *               key uses the column's own (SQLite BINARY, PostgreSQL the column's
      *               collation), else its name; prefixLength the MySQL prefix length
-     *               (KEY (name(10))), else null
+     *               (KEY (name(10))), else null. An expression has a fifth field
+     *               `expression`, its text as the engine keeps it (1.62.0)
      *   partial     true when the index has a predicate (1.43.0)
      *   predicate   the predicate as the engine normalized it, read-only text
      *               ('(idempotency_key IS NOT NULL)' on PostgreSQL, the WHERE text
@@ -436,7 +449,8 @@ class DatabaseFacade {
                 + "array_to_string(ARRAY(SELECT a.attname FROM unnest(ix.indkey) WITH ORDINALITY k(attnum, ord) "
                 + "JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum ORDER BY k.ord), ',') AS cols, "
                 + "(SELECT json_agg(json_build_object('column', a.attname, 'desc', (ix.indoption[k.ord - 1] & 1) = 1, "
-                + "'collation', CASE WHEN ix.indcollation[k.ord - 1] = 0 OR a.attcollation = ix.indcollation[k.ord - 1] THEN NULL ELSE coll.collname END) ORDER BY k.ord) "
+                + "'collation', CASE WHEN ix.indcollation[k.ord - 1] = 0 OR a.attcollation = ix.indcollation[k.ord - 1] THEN NULL ELSE coll.collname END, "
+                + "'expression', CASE WHEN k.attnum = 0 THEN pg_get_indexdef(ix.indexrelid, k.ord::int, true) END) ORDER BY k.ord) "
                 + "FROM unnest(ix.indkey) WITH ORDINALITY k(attnum, ord) "
                 + "LEFT JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum AND k.attnum > 0 "
                 + "LEFT JOIN pg_collation coll ON coll.oid = ix.indcollation[k.ord - 1] "
@@ -448,7 +462,7 @@ class DatabaseFacade {
                 const keys = (typeof r.keys === 'string' ? JSON.parse(r.keys) : r.keys) || [];
                 return indexRow({
                     name: r.name, table: r.tbl, unique: r.uniq === true, columns: String(r.cols || '').split(',').filter(Boolean),
-                    keys: keys.map(k => ({ column: k.column ?? null, order: k.desc ? 'desc' : 'asc', collation: k.collation ?? null, prefixLength: null })),
+                    keys: keys.map(k => ({ column: k.column ?? null, order: k.desc ? 'desc' : 'asc', collation: k.collation ?? null, prefixLength: null, ...(k.expression ? { expression: k.expression } : {}) })),
                     predicate: r.pred ?? null, valid: r.valid === true, ready: r.ready === true,
                     origin: r.is_constraint === true ? 'constraint' : 'index',
                 });
@@ -471,6 +485,14 @@ class DatabaseFacade {
                 const prefix = r.prefix ?? r.PREFIX;
                 idx.keys.push({ column: col == null ? null : String(col), order: (r.coll ?? r.COLL) === 'D' ? 'desc' : 'asc', collation: null, prefixLength: prefix == null ? null : Number(prefix) });
             }
+            // Servers before 8.0.13 have no such keys, and no column EXPRESSION to ask.
+            if ([...byKey.values()].some(i => i.keys.some(k => k.column === null))) {
+                for (const r of await this.__rows("SELECT index_name AS name, table_name AS tbl, seq_in_index AS seq, expression AS expr FROM information_schema.statistics WHERE table_schema = DATABASE() AND expression IS NOT NULL")) {
+                    const key = byKey.get(`${r.tbl ?? r.TBL}\u0000${r.name ?? r.NAME}`)?.keys[Number(r.seq ?? r.SEQ) - 1];
+                    // The server gives it escaped: \' for a quote, \\ for a backslash.
+                    if (key) key.expression = String(r.expr ?? r.EXPR).replace(/\\(.)/gs, '$1');
+                }
+            }
             out = [...byKey.values()].map(i => indexRow({ ...i, predicate: null, valid: true, ready: true, origin: 'index' }));
         } else {
             const tables = await this.__rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'" + (table ? ' AND name = ?' : ''), table ? [String(table)] : []);
@@ -482,11 +504,13 @@ class DatabaseFacade {
                     if (ix.origin === 'pk') continue;
                     const xinfo = (await this.__rows('SELECT seqno, cid, name, "desc" AS dsc, coll, "key" AS iskey FROM pragma_index_xinfo(?) ORDER BY seqno', [String(ix.name)]))
                         .filter(k => Number(k.iskey) === 1);
-                    const keys = xinfo.map(k => ({
+                    const texts = xinfo.some(k => Number(k.cid) === -2) ? expressionsOf(sqlOf.get(String(ix.name)), 'sqlite') : [];
+                    const keys = xinfo.map((k, i) => ({
                         column: Number(k.cid) === -2 || k.name == null ? null : String(k.name),
                         order: Number(k.dsc) === 1 ? 'desc' : 'asc',
                         collation: k.coll == null || String(k.coll).toUpperCase() === 'BINARY' ? null : String(k.coll),
                         prefixLength: null,
+                        ...(texts[i] ? { expression: texts[i] } : {}),
                     }));
                     out.push(indexRow({
                         name: String(ix.name), table: tbl, unique: Number(ix.uniq) === 1,
@@ -497,7 +521,13 @@ class DatabaseFacade {
                 }
             }
         }
-        return (table ? out.filter(i => i.table === String(table)) : out).sort((a, b) => (a.table + a.name).localeCompare(b.table + b.name));
+        if (table) {
+            const wanted = String(table);
+            const own = out.filter(i => i.table === wanted);
+            // MySQL on macOS/Windows keeps the name of a table in lower case once it has a unique index over an expression.
+            out = own.length || db !== 'mysql' ? own : out.filter(i => i.table.toLowerCase() === wanted.toLowerCase());
+        }
+        return out.sort((a, b) => (a.table + a.name).localeCompare(b.table + b.name));
     }
 
     /**
@@ -583,20 +613,89 @@ class DatabaseFacade {
      * ctx.transaction(...). SQLite needs none: a write transaction already holds
      * the whole database, so it resolves at once. MySQL: GET_LOCK on the
      * transaction's connection, released when the transaction ends.
+     *
+     *   if (!await ctx.database.advisoryLock('nightly', { wait: 0 })) return;   // somebody else is at it (1.62.0)
+     *
+     * @param {string} name
+     * @param {{ wait?: number }} [options] - how many milliseconds to wait for it. Without, until it is
+     *   free; MySQL throws after a minute.
+     * @returns {Promise<boolean>} whether the lock is held: false only with `wait`
      */
-    async advisoryLock(name) {
+    async advisoryLock(name, { wait } = {}) {
         await this._ready();
         const key = String(name ?? '');
         if (!key) throw new TypeError('masterrecord: advisoryLock(name) needs a name.');
+        if (wait !== undefined && !(Number.isFinite(wait) && wait >= 0)) throw new TypeError(`masterrecord: advisoryLock(name, { wait }) takes a number of milliseconds, got ${JSON.stringify(wait)}.`);
         const db = this.__dbType();
-        if (db === 'sqlite') return;
+        if (db === 'sqlite') return true;
         const engine = this.context._SQLEngine;
-        if (db === 'mysql') return engine.advisoryLock(key);
-        if (db !== 'postgres') throw new Error('masterrecord: advisoryLock() is supported on PostgreSQL, MySQL and SQLite.');
         if (!engine.inTransaction()) {
             throw new Error('masterrecord: advisoryLock() holds the lock until the transaction ends; call it inside ctx.transaction(...).');
         }
-        await engine._runWithParams('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [key]);
+        if (wait === undefined) {
+            if (db === 'postgres') await engine._runWithParams('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [key]);
+            else if (!await engine.advisoryLock(key, 60)) throw new Error(`masterrecord: advisoryLock('${key}') timed out after 60s.`);
+            return true;
+        }
+        const take = db === 'mysql' ? () => engine.advisoryLock(key, 0)
+            : async () => (await engine._runWithParams('SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS got', [key])).rows[0].got;
+        for (const until = Date.now() + wait; ;) {
+            if (await take()) return true;
+            const left = until - Date.now();
+            if (left <= 0) return false;
+            await new Promise((resolve) => { setTimeout(resolve, Math.min(left, 50)); });
+        }
+    }
+
+    /**
+     * Rows of a table that no class describes, such as one that an older version of the app left (1.62.0). A table with
+     * a class is read through it.
+     *
+     *   await ctx.database.rows('old_users', { columns: ['id', 'email'], where: { active: 1 }, orderBy: ['id'], take: 100 });
+     *
+     * @param {string} table
+     * @param {object} [options]
+     * @param {string[]} [options.columns]          every column when left out
+     * @param {object} [options.where]              { column: value }; a list means one of them, null a row without a value
+     * @param {string|string[]} [options.orderBy]   'id', or 'id desc'
+     * @param {number} [options.take]
+     * @returns {Promise<object[]>} the rows as the driver gives them
+     */
+    async rows(table, { columns, where = {}, orderBy = [], take } = {}) {
+        await this._ready();
+        const db = this.__dbType();
+        const known = (await this.getColumns(table)).map((c) => c.name);
+        if (!known.length) throw new Error(`masterrecord: rows('${table}') — there is no such table.`);
+        const column = (name) => {
+            if (!known.includes(name)) throw new Error(`masterrecord: rows('${table}') — '${name}' is not a column (${known.join(', ')}).`);
+            return quoteName(name, db);
+        };
+        const params = [];
+        const place = (value) => { params.push(value); return db === 'postgres' ? `$${params.length}` : '?'; };
+        const conditions = Object.entries(where).map(([name, value]) => {
+            if (value === undefined) throw new Error(`masterrecord: rows('${table}') — where.${name} is undefined.`);
+            if (value === null) return `${column(name)} IS NULL`;
+            if (!Array.isArray(value)) return `${column(name)} = ${place(value)}`;
+            return value.length ? `${column(name)} IN (${value.map(place).join(', ')})` : '1 = 0';
+        });
+        const order = [].concat(orderBy).map((key) => {
+            const [, name, desc] = /^(.*?)(\s+desc)?$/i.exec(key);
+            return `${column(name)}${desc ? ' DESC' : ''}`;
+        });
+        if (take !== undefined && !(Number.isInteger(take) && take >= 0)) throw new TypeError(`masterrecord: rows('${table}') — take is a whole number, got ${JSON.stringify(take)}.`);
+        return this.__rows(`SELECT ${columns ? columns.map(column).join(', ') : '*'} FROM ${quoteName(table, db)}`
+            + (conditions.length ? ` WHERE ${conditions.join(' AND ')}` : '') + (order.length ? ` ORDER BY ${order.join(', ')}` : '') + (take === undefined ? '' : ` LIMIT ${take}`), params);
+    }
+
+    /**
+     * Whether another context works on the same database with the same connections (1.62.0): then what it does inside
+     * transaction(fn) of this one is part of it.
+     * @param {object} other a context
+     */
+    async isSameAs(other) {
+        await this._ready();
+        await other.database._ready();
+        return Boolean(this.context._SQLEngine) && this.context._SQLEngine === other._SQLEngine;
     }
 
     /**
@@ -772,6 +871,61 @@ class DatabaseFacade {
             driver.pragma(`${name} = ${set}`);
         }
         return driver.pragma(name, { simple: true }) ?? null;
+    }
+
+    /**
+     * Copy this context's SQLite database into a new file while it is in use (1.62.0).
+     *
+     *   await ctx.database.backup('/backups/cards.sqlite3');
+     *
+     * The copy is one moment of the database: every change that is committed when it begins, with those that are still in the
+     * `-wal` file, and nothing of a transaction that is open. Others go on reading and writing meanwhile. Copying the file
+     * itself promises none of that. The other engines have their own tools (pg_dump, mysqldump): throws there.
+     *
+     * @param {string} file the file to make; its folder must exist, the file must not
+     */
+    async backup(file) {
+        await this._ready();
+        if (this.__dbType() !== 'sqlite') throw new Error('masterrecord: backup() copies a SQLite file; this context uses another engine. Use pg_dump or mysqldump.');
+        if (typeof file !== 'string' || !file) throw new TypeError('masterrecord: backup(file) takes the path of the file to make.');
+        if (existsSync(file)) throw new Error(`masterrecord: backup() does not write over a file that exists: ${file}`);
+        const driver = this.context._SQLEngine.db;
+        if (driver.memory) {        // only this connection has it
+            if (driver.inTransaction) throw new Error('masterrecord: backup() of a database in memory goes outside a transaction.');
+            await driver.backup(file);
+            return;
+        }
+        // A connection of its own sees what is committed, not what this one is still writing.
+        const source = new driver.constructor(driver.name, { readonly: true, timeout: 5000 });
+        try {
+            // With a WAL, a reader keeps the moment it began at: the copy need not begin again after each write of another connection.
+            if (source.pragma('journal_mode', { simple: true }) === 'wal') {
+                source.exec('BEGIN');
+                source.pragma('schema_version');
+            }
+            await source.backup(file);
+        } catch (error) {
+            rmSync(file, { force: true });
+            throw error;
+        } finally {
+            source.close();
+        }
+    }
+
+    /**
+     * How many bytes the database takes on disk, tables and indexes together (1.62.0).
+     *
+     * SQLite: the file without its `-wal`. PostgreSQL: the whole database, every schema of it. MySQL: what its statistics say,
+     * which may lag behind (`analyze()` refreshes them).
+     * @returns {Promise<number>}
+     */
+    async size() {
+        await this._ready();
+        const db = this.__dbType();
+        const rows = db === 'postgres' ? await this.__rows('SELECT pg_database_size(current_database()) AS bytes')
+            : db === 'mysql' ? await this.__rows('SELECT COALESCE(SUM(data_length + index_length), 0) AS bytes FROM information_schema.tables WHERE table_schema = DATABASE()')
+                : await this.__rows('SELECT page_count * page_size AS bytes FROM pragma_page_count(), pragma_page_size()');
+        return Number(rows[0].bytes);
     }
 
     /** Migration ids recorded as applied, oldest first (EF: GetAppliedMigrations). */

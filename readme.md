@@ -1110,7 +1110,7 @@ const orderId = await db.transaction(async () => {
 });     // commits; if the function throws, everything in it is undone and the error is yours
 ```
 
-Without a function: `await db.beginTransaction()`, then `await db.commit()` or `await db.rollback()`. Inside a transaction,
+Without a function: `await db.beginTransaction()`, then `await db.commit()` or `await db.rollback()`. A context that closes before either is rolled back. Inside a transaction,
 `createSavepoint(name)` marks a point. `rollbackToSavepoint(name)` undoes what came after it, `releaseSavepoint(name)` keeps it; both end the savepoint.
 
 ### Transaction options: isolation and SQLite's write lock (1.42.0)
@@ -1213,7 +1213,9 @@ const plans = await db.database.explain(() => db.Post.where(p => p.author_id == 
 plans[0].plan;                                      // the plan, in the engine's own words; also .sql and .params
 
 await db.database.analyze('Post');                  // refresh the planner's statistics after a large load
+await db.database.size();                           // bytes on disk
 await db.database.pragma('journal_mode', 'WAL');    // SQLite only: read or set a pragma
+await db.database.backup('/backups/cards.sqlite3'); // SQLite only: a safe copy while the database is in use
 ```
 
 `masterrecord ensure-database AppContext` creates the database on PostgreSQL and MySQL when it is not there; `ensure-created` also makes the tables.
@@ -1612,7 +1614,7 @@ await AppContext.closeAll()          // at shutdown: close every connection of t
 // Chainable query builders (do not execute query)
 .where(query, ...params)         // Add WHERE condition
 .and(query, ...params)           // Add AND condition
-.orderBy(field)                  // Sort ascending
+.orderBy(field)                  // Sort ascending; .orderBy(field, { nulls: 'last' }) places rows without a value (1.62.0)
 .orderByDescending(field)        // Sort descending
 .thenBy(field)                   // Next sort column; also thenByDescending(field)
 .skip(number)                    // Skip N records
@@ -1925,6 +1927,9 @@ Add lifecycle hooks to your entity definitions to execute logic before/after dat
 - `afterSave()` - Execute after insert or update
 - `beforeDelete()` - Execute before deletion
 - `afterDelete()` - Execute after deletion
+
+A hook can write with the context of its save, for example a row in a log. That write belongs to the save and is
+taken back with it. Calling `saveChanges()` in a hook of the same context is an error (1.62.0).
 
 **Example:**
 
@@ -2348,6 +2353,15 @@ await this.createCompositeIndex({
 `compositeIndexes` and `compositeIndex()` take the same `where` (before 1.55.0 a new table got such an index without it). Other common uses: unique email among non-deleted rows (`where: { column: 'deleted_at', isNull: true }`), indexing only active records
 (`where: { column: 'status', equals: 'active' }`). The [migrations guide](./docs/MIGRATIONS_GUIDE.md#partial-indexes-a-declarative-where-1430) has every
 form of the condition (1.43.0).
+
+A unique index lets rows without a value be there twice: `NULL` is never equal to `NULL`. Say what such a row counts as (1.62.0):
+
+```javascript
+static compositeIndexes = [
+    // One tag of a name per tenant, and one for "no tenant". 'Urgent' and 'urgent' are the same name.
+    { columns: [{ column: 'tenant_id', ifNull: 0 }, { column: 'name', lower: true }], unique: true }
+];
+```
 
 | Engine | Behavior |
 | --- | --- |

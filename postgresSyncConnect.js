@@ -1,6 +1,7 @@
 // Version 1.0.0 - PostgreSQL connection helper for pg 8.16.3
 import pg from 'pg';
 import postgresEngine from './postgresEngine.js';
+import tools from './Tools.js';
 
 const { Pool } = pg;
 
@@ -10,9 +11,8 @@ const { Pool } = pg;
  */
 class PostgresSyncConnect {
     constructor() {
-        this.pool = null;
-        this.engine = null;
-        this.config = null;
+        // Not to be seen in JSON or a log: the settings have the password.
+        tools.note(this, { pool: null, engine: null, config: null });
     }
 
     /**
@@ -63,7 +63,7 @@ class PostgresSyncConnect {
      * @param {number} config.port - Database port (default: 5432)
      * @param {string} config.database - Database name (required)
      * @param {string} config.user - Database user (required)
-     * @param {string} config.password - Database password (required)
+     * @param {string} [config.password] - Database password; a server that trusts the user, or a .pgpass file, needs none here
      * @param {number} config.max - Max pool size (default: 20)
      * @param {number} config.idleTimeoutMillis - Idle timeout (default: 30000)
      * @param {number} config.connectionTimeoutMillis - Connection timeout (default: 2000)
@@ -75,9 +75,6 @@ class PostgresSyncConnect {
         if (!config.user) {
             throw new Error('PostgreSQL: user is required');
         }
-        if (!config.password) {
-            throw new Error('PostgreSQL: password is required');
-        }
 
         // Multi-schema support: resolve an optional schema / search_path.
         const { searchPath, primarySchema } = PostgresSyncConnect.resolveSearchPath(config);
@@ -87,13 +84,15 @@ class PostgresSyncConnect {
             port: config.port || 5432,
             database: config.database,
             user: config.user,
-            password: config.password,
+            password: config.password || undefined,
             max: config.max || 20,
             idleTimeoutMillis: config.idleTimeoutMillis || 30000,
             connectionTimeoutMillis: config.connectionTimeoutMillis || 2000,
             ssl: config.ssl || false,
             // Enable better error messages
             application_name: 'MasterRecord',
+            // A connection that nobody uses does not keep the process running.
+            allowExitOnIdle: true,
         };
         this.schema = primarySchema;
 
@@ -108,6 +107,15 @@ class PostgresSyncConnect {
 
         // Create connection pool
         this.pool = new Pool(this.config);
+        this.pool.on('error', (err) => {
+            console.error('Unexpected PostgreSQL error:', err);
+        });
+        this.pool.on('connect', (client) => {
+            console.log('New PostgreSQL client connected');
+            // The pool listens to a client only while nobody has it. An error between two statements of a transaction,
+            // as when the server restarts, would end the process: the next statement of the client reports it.
+            client.on('error', (err) => console.error('PostgreSQL connection lost:', err.message));
+        });
 
         // Test connection
         try {
@@ -141,15 +149,6 @@ class PostgresSyncConnect {
         this.engine = new postgresEngine();
         this.engine.setDB(this.pool, 'postgres');
         if (!config.searchPath && primarySchema !== 'public') this.engine.ownSchema = primarySchema;
-
-        // Set up error handlers
-        this.pool.on('error', (err, _client) => {
-            console.error('Unexpected PostgreSQL error:', err);
-        });
-
-        this.pool.on('connect', (_client) => {
-            console.log('New PostgreSQL client connected');
-        });
 
         return this.pool;
     }

@@ -1,16 +1,17 @@
 // Version 0.0.23
 import { setClause } from './QueryLanguage/setterOps.js';
+import { placed } from './QueryLanguage/rowValue.js';
 import { isLikeFunc, likeSql } from './QueryLanguage/likeSql.js';
-import { arithSql } from './QueryLanguage/arithSql.js';
+import { arithSql, fieldOf } from './QueryLanguage/arithSql.js';
 import { aliasSql } from './QueryLanguage/aliasSql.js';
 import { groupSql } from './QueryLanguage/conditionTree.js';
 import { booleanSql, listSql, textSql } from './QueryLanguage/literalSql.js';
 import { hasTake } from './QueryLanguage/queryScript.js';
-import { aggregateSql } from './QueryLanguage/aggregateSql.js';
+import { orderBySql } from './QueryLanguage/orderSql.js';
 import tools from './Tools.js';
 import FieldTransformer from './Entity/fieldTransformer.js';
 import { columnForm } from './Entity/storedValue.js';
-import { logCommand } from './logging.js';
+import { logCommand, warnConversion } from './logging.js';
 import { checkFault } from './faults.js';
 import { filterSql, ownParams, isRanked } from './QueryLanguage/filterSql.js';
 
@@ -102,22 +103,41 @@ class SQLLiteEngine {
     // Reuse the query's own compiled WHERE (same alias, same parameters) so the
     // rows affected are exactly the rows the equivalent SELECT would return.
 
-    async executeUpdate(query, entity, setters){
+    async executeUpdate(query, entity, setters, returning){
         const alias = this.getEntity(entity.__name, query.entityMap) || entity.__name;
         const whereParams = ownParams(query);
         const whereSql = filterSql(this, query, entity, whereParams);
         const setParams = [];
-        const setSql = setClause(setters, (c) => `[${c}]`, (v) => { setParams.push(v); return '?'; });
+        const setSql = setClause(setters, {
+            db: 'sqlite',
+            quote: (c) => `[${c}]`,
+            place: (v) => { setParams.push(v); return '?'; },
+            write: (v) => placed(v.write(this, alias), setParams, 'sqlite'),
+        });
         const sql = `UPDATE [${entity.__name}] AS ${alias} SET ${setSql} ${whereSql}`;
+        if(returning) return this._runReturning(`${sql} RETURNING ${returning.sql}`, [...setParams, ...whereParams], returning.bigints);
         return this.affectedRows(this._runWithParams(sql, [...setParams, ...whereParams]));
     }
 
-    async executeDelete(query, entity){
+    async executeDelete(query, entity, returning){
         const alias = this.getEntity(entity.__name, query.entityMap) || entity.__name;
         const whereParams = ownParams(query);
         const whereSql = filterSql(this, query, entity, whereParams);
         const sql = `DELETE FROM [${entity.__name}] AS ${alias} ${whereSql}`;
+        if(returning) return this._runReturning(`${sql} RETURNING ${returning.sql}`, whereParams, returning.bigints);
         return this.affectedRows(this._runWithParams(sql, whereParams));
+    }
+
+    /** Run a set-based write with `returning`: its rows. */
+    async _written(sql, params, returning){ return this._runReturning(`${sql} RETURNING ${returning.sql}`, params, returning.bigints); }
+
+    /** A write with RETURNING: its rows, with a whole number above 2^53 as a text. */
+    _runReturning(sql, params, bigints = []){
+        const run = () => {
+            const statement = this.db.prepare(sql);
+            return bigints.length ? statement.safeIntegers(true).all(...this._bind(params)).map(exactRow) : statement.all(...this._bind(params));
+        };
+        return this._observed(sql, params, run);
     }
 
     /** Run a SELECT and return its rows as plain objects (joins, see QueryLanguage/joinQuery.js). */
@@ -145,33 +165,6 @@ class SQLLiteEngine {
         return rounded ? exactRow(statement.safeIntegers(true).get(...this._bind(params))) : row;
     }
 
-    /**
-     * EF GroupBy + aggregates: SELECT <groups>, <aggs> ... GROUP BY [HAVING] [ORDER BY] [LIMIT/OFFSET].
-     * groups: [{ column }], aggs: [{ alias, fn, column|null }], having: [{ agg, op, value }],
-     * orderBy: [{ name, desc }]. Identifiers are validated by the caller.
-     */
-    async getGrouped(queryObject, entity, groups, aggs, having, orderBy){
-        const q = queryObject.script;
-        const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
-        const col = (c) => `${alias}.[${c}]`;
-        const selParams = [];
-        const selPlace = (v) => { selParams.push(v); return '?'; };
-        const sel = [
-            ...groups.map(g => `${alias}.[${g.column}] AS [${g.column}]`),
-            ...aggs.map(a => `${aggregateSql(a, col, selPlace)} AS [${a.alias}]`),
-        ].join(', ');
-        const params = [...selParams, ...(q.parameters ? q.parameters.getParams() : [])];
-        const place = (v) => { params.push(v); return '?'; };
-        let sql = `SELECT ${sel} ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)} GROUP BY ${groups.map(g => `${alias}.[${g.column}]`).join(', ')}`;
-        if (having && having.length) {
-            sql += ' HAVING ' + having.map(h => { const e = aggregateSql(h.agg, col, place); return `${e} ${h.op} ${place(h.value)}`; }).join(' AND ');
-        }
-        sql += (orderBy && orderBy.length) ? ` ORDER BY ${orderBy.map(o => `[${o.name}]${o.desc ? ' DESC' : ' ASC'}`).join(', ')}` : ` ORDER BY ${groups.map(g => `[${g.column}]`).join(', ')}`;
-        sql += ` ${this.buildTake(q)} ${this.buildSkip(q)}`;
-        const bigints = [...groups, ...aggs].filter((c) => c.fn !== 'COUNT' && entity[c.column]?.type === 'bigint').map((c) => c.alias || c.column);
-        return this._observed(sql, params, () => this._readAll(sql, params, bigints));
-    }
-
     /** Scalar aggregate over the query's rows (EF Sum/Average/Min/Max): fn in SUM|AVG|MIN|MAX. */
     async getAggregate(queryObject, entity, fn, column){
         const q = queryObject.script;
@@ -192,7 +185,7 @@ class SQLLiteEngine {
         const alias = this.getEntity(entity.__name, q.entityMap) || entity.__name;
         const col = `CAST(${alias}.[${column}] AS BLOB)`;
         const params = ownParams(q);
-        const sql = `SELECT LENGTH(${col}) AS size, SUBSTR(${col}, ${start + 1}, ${length}) AS bytes ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)} ${this.buildOrderBy(q, entity)} LIMIT 1`;
+        const sql = `SELECT LENGTH(${col}) AS size, SUBSTR(${col}, ${start + 1}, ${length}) AS bytes ${this.buildFrom(q, entity)} ${filterSql(this, q, entity, params)} ${this.buildOrderBy(q, entity, params)} LIMIT 1`;
         return this._observed(sql, params, () => this.db.prepare(sql).get(...this._bind(params))) || null;
     }
 
@@ -448,7 +441,7 @@ class SQLLiteEngine {
         queryObject.where = filterSql(this, query, entity, params, ranked);
         queryObject.take = this.buildTake(query);
         queryObject.skip = this.buildSkip(query);
-        queryObject.orderBy = this.buildOrderBy(query, entity);
+        queryObject.orderBy = this.buildOrderBy(query, entity, params);
 
         // A search adds its rank as __rank and sorts by it, unless the query
         // has an order of its own. FTS5 knows the rank only where its table is
@@ -505,42 +498,8 @@ class SQLLiteEngine {
         return `${this.getEntity(query.parentName || entity.__name, query.entityMap)}.id IN (SELECT rowid FROM ${fts} WHERE ${fts} MATCH ?)`;
     }
 
-    buildOrderBy(query, entity){
-        // ORDER BY column1, column2, ... ASC|DESC;
-        let orderByType = "ASC";
-        let orderByEntity = query.orderBy;
-        let strQuery = "";
-        if(orderByEntity === false){
-            orderByType = "DESC";
-            orderByEntity = query.orderByDesc;
-        }
-        if(orderByEntity){
-            // Security: Validate field exists in entity
-            if (entity && orderByEntity.selectFields) {
-                for (const item in orderByEntity.selectFields) {
-                    const field = orderByEntity.selectFields[item];
-                    if (!entity[field]) {
-                        throw new Error(`Invalid ORDER BY field: ${field} not found in ${entity.__name || 'entity'}`);
-                    }
-                }
-            }
-            const entityAlias = this.getEntity(query.parentName, query.entityMap);
-            const fieldList = [];
-            for (const item in orderByEntity.selectFields) {
-                fieldList.push(`${entityAlias}.${this._q(orderByEntity.selectFields[item])} ${orderByType}`);
-            };
-            strQuery = "ORDER BY";
-            strQuery += ` ${fieldList.join(', ')}`;
-        }
-        // thenBy / thenByDescending (EF ThenBy): secondary sort keys, each with
-        // its own direction, appended after the primary ORDER BY.
-        const thenBy = Array.isArray(query.thenBy) ? query.thenBy : [];
-        if (thenBy.length) {
-            const entityAlias = this.getEntity(query.parentName, query.entityMap);
-            const extra = thenBy.map(t => `${entityAlias}.${this._q(t.field)} ${t.dir === 'DESC' ? 'DESC' : 'ASC'}`);
-            strQuery = strQuery ? `${strQuery}, ${extra.join(', ')}` : `ORDER BY ${extra.join(', ')}`;
-        }
-        return strQuery;
+    buildOrderBy(query, entity, params) {
+        return orderBySql(this, query, entity, params, 'sqlite');
     }
 
     buildTake(query){
@@ -636,6 +595,7 @@ class SQLLiteEngine {
             // practice, but it would have hidden a bug if SQLite were ever
             // configured with strict case-sensitive identifiers, and it
             // produced inconsistent SQL output across engines.
+            if(expr.func === 'EXISTS') return `${expr.negate ? 'NOT ' : ''}EXISTS (${$that._withSubqueries(expr.arg, query)})`;
             let field = expr.field;
             let ent = entityAlias;
             const nav = mainQuery[navKey(field)];
@@ -664,10 +624,8 @@ class SQLLiteEngine {
                 return `${col} ${func} ${arg}`;
             }
             if(expr.func === 'arith' && expr.arith){
-                // b.used + b.held + $$ <= b.limit: arithmetic over this row's columns.
-                // A sum has no column type: beside it SQLite compares the text '2' as a text, which is larger than any number.
-                const reckoned = expr.arith.left.length > 1 || expr.arith.right.length > 1;
-                const sql = arithSql(expr.arith, (c) => `${ent}.${$that._q(c)}`, reckoned ? (p) => `CAST(${p} AS NUMERIC)` : undefined);
+                // b.used + b.held + $$ <= b.limit: worked out from this row's columns.
+                const sql = arithSql(expr.arith, { db: 'sqlite', column: (t) => ({ sql: `${ent}.${$that._q(t.column)}`, def: fieldOf(mainQuery, t.column) }), param: (p) => p });
                 return expr.arith.negate ? `NOT (${sql})` : sql;
             }
             if(expr.argColumn){
@@ -800,23 +758,38 @@ class SQLLiteEngine {
         // transaction is always serializable, so options.isolation needs nothing.
         const lock = options && options.lock;
         const begin = lock === 'immediate' ? 'BEGIN IMMEDIATE' : lock === 'exclusive' ? 'BEGIN EXCLUSIVE' : 'BEGIN';
-        return Promise.resolve(
-            this.db.inTransaction ? null : this.db.prepare(begin).run()
-        );
+        if(this.db.inTransaction) return;
+        this.db.prepare(begin).run();
+        // Refuses every write until the transaction ends; the connection may refuse them already.
+        if(options.readOnly && !this.db.pragma('query_only', { simple: true })){
+            this.db.pragma('query_only = ON');
+            this._queryOnly = true;
+        }
+    }
+
+    /** End the open transaction with COMMIT or ROLLBACK. */
+    _finish(word){
+        try {
+            if(this.db.inTransaction) this.db.prepare(word).run();
+        } finally {
+            if(this._queryOnly && !this.db.inTransaction){
+                this._queryOnly = false;
+                this.db.pragma('query_only = OFF');
+            }
+        }
+    }
+
+    /** Take the write lock for the open transaction: a write that changes nothing. Its rows stay as they are read until it ends. */
+    takeWriteLock(table){
+        if(this.db.inTransaction && !this.db.readonly) this.db.prepare(`DELETE FROM ${this._q(table)} WHERE 0`).run();
     }
 
     async endTransaction(){
-        // Only commit if transaction is active
-        return Promise.resolve(
-            this.db.inTransaction ? this.db.prepare('COMMIT').run() : null
-        );
+        this._finish('COMMIT');
     }
 
     async errorTransaction(){
-        // Only rollback if transaction is active
-        return Promise.resolve(
-            this.db.inTransaction ? this.db.prepare('ROLLBACK').run() : null
-        );
+        this._finish('ROLLBACK');
     }
 
     // True while a transaction is open. Used by saveChanges' batch fallbacks
@@ -1165,11 +1138,11 @@ class SQLLiteEngine {
                     if(isNaN(parsed)){
                         throw new Error(`Type mismatch for ${entityName}.${fieldName}: Expected integer, got string "${value}" which cannot be converted to a number`);
                     }
-                    console.warn(`⚠️  Field ${entityName}.${fieldName}: Auto-converting string "${value}" to integer ${parsed}`);
+                    warnConversion(`${entityName}.${fieldName}`, 'string', 'integer');
                     return parsed;
                 }
                 if(actualType === 'boolean'){
-                    console.warn(`⚠️  Field ${entityName}.${fieldName}: Auto-converting boolean ${value} to integer ${value ? 1 : 0}`);
+                    warnConversion(`${entityName}.${fieldName}`, 'boolean', 'integer');
                     return value ? 1 : 0;
                 }
                 if(actualType === 'bigint') return value;
@@ -1182,7 +1155,7 @@ class SQLLiteEngine {
                 }
                 // Allow auto-conversion from primitives
                 if(['number', 'boolean', 'bigint'].includes(actualType)){
-                    console.warn(`⚠️  Field ${entityName}.${fieldName}: Auto-converting ${actualType} ${value} to string "${String(value)}"`);
+                    warnConversion(`${entityName}.${fieldName}`, actualType, 'string');
                     return String(value);
                 }
                 throw new Error(`Type mismatch for ${entityName}.${fieldName}: Expected string, got ${actualType} with value ${tools.preview(value)}`);
@@ -1457,7 +1430,13 @@ class SQLLiteEngine {
     }
 
     _runWithParams(query, params = []){
-        return this._observed(query, params, () => this.db.prepare(query).run(...this._bind(params)));
+        return this._observed(query, params, () => this._writer(query).run(...this._bind(params)));
+    }
+
+    /** The prepared statement of a write. The last one is kept: rows that are saved one after the other share it. */
+    _writer(query){
+        if(this._lastWrite?.query !== query || this._lastWrite.db !== this.db) this._lastWrite = { query, db: this.db, statement: this.db.prepare(query) };
+        return this._lastWrite.statement;
     }
 
     // ---- Command observation (EF IDbCommandInterceptor / CommandExecuted) ----

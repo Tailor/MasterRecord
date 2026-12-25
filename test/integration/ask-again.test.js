@@ -161,7 +161,7 @@ for (const eng of ENGINES) {
         await assert.rejects(q.sum('nothing'), /not a column/);
         await assert.rejects(q.count('b => b.id == $$'), /expected 1 value/);
         await assert.rejects(q.executeUpdate({ nothing: 1 }), /not a column/);
-        await assert.rejects(q.aggregate({ n: 'count' }), /must follow groupBy/);
+        await assert.rejects(q.aggregate({ n: ['sum', 'nothing'] }), /not a column/);
         assert.throws(() => q.where('b => b.id == $$'), /expected 1 value/);
         assert.throws(() => q.thenInclude('s => s.id'), /must follow include/);
         assert.equal(await q.count(), 3);

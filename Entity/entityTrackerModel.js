@@ -17,7 +17,7 @@ function markChanged(row, field) {
     // mutation that lands DURING the write (a shared/singleton context
     // serving concurrent requests) keeps the entity dirty and its own
     // save still issues the UPDATE, instead of being silently reset.
-    row.__version = (row.__version || 0) + 1;
+    tools.note(row, { __version: (row.__version || 0) + 1 });
     // Deduplicate: setting the same field twice must not push the
     // name twice (duplicate assignments in the UPDATE SET clause).
     if (!row.__dirtyFields.includes(field)) row.__dirtyFields.push(field);
@@ -369,7 +369,7 @@ class EntityTrackerModel {
         const scalarFields = [];
         const captured = {};
         for (const modelField of Object.keys(currentEntity)) {
-            if (this._isRelationship(currentEntity[modelField])) continue;
+            if (modelField.startsWith('__') || this._isRelationship(currentEntity[modelField])) continue;   // the class's name is no column
             const desc = Object.getOwnPropertyDescriptor(target, modelField);
             if (desc && !('value' in desc)) return target; // already tracked
             // An UNSET declared field still resolves to its definition method on

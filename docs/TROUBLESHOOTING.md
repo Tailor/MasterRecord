@@ -291,7 +291,7 @@ This pattern is consistent throughout MasterRecord and applies to all relationsh
 
 | What you see | Why, and what to do |
 |---|---|
-| `Cannot have inner functions unless its a like, ilike or any call` | A condition is read as text and turned into SQL; it never runs as JavaScript, so `u.email.toLowerCase()` or `u.name.startsWith('A')` cannot work. Use `ilike($$)` to ignore case, `like($$)` with `'A%'`, or prepare the value before the query. See [what a condition can hold](./METHODS_REFERENCE.md#lambda-expression-functions) |
+| `Cannot have inner functions unless its a like, ilike or any call` | A condition is read as text and turned into SQL; it never runs as JavaScript, so `u.name.startsWith('A')` or `u.email.trim()` cannot work (`u.email.toLowerCase()` does since 1.62.0). Use `ilike($$)` to ignore case, `like($$)` with `'A%'`, or prepare the value before the query. See [what a condition can hold](./METHODS_REFERENCE.md#lambda-expression-functions) |
 | `expected 1 value(s) for parameter placeholders, but received 0` | Every `$$` needs its value after the condition: `where(u => u.id == $$, id)` |
 | `no such column: x` | The condition names a field that the class does not declare |
 | `include() loads the whole relation 'Posts' and takes no condition…` (1.54.1) | Read the related rows with a query of their own, or give the entity a [query filter](./CHANGE_TRACKING_AND_CONTEXT_LIFETIME.md#global-query-filters-efs-hasqueryfilter) |

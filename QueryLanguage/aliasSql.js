@@ -24,3 +24,10 @@ const WORDS = new Set(`
 export function aliasSql(name){
     return WORDS.has(String(name).toLowerCase()) ? `${name}_` : name;
 }
+
+/** The name of a table or a column in the quotes of the database. */
+export function quoteName(name, db){
+    if(db === 'postgres') return `"${String(name).replace(/"/g, '""')}"`;
+    if(db === 'mysql') return `\`${String(name).replace(/`/g, '``')}\``;
+    return `[${String(name).replace(/]/g, ']]')}]`;
+}

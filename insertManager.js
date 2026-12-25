@@ -284,7 +284,7 @@ class InsertManager {
                 this._moveToOwner(propertyModel, currentModel, entityProperty, property, SQL);
                 return;
             }
-            propertyModel.__entity = this._resolveRelated(property, entityProperty, currentModel);
+            tools.note(propertyModel, { __entity: this._resolveRelated(property, entityProperty, currentModel) });
             this._linkToOwner(propertyModel, currentModel, entityProperty, SQL);
             await this.runQueries(propertyModel);
 
@@ -381,7 +381,7 @@ class InsertManager {
                 this._moveToOwner(propertyModel[propertykey], currentModel, entityProperty, property, SQL);
                 continue;
             }
-            propertyModel[propertykey].__entity = resolved;
+            tools.note(propertyModel[propertykey], { __entity: resolved });
             this._linkToOwner(propertyModel[propertykey], currentModel, entityProperty, SQL);
             await this.runQueries(propertyModel[propertykey]);
         }
@@ -429,7 +429,7 @@ class InsertManager {
             } else {
                 targetKey = tools.dataValue(el, targetPkName);
                 if (targetKey === undefined || targetKey === null || typeof targetKey === 'function') {
-                    el.__entity = targetDef;                 // new target: insert it first
+                    tools.note(el, { __entity: targetDef });     // new target: insert it first
                     await this.runQueries(el);
                     targetKey = tools.dataValue(el, targetPkName);
                 }

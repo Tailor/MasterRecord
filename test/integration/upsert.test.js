@@ -68,6 +68,17 @@ const rows = async (ctx) => (await ctx.UpUsage.orderBy('u => u.metric').toList()
 for (const eng of ENGINES) {
     const skip = eng.target ? false : `set ${eng.envVar} to run`;
 
+    test(`[${eng.name}] rows that come with their own ids: the next new row gets a free one (1.62.0)`, { skip }, async () => {
+        const ctx = await fresh(eng);
+        const row = (id, metric) => ({ id, project_id: 1, metric, value: 1, active: true });
+        await ctx.UpUsage.upsert([row(1, 'a'), row(2, 'b'), row(40, 'c')], { on: ['id'] });
+        assert.equal((await ctx.UpUsage.insert({ project_id: 1, metric: 'd', value: 1, active: true })).id, 41);
+        await ctx.UpUsage.upsert([row(2, 'again')], { on: ['id'] });
+        assert.equal((await ctx.UpUsage.insert({ project_id: 1, metric: 'e', value: 1, active: true })).id, 42, 'an older id moves nothing back');
+        await ctx.UpUsage.upsert({ project_id: 1, metric: 'f', value: 1, active: true }, { on: ['project_id', 'metric'] });
+        assert.equal(await ctx.UpUsage.count(), 6, 'and one without an id is numbered as before');
+    });
+
     test(`[${eng.name}] upsert inserts, then updates every non-key column by default`, { skip }, async () => {
         const ctx = await fresh(eng);
         await ctx.UpUsage.upsert({ project_id: 1, metric: 'tokens', value: 10, peak: 3, first_seen: 100, note: 'a', active: true }, { on: ['project_id', 'metric'] });

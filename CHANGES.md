@@ -1,5 +1,67 @@
 # MasterRecord Changelog
 
+## v1.62.0 — what the last projects still needed SQL of their own for, and a leak of the database settings
+
+Tested on SQLite, PostgreSQL 16 and MySQL 8.4.
+
+**Update soon if your app sends an object that it has given to `add()`.** `add(row)` wrote its notes on the object where `JSON.stringify()` sees them, the context among them, and with it the settings of the database: host, user and password. `const row = { … }; ctx.Card.add(row); await ctx.saveChanges(); return this.returnJson(row);` sent them to the browser. Rows that were read, made with `new()` or given back by `insert()` never had this. Now the notes cannot be seen, on every row, and a context says only its name in JSON and in a log. If such an answer could reach anybody, change the password of that database after the update.
+
+**Queries**
+
+- **Values that are worked out from the row**, in `where()`, `orderBy()` and its siblings, `sum()` and the like: `(r.nickname ?? r.name) == $$`, `r.title.length > 80`, `r.email.toLowerCase() == $$`, `(r.a + r.b) * 2`. `orderBy('t => t.due_at ?? t.created_at')` sorts by one, `orderByDescending('r => r.id == $$', id)` puts the rows first that a condition holds for.
+- **`whereExists(other, '(c, v) => v.card_id == c.id && v.person == $$', name)`** and `whereNotExists()`: rows that have, or have not, a row like it in another table. `other` can be a table, a query or a join.
+- **`pick('c => c', { … })`** takes every column of a table, also of one in a join, and a named one can be a value or a condition: `{ at: 'c => c.due_at ?? c.created_at', mine: ['c => c.owner_id == $$', me] }`.
+- **`takePer(1, 'm => m.chat_id')`**: the first rows of each group, in the order of the query.
+- **`aggregate()` without `groupBy()`** gives one object for all rows. What is added up can be a value, `['sum', 'o => o.pieces * o.price']`, and `when` a condition, `{ when: ['o => o.due_at < $$ && o.done == false', now] }`.
+
+**Joins**
+
+- **On a condition**, with more than one pair of columns: `cards.join(ctx.Board, '(c, b) => c.board_id == b.id && c.room_id == b.room_id')`.
+- **`where()` over several tables**, also with `||`: `.where('(c, b) => c.owner_id == b.owner_id || b.open == $$', true)`.
+- **`groupBy()` and `aggregate()`**, `sum()`, `avg()`, `min()`, `max()`, `countDistinct()`, `distinct()`, `exists()` and `forUpdate()` on a join, `whereExists()` on a join, and a join as the value of `.any($$)`.
+
+**Updates**
+
+- **`executeUpdate(values, { returning: true })`** and `executeDelete({ returning: ['c => c.id'] })` give the rows that were written. In one step, so of two who take the same job one gets it: `const [job] = await ctx.Job.where('j => j.id == $$ && j.state == "ready"', id).executeUpdate({ state: 'running' }, { returning: true })`.
+- **`upsert(rows, { on, update: false, returning: true })`** gives the rows that were not there yet.
+- **Limits and more operations:** `{ credits: { decrement: 5, floor: 0 } }`, `{ increment: 1, ceiling: 10 }`, `{ multiply: 4 }`.
+- **From the row:** `{ total: { from: 'o => o.pieces * o.price' } }`, and by a condition: `{ state: { when: 'j => j.tries >= 3', then: 'failed', else: 'ready' } }`.
+
+**Transactions and the database**
+
+- **`ctx.on('writing', async ({ kind, tables }) => …)`** is awaited before every write, also those without tracking. An error in it stops the write.
+- **`transaction(fn, { readOnly: true })`**: the database refuses a write in it.
+- **`transaction(fn, { lock: 'write' })`** for one that reads and then writes, accepted on every engine. SQLite takes its write lock at once; PostgreSQL and MySQL lock the rows that you read with `forUpdate()`, which now takes the write lock on SQLite too.
+- **`advisoryLock(name, { wait: 0 })`** says `false` when somebody else has the lock, at once or after so many milliseconds.
+- **`ctx.database.rows('old_table', { where, orderBy, take })`** reads a table that no class describes, `databaseExists()` asks for the database, `isSameAs(other)` says whether two contexts share it, and `env({ …, readonly: true })` opens a SQLite file read-only.
+
+**Repairs**
+
+| | Before | Now |
+|---|---|---|
+| A script that is done, on PostgreSQL and MySQL | the process went on for up to 90 seconds, also after `close()`: connections that nobody used kept it | ends |
+| A connection of PostgreSQL that is lost inside a transaction, as when the server restarts | ended the whole process | the transaction fails, and the next one gets a new connection |
+| A `beforeSave()`, `afterSave()`, `beforeDelete()` or `afterDelete()` hook, or a handler of `savingChanges` or `savedChanges`, that writes with the same context, such as a row in a log | the save waited for the hook and the hook for the save: forever, and with them everything else that writes on this connection | it writes, a hook as part of the save. `saveChanges()` in it is an error that says why |
+| `close()` while the context still connects | the connection was opened all the same, and nobody closed it | it is closed |
+| `createDatabase()` that the server refuses | a line in the log, and the migration went on | an error that says why |
+| PostgreSQL without a password: a server that trusts the user, or a `.pgpass` file | "password is required" | connects |
+| "Auto-converting number 5 to string" | for every value of every row, with the value | once for a column, without the value |
+| SQLite with `connection: ':memory:'` | a file named `:memory:` in the project, with what the last run left in it | a database in memory, one for each context |
+| `syncTable()` and a `check()` that the table does not have | nothing said | the log names the rule; `addCheck()` adds it |
+| Many rows at once on SQLite | the same statement was prepared for each row | prepared once: about a third faster |
+
+**Indexes, sorting and copies**
+
+- **`await ctx.database.backup(file)`** copies the SQLite database into a new file while others read and write it: one moment of it, with the rows that are still in the `-wal` file and nothing of a transaction that is open. It never writes over a file, and it leaves no half file when it fails. On PostgreSQL and MySQL it is an error that names `pg_dump` and `mysqldump`.
+- **`await ctx.database.size()`** says how many bytes the database takes on disk, on every engine.
+- **An index over what a row counts as.** A key of a composite index can be `{ column: 'tenant_id', ifNull: 0 }`, so that rows without a value count as one, and `{ column: 'name', lower: true }`, so that `Ann` and `ann` are the same. `ifNull` takes a value, another column, or a list of them. It works in `static compositeIndexes`, `compositeIndex()` and `createCompositeIndex()`, with `add-migration` and in scripts, on all three databases (MySQL 8.0.13 or newer). See [the migrations guide](docs/MIGRATIONS_GUIDE.md#an-index-over-what-a-row-counts-as-1620).
+- **Conditions of a partial index and of a guard** take `greaterThan`, `atLeast`, `lessThan`, `atMost`, `in` and `notIn` too.
+- **`orderBy(t => t.due_at, { nulls: 'last' })`** says where rows without a value go, also in `orderByDescending()`, `thenBy()`, `thenByDescending()` and after a `join()`. Without it they come first on SQLite and MySQL and last on PostgreSQL, as before.
+- **A conditional aggregate takes a range:** `{ when: { due_at: { atLeast: from, lessThan: to }, closed_at: { isNull: false } } }`.
+- **`listIndexes()`** gives the text of an expression key as `expression`. On a Mac, MySQL keeps the name of a table in small letters once it has a unique index over an expression; `listIndexes('BigTable')` finds it.
+- **`upsert()` of rows that come with their own ids, on PostgreSQL:** the next new row failed with `duplicate key value`. It gets a free id now, as after `insert()`. Moving rows from one database to another needs no statement of your own for that any more.
+- **`close()` with a `beginTransaction()` that was neither committed nor rolled back** takes it back. It stayed open on the shared connection, and every later write of the app waited for it until a restart. `transaction(fn)` always ended itself.
+
 ## v1.61.0 — every fault that we know of, in one version
 
 Tested on SQLite, PostgreSQL 16 and MySQL 8.4: each repair has a test that fails on 1.60.3, on every database that it concerns. For migrations that is up, down, the script and a new database.
