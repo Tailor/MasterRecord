@@ -613,6 +613,13 @@ class schema{
             if(isMySQL || field.computedSql || Number(there.get(field.name.toLowerCase()).hidden)) await this.alterColumn(field);
             else await this._postgresFollow(tableName, field, there.get(field.name.toLowerCase()));
         }
+
+        // A rule does not come by itself: rows that are there may break it. The log says which one is missing.
+        const ruled = process.env.MR_SILENT_MIGRATIONS === 'true' ? [] : fields.filter(field => field.check && !added.includes(field));
+        const rules = ruled.length ? await this._checksOf(tableName) : [];
+        for(const { name, check, checkName } of ruled){
+            if(!hasCheck(rules, { check, checkName }, [...there.values()].map(c => c.name), this._guardDialect())) console.log(`[masterrecord:sync] ${tableName}.${name} has a rule in its class that the table does not have: ${check}. addCheck() adds it`);
+        }
     }
 
     /** PostgreSQL: may a column be empty, and what is its default? Its type stays. */

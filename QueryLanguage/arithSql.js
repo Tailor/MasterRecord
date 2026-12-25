@@ -5,10 +5,11 @@
  *   $$ > b.used
  *   (r.nickname ?? r.name) == $$          the first one that has a value
  *   r.title.length > 80                   the number of characters of a text
+ *   r.email.toLowerCase() == $$           LOWER(), answered from an index over { column: 'email', lower: true }
  *   a.room_id == b.room_id                columns of two tables, in a join
  *
  * A side is terms joined by + - or *, or several of them joined by `??`: a column,
- * a column's `.length`, a placeholder (`?`, `$1`, or `$$` where the values come
+ * a column's `.length` or `.toLowerCase()`, a placeholder (`?`, `$1`, or `$$` where the values come
  * later), a number, a text, true or false, or a side in parentheses. The terms are
  * written in the order given, so SQL's precedence is the same as JavaScript's and
  * the placeholders keep their order. Division is refused: integer division differs
@@ -45,7 +46,7 @@ export function fieldOf(entity, name) {
  * @param {Array}  [quoted]   the quoted texts that were taken out of the lambda (see lambdaText.js)
  */
 export function readSide(text, names, quoted = []) {
-    const column = new RegExp(`^(${names.map(escapeRegExp).join('|')})\\.([A-Za-z_][A-Za-z0-9_]*)(\\.length)?(?![\\w.(])`);
+    const column = new RegExp(`^(${names.map(escapeRegExp).join('|')})\\.([A-Za-z_][A-Za-z0-9_]*)(\\.length|\\.toLowerCase\\(\\s*\\))?(?![\\w.(])`);
     let rest = String(text);
     const take = (re) => {
         const m = re.exec(rest);
@@ -57,7 +58,7 @@ export function readSide(text, names, quoted = []) {
     const term = () => {
         space();
         let m;
-        if ((m = take(column))) return { table: m[1], column: m[2], ...(m[3] ? { length: true } : {}) };
+        if ((m = take(column))) return { table: m[1], column: m[2], ...(m[3] ? { [m[3] === '.length' ? 'length' : 'lower']: true } : {}) };
         if ((m = take(/^(?:\$\$|\$\d+|\?(?!\?))/))) return { param: m[0] };
         if ((m = take(/^-?\d+(?:\.\d+)?(?![\w.])/))) return { number: m[0] };
         if ((m = take(/^(true|false)(?!\w)/))) return { bool: m[1] === 'true' };
@@ -81,7 +82,7 @@ export function readSide(text, names, quoted = []) {
             space();
             const op = take(/^[+\-*]/);
             // Numbers are reckoned with; a text joined by + would be something else on every engine.
-            if (!op) return terms.length > 1 && terms.some((t) => t.text !== undefined || t.bool !== undefined) ? null : terms;
+            if (!op) return terms.length > 1 && terms.some((t) => t.text !== undefined || t.bool !== undefined || t.lower) ? null : terms;
             terms.push({ op: op[0] });
         }
     };
@@ -113,7 +114,7 @@ export function columnsIn(side) {
 }
 
 /** Whether there is more to a side than one column. */
-export const isPlainColumn = (side) => side.length === 1 && Boolean(side[0].column) && !side[0].length;
+export const isPlainColumn = (side) => side.length === 1 && Boolean(side[0].column) && !side[0].length && !side[0].lower;
 
 /**
  * Read one condition. Returns { op, left, right }, or null when the condition is a
@@ -129,7 +130,7 @@ export function parseArithmetic(segment, names, quoted = []) {
     const tables = [].concat(names);
     const refuse = () => {
         throw new Error(`masterrecord: cannot read the condition '${String(segment).trim()}'. `
-            + `A side may be a column of '${tables.join("' or '")}', its .length, $$, a number or a text, joined by + - * or ??, with parentheses (no division${tables.length > 1 ? '' : ', no other tables'}).`);
+            + `A side may be a column of '${tables.join("' or '")}', its .length or .toLowerCase(), $$, a number or a text, joined by + - * or ??, with parentheses (no division${tables.length > 1 ? '' : ', no other tables'}).`);
     };
     const m = String(segment).trim().match(CMP);
     if (!m) {
@@ -145,7 +146,7 @@ export function parseArithmetic(segment, names, quoted = []) {
     }
     const right = readSide(rightText, tables, quoted);
     if (left && right) {
-        const plain = tables.length === 1 && isPlainColumn(left) && right.length === 1 && !right[0].first && !right[0].group && !right[0].length;
+        const plain = tables.length === 1 && isPlainColumn(left) && right.length === 1 && !right[0].first && !right[0].group && !right[0].length && !right[0].lower;
         return plain ? null : { op, left, right };
     }
     if (tables.length > 1) refuse();
@@ -190,6 +191,7 @@ export function sideSql(side, w, about = [side]) {
             if (!COLUMN.test(t.column)) throw new Error(`masterrecord: '${t.column}' is not a column name.`);
             const { sql, def: own } = w.column(t);
             if (t.length) return `${w.db === 'sqlite' ? 'LENGTH' : 'CHAR_LENGTH'}(${sql})`;
+            if (t.lower) return `LOWER(${sql})`;
             // Two integers can come to more than an integer holds, and PostgreSQL then refuses the query.
             return beside && w.db === 'postgres' && WHOLE_TYPES.has(own?.type) ? `${sql}::bigint` : sql;
         }

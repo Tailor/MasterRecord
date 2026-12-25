@@ -890,6 +890,11 @@ class DatabaseFacade {
         if (typeof file !== 'string' || !file) throw new TypeError('masterrecord: backup(file) takes the path of the file to make.');
         if (existsSync(file)) throw new Error(`masterrecord: backup() does not write over a file that exists: ${file}`);
         const driver = this.context._SQLEngine.db;
+        if (driver.memory) {        // only this connection has it
+            if (driver.inTransaction) throw new Error('masterrecord: backup() of a database in memory goes outside a transaction.');
+            await driver.backup(file);
+            return;
+        }
         // A connection of its own sees what is committed, not what this one is still writing.
         const source = new driver.constructor(driver.name, { readonly: true, timeout: 5000 });
         try {

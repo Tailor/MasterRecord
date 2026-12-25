@@ -140,6 +140,9 @@ const literal = (v, place) => (Number.isSafeInteger(v) ? String(v) : place(v));
  * @param {Array<{column:string, op:string, source:'incoming'|'constant'|'raw', value?:any, raw?:string}>} updates
  *        empty = keep the row that is there (DO NOTHING)
  */
+/** On MySQL the insertId of an upsert that changes nothing, when the row was there: no real id is this large. */
+export const WAS_THERE = Number.MAX_SAFE_INTEGER;
+
 export function upsertSql(db, table, columns, rows, conflict, updates){
     const quote = db === 'postgres' ? (n) => `"${String(n).replace(/"/g, '""')}"`
         : db === 'mysql' ? (n) => `\`${String(n).replace(/`/g, '``')}\``
@@ -157,8 +160,9 @@ export function upsertSql(db, table, columns, rows, conflict, updates){
         return `${quote(u.column)} = ${setterSql(current(u.column), u.op, v, { floor: limit(u.floor), ceiling: limit(u.ceiling) })}`;
     });
     if(db === 'mysql'){
-        // MySQL has no DO NOTHING; setting a key column to itself changes nothing.
-        sql += ` ON DUPLICATE KEY UPDATE ${sets.length ? sets.join(', ') : `${quote(conflict[0])} = ${quote(conflict[0])}`}`;
+        // MySQL has no DO NOTHING; setting a key column to itself changes nothing. The id it reports then says that the row was there.
+        const key = quote(conflict[0]);
+        sql += ` ON DUPLICATE KEY UPDATE ${sets.length ? sets.join(', ') : `${key} = IF(LAST_INSERT_ID(${WAS_THERE}), ${key}, ${key})`}`;
     } else {
         sql += ` ON CONFLICT (${conflict.map(quote).join(', ')}) ${sets.length ? `DO UPDATE SET ${sets.join(', ')}` : 'DO NOTHING'}`;
     }

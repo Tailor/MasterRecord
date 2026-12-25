@@ -143,7 +143,7 @@ for (const eng of ENGINES) {
         assert.throws(() => x.PickCard.select(p => [p.id, p.story.length]), /use pick\(/);
         assert.throws(() => x.PickCard.select(p => [p.id, p.story.slice(0, 3)]), /use pick\(/);
         assert.throws(() => x.PickCard.groupBy(p => p.story.length), /would be ignored/);
-        assert.throws(() => x.PickCard.join(x.PickBoard, p => p.board_id, b => b.id).orderBy(b => b.name.length), /would be ignored/);
+        await assert.rejects(async () => x.PickCard.join(x.PickBoard, p => p.board_id, b => b.id).orderBy(b => b.name.trim()).toList(), /trim/);
         for (const early of [q => q.take(1), q => q.orderBy('p => p.id'), q => q.pick('p => p.id')]) {
             assert.throws(() => early(x.PickCard.where('p => p.id == 1')).join(x.PickBoard, 'p => p.board_id', 'b => b.id'), /go after join\(\)/);
         }

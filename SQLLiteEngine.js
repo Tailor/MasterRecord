@@ -128,6 +128,9 @@ class SQLLiteEngine {
         return this.affectedRows(this._runWithParams(sql, whereParams));
     }
 
+    /** Run a set-based write with `returning`: its rows. */
+    async _written(sql, params, returning){ return this._runReturning(`${sql} RETURNING ${returning.sql}`, params, returning.bigints); }
+
     /** A write with RETURNING: its rows, with a whole number above 2^53 as a text. */
     _runReturning(sql, params, bigints = []){
         const run = () => {

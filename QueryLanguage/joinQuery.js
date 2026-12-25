@@ -78,16 +78,16 @@ export default class JoinQuery extends QueryChain {
     }
 
     /**
-     * The rows of a query or a join that `condition` looks for (whereExists). Its first name is the row
+     * The rows of a query or a join that `condition` looks for (whereExists). The names in `outside` are rows
      * outside; the others name the tables, in their order where they have no name yet.
      */
-    static rowsOf(other, condition, method){
+    static rowsOf(other, condition, outside, method){
         const rows = new JoinQuery(other instanceof JoinQuery ? other.__run() : taken(other));
-        const [outside, ...names] = condition.names;
+        const names = condition.names.filter(name => !outside.includes(name));
         if(rows.__parts.length === 1 && !rows.__parts[0].alias) rows.__parts[0].alias = names[0] || null;
         for(const name of names) rows.__partOf(name, method);
-        if(!names.length) throw new Error(`masterrecord: ${method}('${condition.lambda}') names the row and the table that is looked in: '(c, v) => v.card_id == c.id'.`);
-        for(const { table, column } of condition.columns()) if(table !== outside) rows.__resolve({ alias: table, field: column }, method);
+        if(!names.length || !outside.length) throw new Error(`masterrecord: ${method}('${condition.lambda}') names the row and the table that is looked in: '(c, v) => v.card_id == c.id'.`);
+        for(const { table, column } of condition.columns()) if(!outside.includes(table)) rows.__resolve({ alias: table, field: column }, method);
         return rows;
     }
 
@@ -102,6 +102,7 @@ export default class JoinQuery extends QueryChain {
             this.__take = main.__take;
             this.__skip = main.__skip;
             this.__across = [...main.__across];
+            this.__exists = [...main.__exists];
             this.__distinct = main.__distinct;
             this.__lock = main.__lock;
             this.__groups = main.__groups;
@@ -124,6 +125,7 @@ export default class JoinQuery extends QueryChain {
         this.__take = null;
         this.__skip = null;
         this.__across = [];       // the conditions that name several tables (WHERE)
+        this.__exists = [];       // whereExists() and whereNotExists(): { rows, condition, not }
         this.__distinct = false;
         this.__lock = null;
         this.__groups = null;
@@ -134,7 +136,7 @@ export default class JoinQuery extends QueryChain {
     /** Whether `other`, made from this join, has the same rows: the same tables with the same conditions. */
     __sameRows(other){
         return this.__parts.length === other.__parts.length && this.__parts.every((part, i) => part.post === other.__parts[i].post)
-            && this.__across.length === other.__across.length && this.__distinct === other.__distinct && (!this.__distinct || this.__picks === other.__picks);
+            && this.__across.length === other.__across.length && this.__exists.length === other.__exists.length && this.__distinct === other.__distinct && (!this.__distinct || this.__picks === other.__picks);
     }
 
     __aliasOfQuery(q){
@@ -263,14 +265,40 @@ export default class JoinQuery extends QueryChain {
     and(lambda, ...args){ return this.where(lambda, ...args); }
 
     /**
+     * Joined rows that have, or have not, a row like it in `other`, a table, a query or a join (1.62.0). The names of
+     * this join are its own tables, the others those of `other`:
+     *   .whereNotExists(ctx.Vote, '(c, b, v) => v.card_id == c.id && v.board_id == b.id')
+     */
+    whereExists(other, lambda, ...values){ return this.__whereExists('whereExists', other, lambda, values); }
+    whereNotExists(other, lambda, ...values){ return this.__whereExists('whereNotExists', other, lambda, values); }
+
+    __whereExists(method, other, lambda, args){
+        if(!isQuery(other) && !(other instanceof JoinQuery)) throw new Error(`masterrecord: ${method}() takes a dbset, a query or a join, e.g. .${method}(ctx.Vote, '(c, v) => v.card_id == c.id').`);
+        this.__parts[0].query.__sameDatabase(other, method);
+        const condition = new TablesCondition(lambda, args.map(taken), method);
+        const outside = condition.names.filter(name => this.__parts.some(part => part.alias === name));
+        const rows = JoinQuery.rowsOf(other, condition, outside, method);
+        return this.__with(j => {
+            for(const { table, column } of condition.columns()) if(outside.includes(table)) j.__resolve({ alias: table, field: column }, method);
+            j.__exists.push({ rows, condition, outside, not: method === 'whereNotExists' });
+        });
+    }
+
+    /**
      * The columns of each row: lambdas ('b => b.name'), or an object naming
      * them ({ room: 'r => r.name' }). Of a text column it can take the first
-     * characters or the length (see pickColumns.js). Without pick() a row has
-     * every column of the main table.
+     * characters or the length (see pickColumns.js). 'b => b' stands for every
+     * column of a table, and one that is named can be a value of several tables:
+     *   .pick('c => c', { board: 'b => b.name', at: '(c, b) => c.due_at ?? b.due_at' })     (1.62.0)
+     * Without pick() a row has every column of the main table.
      */
     pick(...specs){
         return this.__with(j => {
-            j.__picks = readPicks(specs).map(p => {
+            j.__picks = readPicks(specs, alias => allColumns(j.__partOf(alias, 'pick').query.__entity)).map(p => {
+                if(p.value){
+                    j.__checkColumns(p.value, 'pick');
+                    return p;
+                }
                 const column = j.__resolve(p, 'pick');
                 checkPart(p.part, column.part.query.__fieldOf(p.field), p.field);
                 return { name: p.name, ...column, text: p.part };
@@ -358,7 +386,7 @@ export default class JoinQuery extends QueryChain {
             engine,
             db: this.__dbType(),
             table: (name) => {
-                if(outside && name === outside.name) return outside.table;
+                if(outside && outside.tables.has(name)) return outside.tables.get(name);
                 const part = this.__partOf(name, 'the condition');
                 return {
                     alias: aliasSql(part.alias),
@@ -411,6 +439,10 @@ export default class JoinQuery extends QueryChain {
             if(post) where.push(post);
         }
         for(const condition of [...this.__across, ...(outside ? [outside.condition] : [])]) where.push(this.__place(condition.sql(w), params));
+        for(const { rows, condition, outside: names, not } of this.__exists){
+            const { query, params: own } = rows.__existsSql(engine, condition, new Map(names.map(name => [name, w.table(name)])));
+            where.push(`${not ? 'NOT ' : ''}EXISTS (${this.__place({ sql: query, params: own }, params)})`);
+        }
         let sql = `SELECT ${read} ${pieces.join(' ')}`;
         if(where.length) sql += ` WHERE ${where.join(' AND ')}`;
         return { sql, params, w };
@@ -423,7 +455,8 @@ export default class JoinQuery extends QueryChain {
     /** The whole statement: { sql, params }. */
     __sql(engine = this.__context._SQLEngine){
         const db = this.__dbType();
-        const select = () => (this.__distinct ? 'DISTINCT ' : '') + this.__pickList().map(p => `${pickSql(this.__column(p), p.text, db)} AS ${this.__q(p.name)}`).join(', ');
+        const select = (params, w) => (this.__distinct ? 'DISTINCT ' : '') + this.__pickList()
+            .map(p => `${p.value ? placed(p.value.sql(w), params, db) : pickSql(this.__column(p), p.text, db)} AS ${this.__q(p.name)}`).join(', ');
         const { sql, params, w } = this.__build(select, engine);
         let whole = sql;
         if(this.__order.length){
@@ -437,14 +470,12 @@ export default class JoinQuery extends QueryChain {
         return { sql: whole, params };
     }
 
-    /** The rows that fit `condition` for the row outside, whose table is `table`: the query of an EXISTS. */
-    __existsSql(engine, condition, table){
+    /** The rows that fit `condition` for the rows outside, whose `tables` are given by name: the query of an EXISTS. */
+    __existsSql(engine, condition, tables){
         const rows = this.__copy();
-        const [name] = condition.names;
-        if(rows.__parts.some(part => aliasSql(part.alias) === table.alias)){
-            throw new Error(`masterrecord: '${condition.lambda}' — the row and a table that is looked in are both called '${table.alias}' in the query; give one another name.`);
-        }
-        const { sql, params } = rows.__build(() => '1', engine, { name, table, condition });
+        const twice = [...tables.values()].find(({ alias }) => rows.__parts.some(part => aliasSql(part.alias) === alias));
+        if(twice) throw new Error(`masterrecord: '${condition.lambda}' — the row and a table that is looked in are both called '${twice.alias}' in the query; give one another name.`);
+        const { sql, params } = rows.__build(() => '1', engine, { tables, condition });
         return { query: sql, params };
     }
 
@@ -476,10 +507,12 @@ export default class JoinQuery extends QueryChain {
         await this.__ready();
         const picks = this.__pickList();
         const { sql, params } = this.__sql();
-        const rows = await this.__rows(sql, params, picks.filter(p => p.part.query.__fieldOf(p.field).type === 'bigint').map(p => p.name));
+        const w = this.__writer(this.__context._SQLEngine);
+        const types = new Map(picks.map(p => [p, p.value ? p.value.type(w) : p.part.query.__fieldOf(p.field)]));
+        const rows = await this.__rows(sql, params, picks.filter(p => types.get(p)?.type === 'bigint').map(p => p.name));
         return rows.map(r => {
             const o = {};
-            for(const p of picks) o[p.name] = this.__valueOf(r[p.name], p);
+            for(const p of picks) o[p.name] = p.value ? pickValue(r[p.name], null, types.get(p), this.__parts[0].query.__entity.__name, p.name) : this.__valueOf(r[p.name], p);
             return o;
         });
     }

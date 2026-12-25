@@ -1,5 +1,6 @@
 // Version 1.0.0 - MySQL async connection manager using mysql2/promise
 import mysql from 'mysql2/promise';
+import tools from './Tools.js';
 
 /** Let the process end while the pool has nothing to do: a connection that nobody uses, and its timer, do not keep it. */
 function endsWhenIdle(pool) {
@@ -17,6 +18,8 @@ function endsWhenIdle(pool) {
 
 class MySQLAsyncClient {
     constructor(config) {
+        // Not to be seen in JSON or a log: they have the password.
+        tools.note(this, { config: {}, pool: null });
         this.config = {
             host: config.host || 'localhost',
             port: config.port || 3306,
@@ -43,7 +46,6 @@ class MySQLAsyncClient {
         for (const option of ['serverPublicKey', 'allowPublicKeyRetrieval']) {
             if (config[option] !== undefined) this.config[option] = config[option];
         }
-        this.pool = null;
     }
 
     async connect() {

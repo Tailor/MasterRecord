@@ -15,7 +15,7 @@ import { filterSql, ownParams } from './filterSql.js';
 import MySQLEngine from '../mySQLEngine.js';
 import { allColumns, readPicks, checkPart, pickSql, pickValue, readColumn } from './pickColumns.js';
 import { keepSubquery, moveParameters, writeSubqueries } from './pendingSubqueries.js';
-import { choiceOf, operationOf, RECKONING, sourceOf, upsertSql, SET_OPS } from './setterOps.js';
+import { choiceOf, operationOf, RECKONING, sourceOf, upsertSql, SET_OPS, WAS_THERE } from './setterOps.js';
 import FieldTransformer from '../Entity/fieldTransformer.js';
 import { storedValue, comparedValue } from '../Entity/storedValue.js';
 import { toObject } from '../Entity/plainObject.js';
@@ -249,6 +249,9 @@ function plainObjects(rows, def) {
     }
     return out;
 }
+
+/** Where the columns of pick() stand in the text of a query until their values have a place. */
+const PICK_LIST = '__mr_pick_list__';
 
 // ctx.X and every query made from it. A clause gives a new query and an ending
 // runs a copy, so a query can be asked any number of times (see queryChain.js).
@@ -681,8 +684,8 @@ class queryMethods extends QueryChain {
             }
         }
         const { script } = q.__queryObject;
-        if (picks && this.__context.isMySQL) return q.__runReturning(picks, (eng, some) => eng.executeUpdate(some, q.__entity, list), false);
-        return q.__runExecute(async eng => q.__returnedRows(await eng.executeUpdate(script, q.__entity, list, picks && q.__returningSql(picks)), picks));
+        if (picks && this.__context.isMySQL) return q.__runReturning(picks, (eng, some) => eng.executeUpdate(some, q.__entity, list), 'executeUpdate');
+        return q.__runExecute('executeUpdate', async eng => q.__returnedRows(await eng.executeUpdate(script, q.__entity, list, picks && q.__returningSql(picks)), picks));
     }
 
     /** What a column gets: { value } | { source } | { choice }, with the `columns` of the row that it is worked out from. */
@@ -752,10 +755,11 @@ class queryMethods extends QueryChain {
      * { returning } on MySQL, which has no RETURNING: the rows are locked and read, then written by their keys, all in one
      * transaction. `write(engine, script)` writes the rows of `script`.
      */
-    async __runReturning(picks, write, deletes){
+    async __runReturning(picks, write, kind){
+        const deletes = kind === 'executeDelete';
         const keys = tools.primaryKeys(this.__entity);
         if (!keys.length) throw new Error(`masterrecord: { returning } on MySQL needs a primary key; ${this.__entity.__name} has none.`);
-        return this.__runExecute(async eng => {
+        return this.__runExecute(kind, async eng => {
             const { script } = this.__queryObject;
             if (eng.planned) { await write(eng, script); return []; }
             const run = async () => {
@@ -776,7 +780,7 @@ class queryMethods extends QueryChain {
                 return this.__returnedRows(out, picks);
             };
             return eng.inTransaction() ? run() : this.__context._inOwnTransaction(run);
-        }, deletes);
+        });
     }
 
     /** The rows with these keys, in a query whose table is called `alias`. */
@@ -800,7 +804,7 @@ class queryMethods extends QueryChain {
             if (f.primary) throw new Error(`masterrecord: bulkUpdate — cannot update the primary key '${col}'.`);
             return { column, byKey: { column: key, values: rows.map(([id, values]) => [id, this.__toDbValue(f, col, values[col])]) } };
         });
-        return q.__runExecute(eng => eng.executeUpdate(q.__queryObject.script, q.__entity, list));
+        return q.__runExecute('bulkUpdate', eng => eng.executeUpdate(q.__queryObject.script, q.__entity, list));
     }
 
     /** { f, column } for a field name that is a real column of this entity, else a named error. */
@@ -845,11 +849,14 @@ class queryMethods extends QueryChain {
      *   { a: 'increment', b: 'max', c: 'set', d: 'ifNull' }   combine the new value with the stored one
      *   { a: { set: 0 }, b: { increment: 1 } }                  a fixed value instead of the new one
      *   false or []      keep the existing row as it is (insert only if missing)
-     * @returns {Promise<number>} rows written as the database counts them (MySQL counts an updated row as 2)
+     * `returning`: true or picks, as in executeUpdate(), gives the rows that were written, in no order (1.62.0). With
+     * `update: false` a row that was there is not among them: of two who ask for the same one, one gets it.
+     *   const [mine] = await ctx.Lock.upsert({ key, owner }, { on: ['key'], update: false, returning: true });
+     * @returns {Promise<number|object[]>} rows written as the database counts them (MySQL counts an updated row as 2), or the rows
      */
     async upsert(rows, opts = {}){
         const list = Array.isArray(rows) ? rows : [rows];
-        if (!list.length) return 0;
+        if (!list.length) return opts.returning ? [] : 0;
         if (list.some(r => !r || typeof r !== 'object' || Array.isArray(r))) throw new TypeError('masterrecord: upsert(rows) expects an object or an array of objects.');
         const script = this.__queryObject.script;
         if (script.where || (script.and && script.and.length) || script.raw) {
@@ -863,6 +870,7 @@ class queryMethods extends QueryChain {
                 throw new Error(`masterrecord: upsert() — every row needs the same fields (${fields.join(', ')}).`);
             }
         }
+        const picks = this.__returned({ returning: opts.returning }, 'upsert');
         const cols = fields.map(k => ({ field: k, ...this.__writableColumn(k, 'upsert') }));
         const on = Array.isArray(opts.on) ? opts.on : (typeof opts.on === 'string' ? [opts.on] : null);
         if (!on || !on.length) throw new Error("masterrecord: upsert() needs { on: ['column', ...] } — the unique columns that decide whether a row is already there.");
@@ -906,16 +914,44 @@ class queryMethods extends QueryChain {
         if (!db) throw new Error('masterrecord: upsert() supports SQLite, MySQL and PostgreSQL.');
         // Stay well under each engine's parameter limit (SQLite 32766, PostgreSQL 65535).
         const perBatch = Math.max(1, Math.floor(30000 / cols.length));
-        return this.__runExecute(async eng => {
+        const { __name: table } = this.__entity, columns = cols.map(c => c.column);
+        if (picks && db === 'mysql') return this.__upsertReturning(picks, on, list, values.map(row => upsertSql(db, table, columns, [row], conflict, updates)));
+        return this.__runExecute('upsert', async eng => {
             let written = 0;
+            const rows = [], returning = picks && this.__returningSql(picks);
             for (let i = 0; i < values.length; i += perBatch) {
-                const { sql, params } = upsertSql(db, this.__entity.__name, cols.map(c => c.column), values.slice(i, i + perBatch), conflict, updates);
-                written += eng.affectedRows(await eng._runWithParams(sql, params));
+                const { sql, params } = upsertSql(db, table, columns, values.slice(i, i + perBatch), conflict, updates);
+                if (picks) rows.push(...await eng._written(sql, params, returning));
+                else written += eng.affectedRows(await eng._runWithParams(sql, params));
             }
             // Rows that came with their own ids: the next row without one must not get an id that is taken, as after insert().
             const numbered = ctx.isPostgres && cols.find((c, i) => c.f.auto === true && values.some(row => row[i] !== null));
             if (numbered) await eng._advanceSequence(this.__entity.__name, numbered.column);
-            return written;
+            return picks ? this.__returnedRows(rows, picks) : written;
+        });
+    }
+
+    /** upsert() with { returning } on MySQL, which has no RETURNING: each row on its own, then the written ones are read, in one transaction. */
+    async __upsertReturning(picks, on, list, statements){
+        const empty = on.find(k => list.some(row => row[k] === null || row[k] === undefined));
+        if (empty) throw new Error(`masterrecord: upsert() with { returning } finds its rows by '${on.join("', '")}' on MySQL: '${empty}' needs a value in every row.`);
+        return this.__runExecute('upsert', async eng => {
+            const run = async () => {
+                const written = [];
+                for (const [i, { sql, params }] of statements.entries()) {
+                    const result = await eng._runWithParams(sql, params);
+                    if (Number(result.insertId) !== WAS_THERE) written.push(on.map(k => list[i][k]));
+                }
+                const { sql, bigints } = this.__returningSql(picks);
+                const rows = [];
+                for (let i = 0; i < written.length; i += 500) {
+                    const some = this.__ofKeys(on, written.slice(i, i + 500), 'written_');
+                    const where = some.__conditions(eng);
+                    rows.push(...await eng.selectRows(`SELECT ${sql} FROM ${quoteName(this.__entity.__name, 'mysql')} AS written_ WHERE ${where.sql}`, where.params, bigints));
+                }
+                return this.__returnedRows(rows, picks);
+            };
+            return eng.inTransaction() ? run() : this.__context._inOwnTransaction(run);
         });
     }
 
@@ -959,7 +995,7 @@ class queryMethods extends QueryChain {
         const carriers = list.map(r => this.__insertCarrier(r));
         if (!carriers.length) return [];
         const ctx = this.__context;
-        return this.__runExecute(async eng => {
+        return this.__runExecute('insert', async eng => {
             const inTx = typeof eng.inTransaction === 'function' && eng.inTransaction();
             const insertAll = async () => {
                 const out = [];
@@ -1105,8 +1141,8 @@ class queryMethods extends QueryChain {
     async executeDelete(options = {}){
         const q = this.__runWrite('executeDelete');
         const picks = q.__returned(options, 'executeDelete');
-        if (picks && this.__context.isMySQL) return q.__runReturning(picks, (eng, some) => eng.executeDelete(some, q.__entity), true);
-        return q.__runExecute(async eng => q.__returnedRows(await eng.executeDelete(q.__queryObject.script, q.__entity, picks && q.__returningSql(picks)), picks), true);
+        if (picks && this.__context.isMySQL) return q.__runReturning(picks, (eng, some) => eng.executeDelete(some, q.__entity), 'executeDelete');
+        return q.__runExecute('executeDelete', async eng => q.__returnedRows(await eng.executeDelete(q.__queryObject.script, q.__entity, picks && q.__returningSql(picks)), picks));
     }
 
     /** The copy that a set-based write runs. It refuses what the statement would leave out: that would reach more rows than written. */
@@ -1127,12 +1163,13 @@ class queryMethods extends QueryChain {
         return q;
     }
 
-    async __runExecute(fn, deletes = false){
+    async __runExecute(kind, fn){
         const ctx = this.__context;
         const engine = await this.__ready();
+        if (ctx._hasListeners('writing')) await ctx._beforeWrite(kind, [this.__entity.__name]);
         const run = async () => {
             const affected = await fn(engine);
-            if (deletes) ctx._rowsDeleted(this.__entity.__name);
+            if (kind === 'executeDelete') ctx._rowsDeleted(this.__entity.__name);
             else ctx._tableChanged(this.__entity.__name);
             return affected;
         };
@@ -1191,7 +1228,7 @@ class queryMethods extends QueryChain {
             if ($that.__noTracking) {
                 // AsNoTracking: flag it so a later mutation won't enqueue a write
                 // (__markDirty ignores no-tracking entities) and never track it.
-                mod.__noTracking = true;
+                tools.note(mod, { __noTracking: true });
             } else {
                 if (!resolvable) {
                     // Projection / raw / search row: tracked as before, but kept
@@ -1371,10 +1408,19 @@ class queryMethods extends QueryChain {
      *       .pick('c => c.id', 'c => c.title', { preview: 'c => c.story.slice(0, 300)', size: 'c => c.story.length' })
      *       .toList();
      *
+     * 'c => c' stands for every column. One that is named can also be a value worked out from the row, or
+     * whether a condition holds, with its values behind the lambda (1.62.0):
+     *
+     *       .pick('c => c', { at: 'c => c.due_at ?? c.created_at', mine: ['c => c.owner_id == $$', me] })
+     *
      * Ends in toList(), single() or first(). After join() it takes columns of every table.
      */
     pick(...specs){
-        const picks = readPicks(specs).map(p => {
+        const picks = readPicks(specs, () => allColumns(this.__entity)).map(p => {
+            if (p.value) {
+                for (const { column } of p.value.columns()) this.__columnNameFrom(column, 'pick');
+                return p;
+            }
             const { column } = this.__columnNameFrom(p.field, 'pick');
             checkPart(p.part, this.__fieldOf(p.field), p.field);
             return { ...p, column };
@@ -1392,10 +1438,17 @@ class queryMethods extends QueryChain {
         const db = ctx.isSQLite ? 'sqlite' : ctx.isMySQL ? 'mysql' : 'postgres';
         const quote = (n) => (db === 'postgres' ? `"${n}"` : db === 'mysql' ? `\`${n}\`` : `[${n}]`);
         const alias = engine.getEntity(this.__entity.__name, script.entityMap);
-        script.pick = this.__picks.map(p => `${pickSql(`${alias}.${quote(p.column)}`, p.part, db)} AS ${quote(p.name)}`).join(', ');
-        const { query, params } = engine.buildQuery(script, this.__entity, ctx);
-        const rows = await ctx._execWithRetry(() => engine.selectRows(query, params, this.__picks.filter(p => this.__fieldOf(p.field).type === 'bigint').map(p => p.name)));
-        return rows.map(r => Object.fromEntries(this.__picks.map(p => [p.name, pickValue(r[p.name], p.part, this.__fieldOf(p.field), this.__entity.__name, p.field)])));
+        const w = this.__writer(engine, alias);
+        const list = (params) => this.__picks.map(p => `${p.value ? placed(p.value.sql(w), params, db) : pickSql(`${alias}.${quote(p.column)}`, p.part, db)} AS ${quote(p.name)}`).join(', ');
+        const def = (p) => (p.value ? p.value.type(w) : this.__fieldOf(p.field));
+        // The values of the list stand in front of the others, and on PostgreSQL have the numbers behind theirs.
+        script.pick = PICK_LIST;
+        const { query, params: others } = engine.buildQuery(script, this.__entity, ctx);
+        const params = db === 'postgres' ? [...others] : [];
+        const sql = query.replace(PICK_LIST, () => list(params));
+        if (db !== 'postgres') params.push(...others);
+        const rows = await ctx._execWithRetry(() => engine.selectRows(sql, params, this.__picks.filter(p => def(p)?.type === 'bigint').map(p => p.name)));
+        return rows.map(r => Object.fromEntries(this.__picks.map(p => [p.name, pickValue(r[p.name], p.part, def(p), this.__entity.__name, p.field || p.name)])));
     }
 
     /** LEFT JOIN: like join(), keeping rows with no match (the joined columns are null). */
@@ -1499,13 +1552,13 @@ class queryMethods extends QueryChain {
         }
         this.__sameDatabase(other, method);
         const condition = new TablesCondition(lambda, this.__values(args), method);
-        const rows = JoinQuery.rowsOf(other, condition, method);
+        const rows = JoinQuery.rowsOf(other, condition, condition.names.slice(0, 1), method);
         return this.__with(q => {
             const script = q.__queryObject;
             if (!script.script.entityMap.length) script.skipClause(this.__entity.__name, condition.names[0]);
             const alias = script.script.entityMap[0].entity;
             for (const { table, column } of condition.columns()) if (table === condition.names[0]) this.__columnNameFrom(column, method);
-            const token = q.__placeSubquery((engine) => rows.__existsSql(engine, condition, this.__writer(engine, aliasSql(alias)).table()), other.__context);
+            const token = q.__placeSubquery((engine) => rows.__existsSql(engine, condition, new Map([[condition.names[0], this.__writer(engine, aliasSql(alias)).table()]])), other.__context);
             script.exists(token, method === 'whereNotExists', this.__entity.__name);
         });
     }
@@ -2535,10 +2588,7 @@ class queryMethods extends QueryChain {
     }
 
     add(entityValue){
-        entityValue.__state = "insert";
-        entityValue.__entity = this.__entity;
-        entityValue.__context = this.__context;
-        entityValue.__name = this.__entity.__name;
+        tools.note(entityValue, { __state: 'insert', __entity: this.__entity, __context: this.__context, __name: this.__entity.__name });
         // TPH: stamp the discriminator with this set's type value (EF)
         if (this.__entity.__tph) entityValue[this.__entity.__tph.column] = this.__entity.__tph.value;
         // An UNSET declared field still resolves to its definition method on the
@@ -2562,10 +2612,8 @@ class queryMethods extends QueryChain {
 
     remove(entityValue){
         this.__context.__noteRemoved(entityValue);
-        entityValue.__state = "delete";
         if (entityValue.__noTracking) entityValue.__noTracking = false;
-        entityValue.__entity = this.__entity;
-        entityValue.__context = this.__context;
+        tools.note(entityValue, { __state: 'delete', __entity: this.__entity, __context: this.__context });
         this.__context.__markDirty(entityValue);   // delete is dirty
     }
 
@@ -2576,10 +2624,7 @@ class queryMethods extends QueryChain {
     }
 
     track(entityValue){
-        entityValue.__state = "track";
-        tools.clearAllProto(entityValue);
-        entityValue.__entity = this.__entity;
-        entityValue.__context = this.__context;
+        tools.note(entityValue, { __state: 'track', __entity: this.__entity, __context: this.__context });
         this.__context.__track(entityValue);
     }
 }

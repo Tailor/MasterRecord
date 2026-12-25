@@ -254,6 +254,69 @@ for (const eng of ENGINES) {
         await assert.rejects(ctx.RvSlot.executeDelete({ return: true }), /no option 'return'/);
     });
 
+    it('pick() takes a whole table, a value and a condition, also in a join', async (ctx) => {
+        const one = await ctx.RvCard.where('c => c.id == $$', 1).pick('c => c', { size: 'c => c.title.length', pieces: 'c => c.pieces * 10' }).single();
+        assert.deepEqual([Object.keys(one).length, one.title, one.size, one.pieces, one.done], [14, 'long title here', 15, 20, false], 'a named one takes the place of the column');
+        const rows = await ctx.RvCard.where('c => c.id < $$', 4).orderBy('c => c.id')
+            .pick('c => c.id', { at: 'c => c.due_at ?? c.created_at', called: ['c => c.nickname ?? $$', 'nobody'], mine: ['c => c.owner_id == $$ && c.done == false', 7], low: 'c => c.title.toLowerCase()' }).toList();
+        assert.deepEqual(rows, [
+            { id: 1, at: 300, called: 'nobody', mine: true, low: 'long title here' },
+            { id: 2, at: 20, called: 'Bee', mine: false, low: 'b' },
+            { id: 3, at: 30, called: '', mine: false, low: 'cc' },
+        ]);
+        const joined = await ctx.RvCard.join(ctx.RvBoard, 'c => c.board_id', 'b => b.id').where('c => c.id > $$', 1).orderBy('c => c.id')
+            .pick('b => b', { card: 'c => c.id', same: ['(c, b) => c.owner_id == b.owner_id && c.pieces > $$', 4], who: ['(c, b) => c.nickname ?? b.name ?? $$', '-'] }).toList();
+        assert.deepEqual(joined, [
+            { id: 1, room_id: 1, owner_id: 7, name: 'Ops', open: true, card: 2, same: false, who: 'Bee' },
+            { id: 2, room_id: 1, owner_id: 9, name: 'Ideas', open: false, card: 3, same: false, who: '' },
+            { id: 3, room_id: 1, owner_id: 7, name: 'Lost', open: true, card: 4, same: true, who: 'Lost' },
+        ]);
+        assert.throws(() => ctx.RvCard.join(ctx.RvBoard, 'c => c.board_id', 'b => b.id').pick('b => b', 'c => c'), /two columns are named 'id'/);
+        assert.throws(() => ctx.RvCard.pick({ a: 'c => c.nothing ?? c.id' }), /'nothing' is not a column/);
+        assert.throws(() => ctx.RvCard.pick({ a: ['c => c.nickname ?? $$'] }), /1 placeholder/);
+        // The values of the list and those of the conditions keep their places, also in a subquery.
+        const ids = ctx.RvCard.join(ctx.RvBoard, 'c => c.board_id', 'b => b.id').where('b => b.name == $$', 'Ops').pick({ id: ['(c, b) => c.id ?? $$', 0] });
+        assert.deepEqual(await sorted(ctx.RvCard.where('c => c.pieces > $$ && c.id.any($$)', 1, ids)), [1, 2]);
+    });
+
+    it('whereExists() on a join', async (ctx) => {
+        await ctx.RvVote.insert([{ card_id: 1, person: 'Ops' }, { card_id: 2, person: 'x' }, { card_id: 4, person: 'Lost' }]);
+        const joined = ctx.RvCard.join(ctx.RvBoard, 'c => c.board_id', 'b => b.id');
+        assert.deepEqual(await sorted(joined.whereExists(ctx.RvVote, '(c, b, v) => v.card_id == c.id && v.person == b.name')), [1, 4]);
+        assert.deepEqual(await sorted(joined.where('c => c.id < $$', 4).whereNotExists(ctx.RvVote.where('v => v.person != $$', 'y'), '(c, b, v) => v.card_id == c.id && v.person == b.name')), [2, 3]);
+        assert.equal(await joined.whereExists(ctx.RvVote, '(b, v) => v.person == b.name && b.open == $$', true).where('c => c.pieces > $$', 2).count(), 2);
+        assert.equal(await joined.whereNotExists(ctx.RvVote, '(c, v) => v.card_id == c.id').exists(), true);
+        assert.throws(() => joined.whereExists(ctx.RvVote, '(v, w) => v.card_id == w.id'), /'w' is not a table of this join/);
+    });
+
+    it('.toLowerCase() in conditions, joins and sorting', async (ctx) => {
+        await ctx.RvCard.where('c => c.id == $$', 3).executeUpdate({ title: 'CC', nickname: 'Ann@X.org' });
+        assert.deepEqual(await sorted(ctx.RvCard.where('c => c.title.toLowerCase() == $$', 'cc')), [3]);
+        assert.deepEqual(await sorted(ctx.RvCard.where('c => c.id > $$ && (c.nickname.toLowerCase() == $$ || c.title.toLowerCase() == $$)', 2, 'ann@x.org', 'eee')), [3, 5]);
+        assert.deepEqual(await sorted(ctx.RvCard.where('c => c.title.toLowerCase() != $$', 'cc')), [1, 2, 4, 5]);
+        assert.deepEqual(await sorted(ctx.RvCard.join(ctx.RvBoard, 'c => c.board_id', 'b => b.id').where('(c, b) => c.title.toLowerCase() == $$ || b.name.toLowerCase() == $$', 'cc', 'lost')), [3, 4]);
+        assert.deepEqual(await ctx.RvCard.orderBy('c => c.title.toLowerCase()').pluck('id'), [2, 3, 4, 5, 1]);
+        await assert.rejects(async () => ctx.RvCard.where('c => c.title.toUpperCase() == $$', 'CC').toList(), /can be called in it/);
+        await assert.rejects(async () => ctx.RvCard.where('c => c.title.toLowerCase().like($$)', 'c%').toList(), /goes on a column|cannot read/);
+    });
+
+    it('upsert() with { returning } gives the rows it wrote', async (ctx) => {
+        const ask = (row, more = {}) => ctx.RvBoard.upsert(row, { on: ['id'], returning: true, ...more });
+        const made = await ask([{ id: 1, room_id: 5, name: 'other' }, { id: 9, room_id: 5, name: 'new' }], { update: false });
+        assert.deepEqual(made, [{ id: 9, room_id: 5, owner_id: null, name: 'new', open: true }], 'the one that was there is not among them');
+        assert.deepEqual(await ask({ id: 9, room_id: 6, name: 'again' }, { update: false }), []);
+        assert.equal((await ctx.RvBoard.findById(9)).name, 'new');
+        const both = await ask([{ id: 1, name: 'Ops 2', room_id: 1 }, { id: 10, name: 'ten', room_id: 1 }], { update: ['name'], returning: ['b => b.id', { size: 'b => b.name.length' }] });
+        assert.deepEqual(both.sort((a, b) => a.id - b.id), [{ id: 1, size: 5 }, { id: 10, size: 3 }]);
+        // Of ten who ask at the same time one gets it. Two columns can be the key.
+        const got = await Promise.all(Array.from({ length: 10 }, (_, n) => ctx.RvSlot.upsert({ day: 3, hour: 4, n }, { on: ['day', 'hour'], update: false, returning: ['s => s.n'] })));
+        assert.equal(got.flat().length, 1);
+        await assert.rejects(ctx.transaction(async () => { assert.equal((await ask({ id: 11, room_id: 1, name: 'x' })).length, 1); throw new Error('back'); }), /back/);
+        assert.equal(await ctx.RvBoard.where('b => b.id == $$', 11).exists(), false);
+        assert.deepEqual(await ctx.RvBoard.upsert([], { on: ['id'], returning: true }), []);
+        assert.equal(await ctx.RvBoard.upsert({ id: 12, room_id: 1, name: 'n' }, { on: ['id'] }), 1, 'without it: how many');
+    });
+
     it('forUpdate() on a join and with a value', async (ctx) => {
         await ctx.transaction(async () => {
             assert.deepEqual(await sorted(ctx.RvCard.join(ctx.RvBoard, 'c => c.board_id', 'b => b.id').where('b => b.open == $$', true).forUpdate()), [1, 2, 4]);

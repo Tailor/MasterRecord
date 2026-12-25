@@ -4,16 +4,22 @@
 //   c => c.title                       the column
 //   c => c.story.slice(0, 300)         characters 0 to 299, cut by the database
 //   c => c.story.length                the number of characters, counted by the database
+//   c => c                             every column of the table (1.62.0)
+//   { at: 'c => c.due_at ?? c.made_at' }, { mine: ['c => c.owner_id == $$', me] }
+//                                      a value, or whether a condition holds (1.62.0)
 //
-// The last two are for text columns, so a list can show a preview without
+// slice() and length are for text columns, so a list can show a preview without
 // loading whole texts. The database counts characters where JavaScript counts
 // UTF-16 units: an emoji is one here and two in JavaScript. NULL stays null.
 
 import FieldTransformer from '../Entity/fieldTransformer.js';
+import { ConditionValue, readRowValue } from './rowValue.js';
 
 const NUMERIC_TYPES = new Set(['integer', 'bigint', 'float', 'decimal']);
 const TEXT_TYPES = new Set(['string', 'text', 'mediumtext', 'longtext']);
 const ID = '[A-Za-z_$][\\w$]*';
+/** 'c => c' */
+const WHOLE_ROW = new RegExp(`^\\s*\\(?\\s*(${ID})\\s*\\)?\\s*=>\\s*\\1\\s*$`);
 const COLUMN = new RegExp(`^\\s*(?:\\(\\s*(${ID})\\s*\\)|(${ID}))\\s*=>\\s*(${ID})\\s*\\.\\s*(${ID})\\s*([\\s\\S]*)$`);
 
 /** The lambda without parentheses around its body, or a final semicolon. */
@@ -56,14 +62,41 @@ function readPart(rest, lambda, method){
     throw new Error(`masterrecord: ${method}('${lambda}') takes a column as it is; '${rest}' would be ignored.`);
 }
 
-/** pick()'s arguments as [{ name, alias, field, part }]. Objects name their columns. */
-export function readPicks(specs){
+/** A column, a part of one, or what readRowValue() makes of the lambda. */
+function readNamed(lambda, values){
+    if(!values.length && !/\$\$/.test(String(lambda))){
+        try { return readColumn(lambda, 'pick'); }
+        catch(error){
+            let value;
+            try { value = readRowValue(lambda, [], 'pick'); }
+            catch { throw error; }
+            // A condition compares something. What only calls a function is neither that nor a value.
+            if(value instanceof ConditionValue && !/[=<>!]|\.(?:any|i?like)\s*\(/.test(bare(lambda).replace('=>', ''))) throw error;
+            return { value };
+        }
+    }
+    return { value: readRowValue(lambda, values, 'pick') };
+}
+
+/**
+ * pick()'s arguments as [{ name, alias, field, part }] or, for one worked out from the row, [{ name, value }].
+ * Objects name their columns.
+ *
+ * `columnsOf(alias)`: every column of a table, for 'c => c'. One that is named beside it takes the place of the
+ * table's column of that name. Without `columnsOf` there are only columns, no whole tables and no values.
+ */
+export function readPicks(specs, columnsOf = null){
     const picks = [];
     for(const spec of specs.flat()){
-        if(spec && typeof spec === 'object'){
-            for(const [name, lambda] of Object.entries(spec)){
+        const all = columnsOf && spec && typeof spec !== 'object' && WHOLE_ROW.exec(bare(spec));
+        if(all){
+            for(const column of columnsOf(all[1])) picks.push({ ...column, alias: all[1], isOfAll: true });
+        } else if(spec && typeof spec === 'object'){
+            for(const [name, given] of Object.entries(spec)){
                 if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error(`masterrecord: pick() — '${name}' is not a valid name.`);
-                picks.push({ name, ...readColumn(lambda, 'pick') });
+                const [lambda, ...values] = [].concat(given);
+                if(!columnsOf && values.length) throw new Error(`masterrecord: '${name}' takes one column here, such as 'c => c.title'.`);
+                picks.push({ name, ...(columnsOf ? readNamed(lambda, values) : readColumn(lambda, 'pick')) });
             }
         } else {
             const column = readColumn(spec, 'pick');
@@ -72,12 +105,14 @@ export function readPicks(specs){
         }
     }
     if(!picks.length) throw new Error("masterrecord: pick() needs at least one column, such as 'c => c.title'.");
+    const named = new Set(picks.filter(p => !p.isOfAll).map(p => p.name));
+    const wanted = picks.filter(p => !p.isOfAll || !named.has(p.name));
     const seen = new Set();
-    for(const p of picks){
-        if(seen.has(p.name)) throw new Error(`masterrecord: pick() — two columns are named '${p.name}'; name one: pick({ other_${p.name}: '${p.alias} => ${p.alias}.${p.field}' }).`);
+    for(const p of wanted){
+        if(seen.has(p.name)) throw new Error(`masterrecord: pick() — two columns are named '${p.name}'; name one: pick({ other_${p.name}: '${p.value ? p.value.lambda : `${p.alias} => ${p.alias}.${p.field}`}' }).`);
         seen.add(p.name);
     }
-    return picks;
+    return wanted;
 }
 
 /** Throws unless the column can be cut or measured as text. */

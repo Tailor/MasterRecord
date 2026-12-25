@@ -182,7 +182,7 @@ class SqliteDatabaseCreator extends RelationalDatabaseCreator {
     }
 
     async exists() {
-        if (this.isMemory) return true;
+        if (this.isMemory) return Boolean(this.context._SQLEngine);
         const src = this.dataSource;
         return src ? fs.existsSync(src) : false;
     }
@@ -203,7 +203,8 @@ class SqliteDatabaseCreator extends RelationalDatabaseCreator {
 
     async delete() {
         const path = this.dataSource;
-        if (this.isMemory || !path) return;
+        if (this.isMemory) return this.context.close();      // it is gone with its connection; create() opens an empty one
+        if (!path) return;
         try { await this.context.close(); } catch (_) { /* already closed */ }
         try { await this.context.constructor.closeDatabase(path); } catch (_) { /* another context is open on it */ }
         if (fs.existsSync(path)) fs.rmSync(path);

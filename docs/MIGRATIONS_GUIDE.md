@@ -285,6 +285,7 @@ await this.dropForeignKey({ tableName: 'Post', column: 'author_id', withIndex: t
 - A default that the class does not have goes.
 - A column that the class does not have stays, with its values. Before 1.61.0 SQLite dropped it when it had to make the table again.
 - Rules, indexes and foreign keys of columns that are there stay as they are, and so does the expression of a computed column.
+  A `check()` that the class has and the table has not is named in the log (1.62.0); `addCheck()` adds it.
 
 ### Making a column optional in place: `dropNotNull`
 

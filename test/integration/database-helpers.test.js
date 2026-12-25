@@ -53,6 +53,129 @@ for (const eng of ENGINES) {
         }
     });
 
+    it("on('writing') is asked before every write, and an error of it stops the write", async (ctx, Context) => {
+        const asked = [];
+        let isHeld = true;
+        const off = ctx.on('writing', async ({ context, kind, tables }) => {
+            assert.equal(context, ctx);
+            assert.equal(await ctx.DhNote.where('n => n.id > $$', 0).exists(), true, 'the handler reads with the same context');
+            await ctx.DhNote.where('n => n.id == $$', -1).executeUpdate({ rank: 0 });     // and a write of its own does not ask again
+            asked.push(`${kind} ${tables}`);
+            if (!isHeld) throw new Error('the lease is gone');
+        });
+        const row = ctx.DhNote.new();
+        row.body = 'saved';
+        const writes = {
+            saveChanges: () => ctx.saveChanges(),
+            insert: () => ctx.DhNote.insert([{ body: 'i' }, { body: 'j' }]),
+            upsert: () => ctx.DhNote.upsert({ id: 77, body: 'u' }, { on: ['id'] }),
+            executeUpdate: () => ctx.DhNote.where('n => n.id == $$', 1).executeUpdate({ rank: 8 }),
+            bulkUpdate: () => ctx.bulkUpdate('DhNote', [{ id: 1, rank: 5 }, { id: 2, rank: 6 }]),
+            executeDelete: () => ctx.DhNote.where('n => n.id == $$', 3).executeDelete({ returning: ['n => n.id'] }),
+            bulkDelete: () => ctx.bulkDelete('DhNote', [2]),
+        };
+        const all = () => ctx.DhNote.orderBy('n => n.id').pick('n => n.id', 'n => n.body', 'n => n.rank').toList();
+        const before = await all();
+        isHeld = false;
+        for (const [kind, write] of Object.entries(writes)) {
+            await assert.rejects(write(), /the lease is gone/, kind);
+            assert.deepEqual(asked.splice(0), [`${kind} DhNote`]);
+        }
+        await assert.rejects(ctx.transaction(() => writes.executeUpdate()), /the lease is gone/);
+        asked.length = 0;
+        assert.deepEqual(await all(), before, 'nothing was written');
+        isHeld = true;
+        for (const [kind, write] of Object.entries(writes)) {
+            await write();
+            assert.deepEqual(asked.splice(0), [`${kind} DhNote`]);
+        }
+        assert.notDeepEqual(await all(), before);
+        // Two writes at the same time are each asked for, and another context has its own handlers.
+        await Promise.all([writes.executeUpdate(), writes.executeUpdate()]);
+        assert.equal(asked.splice(0).length, 2);
+        const other = new Context();
+        await other.DhNote.insert({ body: 'other' });
+        await other.close();
+        off();
+        await writes.executeUpdate();
+        assert.deepEqual(asked, []);
+    });
+
+    it('a hook and an event of a save write with the same context, as part of the save', async (ctx, Context) => {
+        // Until 1.62.0 each of these waited forever: the save for the hook, and the hook for the save.
+        class DhRow {
+            id(db) { db.integer().primary().auto(); }
+            body(db) { db.string().nullable(); }
+            async beforeSave() { await DhRow.acts.beforeSave?.(this); }
+            async afterSave() { await DhRow.acts.afterSave?.(this); }
+            async beforeDelete() { await DhRow.acts.beforeDelete?.(this); }
+        }
+        DhRow.acts = {};
+        const Both = contextOn(settings, [DhNote, DhRow]);
+        const both = new Both();
+        await both.database.ensureDeleted();
+        const db = new Both();
+        await db.database.ensureCreated();
+        try {
+            const notes = () => db.DhNote.orderBy('n => n.id').pluck('body');
+            const writes = {
+                insert: () => db.DhNote.insert({ body: 'a' }),
+                two: () => Promise.all([db.DhNote.insert([{ body: 'a' }, { body: 'b' }]), db.DhNote.insert([{ body: 'a' }, { body: 'b' }])]),
+                transaction: () => db.transaction(() => db.DhNote.insert({ body: 'a' })),
+                update: () => db.DhNote.where('n => n.id > $$', 0).executeUpdate({ rank: { increment: 1 } }),
+            };
+            const added = { insert: 1, two: 4, transaction: 1, update: 0 };
+            for (const [kind, write] of Object.entries(writes)) {
+                for (const when of ['beforeSave', 'afterSave', 'beforeDelete']) {
+                    const count = await db.DhNote.count();
+                    const row = db.DhRow.new();
+                    row.body = when;
+                    if (when === 'beforeDelete') { await db.saveChanges(); db.DhRow.remove(row); }
+                    DhRow.acts = { [when]: write };
+                    await db.saveChanges();
+                    DhRow.acts = {};
+                    assert.equal(await db.DhNote.count(), count + added[kind], `${when}: ${kind}`);
+                }
+                for (const event of ['savingChanges', 'savedChanges', 'writing']) {
+                    const count = await db.DhNote.count();
+                    let isFirst = true;
+                    const off = db.on(event, async () => { if (isFirst) { isFirst = false; await write(); } });
+                    db.DhRow.new().body = event;
+                    await db.saveChanges();
+                    off();
+                    assert.equal(await db.DhNote.count(), count + added[kind], `${event}: ${kind}`);
+                }
+            }
+            // What a hook wrote goes with the save when that fails.
+            const before = await notes();
+            DhRow.acts = { beforeSave: writes.insert, afterSave: () => { throw new Error('no'); } };
+            db.DhRow.new().body = 'fails';
+            await assert.rejects(db.saveChanges(), /no/);
+            DhRow.acts = {};
+            assert.deepEqual(await notes(), before);
+            db.clearChangeTracker();
+            // The rows of the save itself would be written twice.
+            DhRow.acts = { beforeSave: () => db.saveChanges() };
+            db.DhRow.new().body = 'again';
+            await assert.rejects(db.saveChanges(), /its rows are being written/);
+            DhRow.acts = {};
+            await db.saveChanges();
+            assert.equal(await db.DhRow.where('r => r.body == $$', 'again').count(), 1);
+            // Meanwhile the others wait for their turn, and get it.
+            DhRow.acts = { beforeSave: async () => { await new Promise(done => setTimeout(done, 20)); await writes.insert(); } };
+            const other = new Both();
+            db.DhRow.new().body = 'slow';
+            await Promise.all([db.saveChanges(), other.DhNote.insert([{ body: 'o' }, { body: 'p' }]), other.transaction(() => other.DhNote.insert({ body: 'q' }))]);
+            DhRow.acts = {};
+            assert.equal(await db.DhNote.count(), before.length + 4);
+            await other.close();
+        } finally {
+            DhRow.acts = {};
+            await both.close();
+            await db.close();
+        }
+    });
+
     it('a read-only transaction reads and does not write', async (ctx) => {
         const read = await ctx.transaction(() => ctx.DhNote.count(), { readOnly: true, isolation: 'repeatable read' });
         assert.equal(read, 3);

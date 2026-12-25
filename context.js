@@ -14,6 +14,7 @@
  */
 
 // Core dependencies
+import util from 'node:util';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import modelBuilder from './Entity/entityModelBuilder.js';
@@ -48,8 +49,14 @@ import { runAs, knownInside } from './transactionFlow.js';
 //   done     (joined work) kept when it is over
 //   others   (transaction(fn)) rows that code outside fn made pending since transaction() was called
 //   loose    the scope of a beginTransaction() that is open in it
+//   saving   (a save's own transaction) the context whose rows it writes
 const _transactionScopes = new AsyncLocalStorage();
-const newScope = (engine, isolation, parent) => ({ engine, isolation, open: true, pending: new Set(), queue: null, parent, done: null, others: null, loose: null });
+// Handlers of an event that a save fires while it keeps the engine lock: { engine, open, saving, __saveQueue, parent }.
+// What they write must not wait for that save, which waits for them. It queues here instead (1.62.0).
+const _insideSaves = new AsyncLocalStorage();
+// The contexts whose 'writing' handlers are being asked in this chain of calls.
+const _askingBeforeWrite = new AsyncLocalStorage();
+const newScope = (engine, isolation, parent) => ({ engine, isolation, open: true, pending: new Set(), queue: null, parent, done: null, others: null, loose: null, saving: null });
 /** Was the running code called from inside this scope? */
 function isInScope(scope) {
     for (let at = _transactionScopes.getStore(); at; at = at.parent) if (at === scope) return true;
@@ -191,8 +198,11 @@ function _poolKey(type, cfg) {
 // the last of them closes.
 const _retiredSqlite = global.__MR_RETIRED_SQLITE__ || (global.__MR_RETIRED_SQLITE__ = new Set());
 
+const IN_MEMORY = ':memory:';
+let _inMemory = 0;
+
 function _sqliteFileId(file) {
-    if (!file || file === ':memory:' || String(file).startsWith('file:')) return null;
+    if (!file || file === IN_MEMORY || String(file).startsWith('file:')) return null;
     try { const st = fs.statSync(file); return `${st.dev}:${st.ino}`; } catch (_) { return 'missing'; }
 }
 
@@ -568,6 +578,10 @@ class context {
         _liveContextFinalizer.register(this.__liveEntry, this.__liveRef, this.__liveRef);
     }
 
+    /** In JSON and in a log a context is its name: its settings have the password of the database. */
+    toJSON() { return { context: this.constructor.name }; }
+    [util.inspect.custom]() { return `${this.constructor.name} {}`; }
+
     /**
      * Ensure the database engine is initialized and ready for queries.
      *
@@ -693,10 +707,11 @@ class context {
      */
     _openSqlite(options) {
         const file = options.completeConnection;
-        this.__sqliteOptions = options;   // ensureCreated() after ensureDeleted() opens it again
-        if (!options.readonly) fs.mkdirSync(path.dirname(file), { recursive: true });
+        tools.note(this, { __sqliteOptions: options });   // ensureCreated() after ensureDeleted() opens it again
+        if (!options.readonly && file !== IN_MEMORY) fs.mkdirSync(path.dirname(file), { recursive: true });
 
-        const key = _poolKey('sqlite', options);
+        // A database in memory belongs to its connection: every context has one of its own, until it is closed.
+        const key = file === IN_MEMORY ? `sqlite:${IN_MEMORY}#${++_inMemory}` : _poolKey('sqlite', options);
         const cached = _reusableSqliteEntry(key, file);
         if (cached) {
             cached.refCount++;
@@ -1060,6 +1075,7 @@ class context {
         if (!dbPath) {
             throw new ConfigurationError('Database connection path is required for SQLite');
         }
+        if (dbPath === IN_MEMORY) return dbPath;      // no file (until 1.62.0 one of that name in the project)
 
         // If the path is already an absolute filesystem path, use it as-is.
         // On Windows, `path.isAbsolute('C:\\foo')` → true; on POSIX,
@@ -1252,7 +1268,7 @@ class context {
                 this.isPostgres = false;
 
                 // Store config so migration schema can create the database if it doesn't exist
-                this._dbConfig = options;
+                tools.note(this, { _dbConfig: options });
 
                 // MySQL is async - caller must await env()
                 // Store promise so migration schema can await it
@@ -1275,7 +1291,7 @@ class context {
                 this.isSQLite = false;
 
                 // Store config so migration schema can create the database if it doesn't exist
-                this._dbConfig = options;
+                tools.note(this, { _dbConfig: options });
 
                 // PostgreSQL is async - caller must await env()
                 // Store promise so migration schema can await it
@@ -1993,6 +2009,8 @@ class context {
      *   'savingChanges'     { context, entries }          — before the flush; handlers may
      *                                                       mutate entities / mark more dirty
      *                                                       (audit columns, soft-delete); async ok
+     *   'writing'           { context, kind, tables }     — awaited before each write, saveChanges() and the ones without
+     *                                                       tracking; an error of the handler stops the write (1.62.0)
      *   'savedChanges'      { context, entries }          — after a successful commit
      *   'saveChangesFailed' { context, entries, error }   — before the error is rethrown
      *   'tracked'           { context, entity }           — an entity entered tracking
@@ -2040,6 +2058,39 @@ class context {
         const set = this.__listeners.get(event);
         if (!set || set.size === 0) return;
         for (const fn of Array.from(set)) { await fn(payload); }
+    }
+
+    /**
+     * _emitAsync() while this context keeps the engine lock: the handlers may write, and are waited for with all they began.
+     * `saving`: the rows of this save are still to be written.
+     * @private
+     */
+    async _emitInside(event, payload, saving) {
+        const inside = { engine: this._SQLEngine, open: true, saving: saving ? this : null, __saveQueue: null, parent: _insideSaves.getStore() };
+        try {
+            await _insideSaves.run(inside, () => (event === 'writing' ? this._beforeWrite(payload.kind, payload.tables) : this._emitAsync(event, payload)));
+        } finally {
+            for (let last; last !== inside.__saveQueue;) { last = inside.__saveQueue; await last; }
+            inside.open = false;
+        }
+    }
+
+    /** Is this called from a hook or a handler of a save of this context, whose rows are not written yet? */
+    _isInsideOwnSave() {
+        for (const store of [_transactionScopes, _insideSaves]) {
+            for (let at = store.getStore(); at; at = at.parent) if (at.open && at.saving === this) return true;
+        }
+        return false;
+    }
+
+    /**
+     * 'writing': ask the handlers whether a write may go on. What a handler writes itself with this context asks nobody.
+     * @private
+     */
+    async _beforeWrite(kind, tables) {
+        const asking = _askingBeforeWrite.getStore() || [];
+        if (asking.includes(this)) return;
+        await _askingBeforeWrite.run([...asking, this], () => this._emitAsync('writing', { context: this, kind, tables }));
     }
 
     /** Snapshot of a change set for event payloads: [{ entity, state }]. */
@@ -2405,18 +2456,17 @@ class context {
             set state(s) {
                 if (!allowed.includes(s)) throw new Error(`masterrecord: entry.state must be one of ${allowed.join(', ')}`);
                 if (s === 'detached') { ctx.__untrack([entity]); return; }
-                entity.__context = ctx;
                 if (s === 'delete') ctx.__noteRemoved(entity);
-                entity.__state = s;
+                tools.note(entity, { __context: ctx, __state: s });
                 if (s === 'track') {
-                    entity.__dirtyFields = [];
+                    tools.note(entity, { __dirtyFields: [] });
                     ctx.__dirtyEntities.delete(entity);
                     ctx.__track(entity);
                 } else {
                     if (s === 'modified' && (!entity.__dirtyFields || entity.__dirtyFields.length === 0)) {
                         // Like EF's Update(): mark every writable column modified
                         // (not the PK, navigations, virtual or computed columns).
-                        entity.__dirtyFields = ctx._scalarFields(entity);
+                        tools.note(entity, { __dirtyFields: ctx._scalarFields(entity) });
                     }
                     ctx.__markDirty(entity);
                 }
@@ -2566,17 +2616,21 @@ class context {
     /**
      * One transaction around `work`, which nobody else's statement gets into:
      * committed when it resolves, rolled back when it throws. The caller holds
-     * the engine lock.
+     * the engine lock. What a hook writes meanwhile is part of it (1.62.0; before,
+     * it waited for this transaction, which waited for the hook).
      */
-    async _inOwnTransaction(work) {
+    async _inOwnTransaction(work, saving = null) {
         const eng = this._SQLEngine;
+        const scope = { ...newScope(eng, undefined, _transactionScopes.getStore() || null), saving };
         await eng.startTransaction();
         if (eng._txn) eng._txn.followed = true;
         try {
-            const result = await runAs(eng._txn, true, work);
+            const result = await runAs(eng._txn, true, () => _transactionScopes.run(scope, work));
+            await this._closeScope(scope);
             await eng.endTransaction();
             return result;
         } catch (error) {
+            await this._closeScope(scope);
             try { await eng.errorTransaction(); } catch (_) { /* keep the original error */ }
             throw error;
         }
@@ -3139,9 +3193,7 @@ class context {
      */
     _adoptCarried(row, def) {
         if (row.__state !== undefined && !(row.__state === 'insert' && row.__ID == null)) return false;
-        for (const [name, value] of Object.entries({ __entity: def, __name: def.__name, __context: this, __state: 'insert', __dirtyFields: [] })) {
-            Object.defineProperty(row, name, { value, writable: true, enumerable: false, configurable: true });
-        }
+        tools.note(row, { __entity: def, __name: def.__name, __context: this, __state: 'insert', __dirtyFields: [] });
         return true;
     }
 
@@ -3165,7 +3217,7 @@ class context {
                 if (key.startsWith('__') || !f || typeof f !== 'object' || f.lifecycle === true || f.isNavigational) return false;
                 return has(key) || (f.relationshipType === 'belongsTo' && has(f.foreignKey));
             });
-            Object.defineProperty(row, '__dirtyFields', { value: given, writable: true, enumerable: false, configurable: true });
+            tools.note(row, { __dirtyFields: given });
         }
         return (async () => { await hook.call(row); })();
     }
@@ -3478,6 +3530,9 @@ class context {
             this._warnForeignDirty('saveChanges()');
             return true;
         }
+        if (this._isInsideOwnSave()) {
+            throw new Error("masterrecord: saveChanges() from a hook or a 'savingChanges' or 'writing' handler of a save of the same context: its rows are being written. Change the rows, which this save then writes, or write others with insert() or executeUpdate().");
+        }
         if (!this._SQLEngine) await this._ensureReady();
         return this._unitOfWork(() => this._execWithRetry(() => this._saveChangesExclusive()));
     }
@@ -3489,7 +3544,9 @@ class context {
      * transaction can HOLD the lock across multiple awaits (begin ... commit).
      */
     _withEngineLock(fn) {
-        const lockHost = this._SQLEngine || this;
+        let inside = _insideSaves.getStore();
+        while (inside && !(inside.open && inside.engine === this._SQLEngine)) inside = inside.parent;
+        const lockHost = inside || this._SQLEngine || this;
         const prev = lockHost.__saveQueue || Promise.resolve();
         let release;
         const held = new Promise(resolve => { release = resolve; });
@@ -3978,11 +4035,12 @@ class context {
         // soft-delete update. Re-collect the change set afterwards so those
         // changes are included in this save.
         if (this._hasListeners('savingChanges')) {
-            await this._emitAsync('savingChanges', { context: this, entries: this._entriesOf(changeSet) });
+            await this._emitInside('savingChanges', { context: this, entries: this._entriesOf(changeSet) }, true);
             changeSet = collectChangeSet();
             if (changeSet.length === 0) return true;
             await joinParents();
         }
+        if (this._hasListeners('writing')) await this._emitInside('writing', { kind: 'saveChanges', tables: [...new Set(changeSet.map(e => e.__entity.__name))] }, true);
 
         // Snapshot the committed unit of work: for each entity in the change set,
         // capture the exact pending change we are about to flush — its mutation
@@ -4038,7 +4096,7 @@ class context {
                     await this._inOwnTransaction(async () => {
                         await this._processTrackedEntities(changeSet, unit);
                         this.__clearErrorHandler();
-                    });
+                    }, this);
                 }
             }
 
@@ -4049,7 +4107,7 @@ class context {
 
             this._reconcileFlushed(unit.rows);
             if (this._hasListeners('savedChanges')) {
-                await this._emitAsync('savedChanges', { context: this, entries: this._entriesOf(changeSet) });
+                await this._emitInside('savedChanges', { context: this, entries: this._entriesOf(changeSet) });
             }
             return true;
         } catch (error) {
@@ -4060,7 +4118,7 @@ class context {
             // silently drop a pending write (the caller sees the rejection).
             console.error('[Context] Failed to save changes:', error);
             if (this._hasListeners('saveChangesFailed')) {
-                try { await this._emitAsync('saveChangesFailed', { context: this, entries: this._entriesOf(changeSet), error }); }
+                try { await this._emitInside('saveChangesFailed', { context: this, entries: this._entriesOf(changeSet), error }); }
                 catch (e) { console.error("[Context] 'saveChangesFailed' listener threw:", e); }
             }
             throw error;
@@ -4102,8 +4160,7 @@ class context {
                 continue;
             }
             if (edits && edits.length > 0) {
-                entity.__state = 'modified';
-                entity.__dirtyFields = edits.map(e => e.field);
+                tools.note(entity, { __state: 'modified', __dirtyFields: edits.map(e => e.field) });
                 this._refreshOriginalValues(entity);
                 for (const { field, column, value } of edits) entity.__originalValues[column] = this._originalForm(entity.__entity, field, value);
                 this.__markDirty(entity);
@@ -4111,8 +4168,7 @@ class context {
             }
             if (!edits && (entity.__version || 0) !== generation) continue;     // changed while its UPDATE ran: still pending
             if (!wasDelete) {
-                entity.__state = 'track';
-                entity.__dirtyFields = [];
+                tools.note(entity, { __state: 'track', __dirtyFields: [] });
                 // What was just written IS the database state now: refresh the
                 // original-value snapshot (EF does the same after SaveChanges),
                 // so the next concurrency check compares against these values.
@@ -4622,6 +4678,7 @@ class context {
         if (def.__tph?.isDerived || this._queryFiltersFor(tableName).length > 0 || (def.__tph && this._queryFiltersFor(def.__tph.typeName).length > 0)) {
             return EntityClass.where(`r => r.${pk}.any($$)`, ids).executeDelete();
         }
+        if (this._hasListeners('writing')) await this._beforeWrite('bulkDelete', [tableName]);
         const run = async () => {
             const result = await this._SQLEngine.bulkDelete(tableName, ids.map(id => this._storedForm(def, pk, id)), pk);
             this._rowsDeleted(tableName);
@@ -4736,7 +4793,7 @@ class context {
                     // never reused (see _reusableSqliteEntry): close it now.
                     const sqliteFileGone = entry.dbType === 'sqlite' && entry.fileId != null
                         && entry.fileId !== _sqliteFileId(entry.file);
-                    if (_POOL_IDLE_MS <= 0 || sqliteFileGone) {
+                    if (_POOL_IDLE_MS <= 0 || sqliteFileGone || entry.file === IN_MEMORY) {
                         _pools.delete(key);
                         if (this._SQLEngine && typeof this._SQLEngine.close === 'function') {
                             await this._SQLEngine.close();
@@ -4944,13 +5001,11 @@ class context {
 
         // Mark entity as modified. A row that was read without tracking is
         // tracked from here on: that is what attaching it asks for.
-        entity.__state = 'modified';
+        tools.note(entity, { __context: this, __state: 'modified', __dirtyFields: entity.__dirtyFields || [] });
         if (entity.__noTracking) entity.__noTracking = false;
 
         // If specific changes provided, mark only those fields as dirty
         if (changes && typeof changes === 'object') {
-            entity.__dirtyFields = entity.__dirtyFields || [];
-
             // Security: Use Object.keys() instead of for...in to avoid prototype pollution
             for (const fieldName of Object.keys(changes)) {
                 // A foreign key that is not a column of the model itself goes by its navigation's name.
@@ -4963,15 +5018,9 @@ class context {
                 }
             }
         } else {
-            // Mark all fields as potentially modified
-            entity.__dirtyFields = entity.__dirtyFields || [];
-
             // If no dirty fields yet, mark every column that can be written as dirty
             if (entity.__dirtyFields.length === 0) entity.__dirtyFields = this._scalarFields(entity);
         }
-
-        // Ensure context reference
-        entity.__context = this;
 
         // Attach() marks the entity modified, so it is dirty — register it in the
         // dirty index so saveChanges() actually flushes it.
@@ -5072,7 +5121,7 @@ class context {
             // (Queried entities used to arrive with a random __ID from
             // buildObject, which collided as the tracked set grew and made this
             // dedup guard silently drop them — the write-loss bug.)
-            model.__ID = `entity_${context._nextEntityId++}`;
+            tools.note(model, { __ID: `entity_${context._nextEntityId++}` });
         }
         // Idempotent: keyed by the unique __ID, so re-tracking the same object is
         // a no-op and distinct objects never collide. Map is the sole registry;

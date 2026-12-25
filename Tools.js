@@ -118,6 +118,20 @@ class Tools{
         return !(columnDef && columnDef.allowEmpty === true && /^(string|text|mediumtext|longtext)$/.test(columnDef.type));
     }
 
+    /**
+     * What masterrecord notes on an object of the app: its state, its class, its context. Not enumerable, so that
+     * JSON, `{ ...row }` and Object.keys() give the columns and nothing else. The context has the settings of the
+     * database, and an app that sends the row it has just added must not send those.
+     */
+    static note(row, notes){
+        for (const name of Object.keys(notes)) {
+            const own = Object.getOwnPropertyDescriptor(row, name);
+            if (own && !own.enumerable && own.writable) row[name] = notes[name];
+            else Object.defineProperty(row, name, { value: notes[name], writable: true, enumerable: false, configurable: true });
+        }
+        return row;
+    }
+
     static clearAllProto(proto){
 
         const newproto = {}

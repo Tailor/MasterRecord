@@ -22,6 +22,7 @@ import { quoteName } from './aliasSql.js';
 
 const HEAD = /^\s*(?:async\s+)?(?:\(([^()]*)\)|([A-Za-z_$][\w$]*))\s*=>\s*([\s\S]*?)\s*;?\s*$/;
 const NAME = /^[A-Za-z_]\w*$/;
+const WHOLE = new Set(['integer', 'int', 'bigint']);
 const RETURNED = /^\{\s*return\s+([\s\S]*?)\s*;?\s*\}$/;
 
 /** The parts of a lambda: { names, body, quoted }. A text in quotes is a mark in `body` (see lambdaText.js). */
@@ -147,6 +148,20 @@ class SideValue {
         return first.length === 1 && first[0].column && !first[0].length ? fieldOf(w.table(first[0].table).entity, first[0].column) : undefined;
     }
 
+    /** What the class would say of a column of these values: that of its first column, or of a number. */
+    type(w) {
+        const number = () => ({ type: columnsIn(this.side).every((t) => t.length || WHOLE.has(fieldOf(w.table(t.table).entity, t.column)?.type)) && !/\d\.\d/.test(this.lambda) ? 'bigint' : 'decimal' });
+        const of = (side) => {
+            if (side.length > 1) return number();
+            const [t] = side;
+            if (t.column) return t.length ? number() : t.lower ? { type: 'string' } : fieldOf(w.table(t.table).entity, t.column);
+            if (t.group) return of(t.group);
+            if (t.first) return t.first.map(of).find(Boolean);
+            return t.number === undefined ? undefined : number();
+        };
+        return of(this.side);
+    }
+
     sql(w) {
         const params = [];
         return { sql: sideSql(this.side, sideWriter(w, params, this.values)), params };
@@ -156,12 +171,14 @@ class SideValue {
 }
 
 /** Whether a condition holds, as 1 or 0. */
-class ConditionValue {
+export class ConditionValue {
     constructor(condition) { this.condition = condition; this.lambda = condition.lambda; this.names = condition.names; }
 
     columns() { return this.condition.columns(); }
 
     def() { return undefined; }
+
+    type() { return { type: 'boolean' }; }
 
     sql(w) {
         const { sql, params } = this.condition.sql(w);
@@ -184,7 +201,7 @@ export function readRowValue(lambda, values = [], method = 'orderBy', { conditio
         return new SideValue(lambda, values, side, names);
     }
     if (!conditions) {
-        throw new Error(`masterrecord: ${method}('${lambda}') takes a value: columns, their .length, numbers and texts, joined by + - * or ??, with parentheses.`);
+        throw new Error(`masterrecord: ${method}('${lambda}') takes a value: columns, their .length or .toLowerCase(), numbers and texts, joined by + - * or ??, with parentheses.`);
     }
     return new ConditionValue(new TablesCondition(lambda, values, method));
 }

@@ -293,6 +293,10 @@ class queryScript{
             }
             if (close < 0) break;
             const query = text.slice(open + 1, close);
+            if (fName === 'toLowerCase' && !query.trim()) {       // a value, which arithSql.js reads
+                re.lastIndex = close + 1;
+                continue;
+            }
             const column = /[\w$]+$/.exec(text.slice(0, m.index));
             if (!column && this.isFunction(fName)) {
                 throw new Error(`masterrecord: cannot read '${text.slice(0, m.index).split(/&&|\|\||=>/).pop().trim()}.${fName}(…)'. .${fName}() goes on a column: write the condition for each column, joined with ||.`);
@@ -374,7 +378,7 @@ class queryScript{
                 }
                 else{
                     throw new Error(`masterrecord: cannot read '${part.parentFeild}.${part.name}(${part.query})'. `
-                        + 'A lambda is read as text and never run as JavaScript: only .like(), .ilike() and .any() can be called in it.');
+                        + 'A lambda is read as text and never run as JavaScript: only .like(), .ilike(), .any() and .toLowerCase() can be called in it.');
                 }
             }
         }

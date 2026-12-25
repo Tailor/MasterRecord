@@ -1,6 +1,7 @@
 // Version 1.0.0 - PostgreSQL connection helper for pg 8.16.3
 import pg from 'pg';
 import postgresEngine from './postgresEngine.js';
+import tools from './Tools.js';
 
 const { Pool } = pg;
 
@@ -10,9 +11,8 @@ const { Pool } = pg;
  */
 class PostgresSyncConnect {
     constructor() {
-        this.pool = null;
-        this.engine = null;
-        this.config = null;
+        // Not to be seen in JSON or a log: the settings have the password.
+        tools.note(this, { pool: null, engine: null, config: null });
     }
 
     /**
