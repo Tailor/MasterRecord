@@ -60,6 +60,9 @@ for (const eng of engines('whole-numbers')) {
         const when = (cond) => db.WnSale.groupBy((s) => s.WnShop).aggregate({ c: ['count', (s) => s.id, { when: cond }] });
         assert.deepEqual((await when({ n: [1, 1.5, 3000000000] })).map((g) => g.c), [1, 0]);
         assert.deepEqual((await when({ WnShop: 1.5 })).map((g) => g.c), [0, 0]);
+        assert.deepEqual((await when({ WnShop: 2 })).map((g) => g.c), [0, 1], 'the name of a relation stands for its key');
+        assert.deepEqual((await when({ WnShop: { lessThan: 2 } })).map((g) => g.c), [2, 0]);
+        assert.deepEqual((await when({ WnShop: null })).map((g) => g.c), [0, 0]);
     });
 
     test(`[${eng.name}] a number given as text beside a sum`, eng.opts, async () => {

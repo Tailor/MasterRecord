@@ -1319,9 +1319,9 @@ class queryMethods extends QueryChain {
         const words = { equals: '==', notEquals: '!=', greaterThan: '>', atLeast: '>=', lessThan: '<', atMost: '<=' };
         const parts = [], values = [];
         for (const [field, value] of Object.entries(when)) {
-            const { f } = this.__writableColumn(field, `${method} when`);
+            const { f, column } = this.__writableColumn(field, `${method} when`);       // a relation's name stands for its key
             const said = (what) => new Error(`masterrecord: ${method} — when.${field} ${what}`);
-            const compare = (test, v) => { parts.push(`x.${field}${test}`); values.push(v); };
+            const compare = (test, v) => { parts.push(`x.${column}${test}`); values.push(v); };
             if (Array.isArray(value)) {
                 if (!value.length) throw said('is an empty list.');
                 compare('.any($$)', value.map(v => this.__toDbValue(f, field, v)));
@@ -1330,14 +1330,14 @@ class queryMethods extends QueryChain {
                 for (const [word, v] of Object.entries(value)) {
                     if (word === 'isNull') {
                         if (typeof v !== 'boolean') throw said('isNull is true or false.');
-                        parts.push(`x.${field} ${v ? '==' : '!='} null`);
+                        parts.push(`x.${column} ${v ? '==' : '!='} null`);
                         continue;
                     }
                     if (!Object.hasOwn(words, word)) throw said(`has no '${word}' (${[...Object.keys(words), 'isNull'].join(', ')}).`);
                     if (v === null || v === undefined || Array.isArray(v)) throw said(`${word} takes one value; null is { isNull: true }.`);
                     compare(` ${words[word]} $$`, this.__toDbValue(f, field, v));
                 }
-            } else if (value === null || value === undefined) parts.push(`x.${field} == null`);
+            } else if (value === null || value === undefined) parts.push(`x.${column} == null`);
             else compare(' == $$', this.__toDbValue(f, field, value));
         }
         return new TablesCondition(`x => ${parts.join(' && ')}`, values, method);
