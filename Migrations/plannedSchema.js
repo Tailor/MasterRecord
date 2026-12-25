@@ -193,7 +193,9 @@ export class PlannedSchema {
         this.dialect = context.isSQLite ? 'sqlite' : context.isMySQL ? 'mysql' : 'postgres';
         this.empty = empty;
         this._engine = context._SQLEngine;
-        this._facade = context.database;
+        // Its questions go to the database itself, also while planOn() has the planned engine in the context: that one
+        // waits until every statement is read, and reading a statement can be what asks.
+        this._facade = Object.create(context.database, { context: { value: Object.create(context, { _SQLEngine: { value: this._engine } }) } });
         this._tables = new Map();              // key of a name -> the table; null once it is dropped
         this._followed = Promise.resolve();    // statements are read one after the other
         this._texts = [];                      // SQLite: those that change what there is, as they were given
