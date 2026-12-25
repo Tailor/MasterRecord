@@ -1928,6 +1928,9 @@ Add lifecycle hooks to your entity definitions to execute logic before/after dat
 - `beforeDelete()` - Execute before deletion
 - `afterDelete()` - Execute after deletion
 
+A hook can write with the context of its save, for example a row in a log. That write belongs to the save and is
+taken back with it. Calling `saveChanges()` in a hook of the same context is an error (1.62.0).
+
 **Example:**
 
 ```javascript

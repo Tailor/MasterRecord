@@ -252,6 +252,8 @@ db.on('tracked', …); db.on('stateChanged', …);
 
 `writing` is awaited before each write of this context: `saveChanges()`, `insert()`, `upsert()`, `executeUpdate()`, `executeDelete()`, `bulkUpdate()` and `bulkDelete()` (`kind` says which). An error of a handler stops the write and reaches the caller. The handler may read and write with the same context; its own writes do not ask again. SQL of your own (`execute()`) is not covered. To be sure that what a handler checked still holds when the write runs, do both in one `transaction()`.
 
+Handlers of `savingChanges` and `savedChanges`, and the hooks of a class (`beforeSave()` and its siblings), may write with the same context too (1.62.0; before, the save and the write waited for each other for ever). What a hook writes belongs to the save: it is taken back when the save fails. What an event handler writes is a write of its own, and stays. `saveChanges()` from inside a hook, `savingChanges` or `writing` is an error, because the rows of that save are being written already.
+
 ## Logging & diagnostics (EF's `LogTo` / `EnableSensitiveDataLogging`)
 
 By default only statements that failed and what a migration runs are logged, and parameter values are **redacted** (`?`) unless you opt in. To see every statement, turn `logSql` on:
