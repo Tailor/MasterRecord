@@ -1,5 +1,14 @@
 # MasterRecord Changelog
 
+## v1.62.1 — PostgreSQL connections that are closed twice, or dropped with their database
+
+Tested on SQLite, PostgreSQL 16 and MySQL 8.4. No app has to change.
+
+| | Before | Now |
+|---|---|---|
+| `close()` of a context that was still open at `closeAll()`, on PostgreSQL, as when an app stops while it answers a request | threw "Called end on pool more than once" | closes it |
+| `ensureDeleted()` on PostgreSQL and MySQL | left the connection of its own context open. PostgreSQL then cut it off and logged two errors | the idle connections of the database are closed first |
+
 ## v1.62.0 — what the last projects still needed SQL of their own for, and a leak of the database settings
 
 Tested on SQLite, PostgreSQL 16 and MySQL 8.4.

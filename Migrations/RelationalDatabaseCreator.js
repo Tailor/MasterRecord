@@ -259,6 +259,7 @@ class MySqlDatabaseCreator extends RelationalDatabaseCreator {
     async delete() {
         const dbName = assertDatabaseName(this.databaseName);
         try { await this.context.close(); } catch (_) { /* already closed */ }
+        await this.context.constructor._closeIdlePools('mysql', this.context._dbConfig);
         await this._adminQuery(`DROP DATABASE IF EXISTS \`${dbName}\``);
     }
 
@@ -331,6 +332,7 @@ class PostgresDatabaseCreator extends RelationalDatabaseCreator {
     async delete() {
         const dbName = assertDatabaseName(this.databaseName);
         try { await this.context.close(); } catch (_) { /* already closed */ }
+        await this.context.constructor._closeIdlePools('postgres', this.context._dbConfig);
         await this._adminQuery(
             `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${dbName}' AND pid <> pg_backend_pid()`);
         await this._adminQuery(`DROP DATABASE IF EXISTS "${dbName}"`);
