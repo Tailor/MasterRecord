@@ -1313,7 +1313,8 @@ class postgresEngine {
      * Close database connection pool
      */
     async close() {
-        if (this.pool) {
+        // closeAll() has ended it already when a context that was still open then closes. pg refuses a second end().
+        if (this.pool && !this.pool.ending) {
             await this.pool.end();
             console.log('PostgreSQL pool closed');
         }

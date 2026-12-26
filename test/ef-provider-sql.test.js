@@ -156,14 +156,14 @@ test('database creator: MySQL/Postgres delete() drops from an ADMIN connection, 
     // pool left pointing at a dropped schema is broken — so neither may use context._execute.
     for (const engine of ['mysql', 'postgres']) {
         const creator = creatorFor(engine, { database: 'shop' });
-        const admin = [];
-        let closed = false;
+        const admin = [], closed = [];
         creator._adminQuery = async (sql) => { admin.push(sql); };
-        creator.context.close = async () => { closed = true; };
+        creator.context.close = async () => { closed.push('context'); };
+        creator.context.constructor = { _closeIdlePools: async (type, config) => { closed.push(`${type} pools of ${config.database}, ${admin.length} statements before`); } };
 
         await creator.delete();
 
-        assert.equal(closed, true, `${engine}: closes the context pool first`);
+        assert.deepEqual(closed, ['context', `${engine} pools of shop, 0 statements before`], `${engine}: closes the context and its pool first`);
         assert.equal(creator.context.executed.length, 0, `${engine}: nothing ran on the open connection`);
         assert.ok(admin.some(s => /DROP DATABASE IF EXISTS/.test(s)), `${engine}: drops`);
         assert.ok(admin.some(s => s.includes('shop')), `${engine}: names the database`);
@@ -174,6 +174,7 @@ test('database creator: MySQL/Postgres delete() drops from an ADMIN connection, 
     const admin = [];
     pg._adminQuery = async (sql) => { admin.push(sql); };
     pg.context.close = async () => {};
+    pg.context.constructor = { _closeIdlePools: async () => {} };
     await pg.delete();
     assert.match(admin[0], /pg_terminate_backend\(pid\).*datname = 'shop'.*pid <> pg_backend_pid\(\)/s, 'terminates other backends first');
     assert.match(admin[1], /DROP DATABASE IF EXISTS "shop"/);

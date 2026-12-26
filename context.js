@@ -4880,6 +4880,21 @@ class context {
     }
 
     /**
+     * Close the pools of a database that no context uses, before ensureDeleted() drops it: a closed context leaves its
+     * pool open for the next one. On PostgreSQL every schema of the database has a pool of its own.
+     */
+    static async _closeIdlePools(type, config) {
+        const { schema: _schema, searchPath: _searchPath, ...database } = config;
+        const ofDatabase = _poolKey(type, database);
+        for (const [key, entry] of Array.from(_pools)) {
+            if (key !== ofDatabase && !key.startsWith(`${ofDatabase}#`)) continue;
+            if (entry.promise || entry.refCount > 0) continue;
+            _pools.delete(key);
+            await entry.engine.close();
+        }
+    }
+
+    /**
      * Close all shared connection pools, regardless of reference count.
      * Useful for graceful shutdown or test cleanup.
      *
